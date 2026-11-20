@@ -306,30 +306,102 @@ def _iter_py(data, depth, budget):
             yield from _iter_py(content, depth + 1, budget)
 
 
+_MAX_KEYS = ("max_line_len", "setup_exec", "setup_decode", "setup_process", "setup_network", "setup_sensitive",
+             "install_hook")
+PARALLEL_MIN_FILES = 40      # below this, worker processes cost more than they save
+PARALLEL_WORKERS = 4
+
+
+def _file_features(item) -> dict:
+    """The features of one .py file; code_features adds them up (maxima for _MAX_KEYS), so the result does not depend on
+    the order or the process the files are read in."""
+    name, text = item
+    f = {}
+    code = strip_comments_docstrings(text)            # the code without comments and docstrings
+    f["n_py"] = 1
+    f["code_lines"] = len(text.splitlines())
+    f["max_line_len"] = max((len(l.rstrip()) for l in code.splitlines()), default=0)
+    counts = {k: len(p.findall(code)) for k, p in PAT.items()}
+    f["exec_cnt"] = counts["exec"]
+    f["decode_cnt"] = counts["decode"]
+    f["process_cnt"] = counts["process"]
+    f["network_cnt"] = counts["network"]
+    f["sensitive_cnt"] = counts["sensitive"]
+    f["long_blob_cnt"] = len(LONG_BLOB.findall(code))
+    is_setup = name.replace("\\", "/").split("/")[-1] == "setup.py"
+    for k, v in auto_features(code, is_setup).items():
+        f[k] = f.get(k, 0) + v
+    if is_setup:
+        for k in ["exec", "decode", "process", "network", "sensitive"]:
+            f[f"setup_{k}"] = int(counts[k] > 0)
+        f["install_hook"] = int("cmdclass" in code)
+    return f
+
+
+def _child(files, conn) -> None:
+    import os
+    try:
+        conn.send([_file_features(item) for item in files])
+    except BaseException as e:                          # the parent reads the files itself then
+        try:
+            conn.send(e)
+        except BaseException:
+            pass
+    finally:
+        conn.close()
+        os._exit(0)
+
+
+def _parallel(files: list) -> list | None:
+    """The features of each file, read by worker processes (fork: the files and the function are inherited, nothing is
+    pickled but the results). None when that is not possible here or a worker fails; the caller then reads the files
+    itself, with the same result."""
+    import multiprocessing as mp
+    import os
+    if "fork" not in mp.get_all_start_methods() or (os.cpu_count() or 1) < 2:
+        return None
+    n = min(PARALLEL_WORKERS, os.cpu_count() or 1)
+    ctx = mp.get_context("fork")
+    procs, conns = [], []
+    try:
+        for i in range(n):
+            r, w = ctx.Pipe(duplex=False)
+            pr = ctx.Process(target=_child, args=(files[i::n], w), daemon=True)
+            pr.start()
+            w.close()
+            procs.append(pr)
+            conns.append(r)
+        parts = []
+        for r in conns:
+            got = r.recv()                                  # EOFError when a worker died without an answer
+            if not isinstance(got, list):
+                return None
+            parts.extend(got)
+        return parts
+    except Exception:
+        return None
+    finally:
+        for r in conns:
+            r.close()
+        for pr in procs:
+            pr.join(5)
+            if pr.is_alive():
+                pr.kill()
+
+
 def code_features(data, debug=False):
     f = {k: 0 for k in CODE_FEATURES}
-    for name, text in _iter_py(data, 0, [0, 0]):
+    files = []
+    for name, text in _iter_py(data, 0, [0, 0]):       # the archive limits apply here, before any file is read
         if debug:
             print("   read:", name)
-        code = strip_comments_docstrings(text)            # the code without comments and docstrings
-        f["n_py"] += 1
-        f["code_lines"] += len(text.splitlines())
-        f["max_line_len"] = max(f["max_line_len"],
-                                max((len(l.rstrip()) for l in code.splitlines()), default=0))
-        counts = {k: len(p.findall(code)) for k, p in PAT.items()}
-        f["exec_cnt"] += counts["exec"]
-        f["decode_cnt"] += counts["decode"]
-        f["process_cnt"] += counts["process"]
-        f["network_cnt"] += counts["network"]
-        f["sensitive_cnt"] += counts["sensitive"]
-        f["long_blob_cnt"] += len(LONG_BLOB.findall(code))
-        is_setup = name.replace("\\", "/").split("/")[-1] == "setup.py"
-        for k, v in auto_features(code, is_setup).items():
-            f[k] += v
-        if is_setup:
-            for k in ["exec", "decode", "process", "network", "sensitive"]:
-                f[f"setup_{k}"] = max(f[f"setup_{k}"], int(counts[k] > 0))
-            f["install_hook"] = max(f["install_hook"], int("cmdclass" in code))
+        files.append((name, text))
+    parts = _parallel(files) if len(files) >= PARALLEL_MIN_FILES and not debug else None
+    if parts is None:
+        parts = map(_file_features, files)
+    for part in parts:
+        for k, v in part.items():
+            f[k] = max(f[k], v) if k in _MAX_KEYS else f[k] + v
     hits = f["exec_cnt"] + f["decode_cnt"] + f["long_blob_cnt"]
     f["obfuscation_rate"] = hits / max(f["code_lines"], 1) * 1000
     return f
