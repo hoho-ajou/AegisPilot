@@ -44,7 +44,9 @@ def main() -> int:
     t0 = time.time()
     for name, cmd in jobs:
         try:
-            p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=args.timeout, env=env)
+            # a home of its own per test file: what one test leaves under ~/.aegis (cached verdicts) never decides another
+            p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=args.timeout,
+                               env={**env, "HOME": tempfile.mkdtemp(prefix=f"aegis-tests-home-{name[:-3]}-")})
             ok, tail = p.returncode == 0, (p.stdout + p.stderr)[-1500:]
         except subprocess.TimeoutExpired:
             ok, tail = False, f"exceeded {args.timeout}s"

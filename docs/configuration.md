@@ -140,17 +140,17 @@ In a clone of the default branch (not a release build), these switches are read 
 
 ## Verdict cache
 
-On by default. When a command is held and the agent runs it again with one line changed, the packages that passed are not scanned again.
+On by default. When a command is held and the agent runs it again with one line changed, the packages that passed are not scanned again, and a file already checked in one project is not checked again in another.
 
 | | |
 | --- | --- |
 | Turn off | `"AEGIS_CACHE": "0"` in `~/.aegis/config.json` or `/etc/aegis/config.json` |
-| File | `<project>/.aegis/cache/verdicts.json` |
+| File | `~/.aegis/cache/verdicts.json` (per user); auto mode's holds in `<project>/.aegis/cache/verdicts.json` |
 | Lifetime | 6 hours per entry, at most 4000 entries |
 
 What is cached:
 
-- only ALLOW verdicts of completed scans, PyPI and npm, named packages and dependencies alike. Anything held, failed or stopped is scanned again.
+- every verdict of a completed scan (ALLOW, REVIEW, BLOCK), PyPI and npm, named packages and dependencies alike: a held package that comes back is held again at once. Failed or stopped scans are not kept.
 - the exact file the installer gets: for PyPI the file name and its SHA-256 (a wheel and an sdist are separate entries, so a file added to an old release later is a new entry), for npm the version's integrity hash.
 - never a release under a day old.
 - OSV is asked again every time an entry is reused; a version with any OSV record is scanned again.

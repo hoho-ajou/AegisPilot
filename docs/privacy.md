@@ -38,7 +38,7 @@ Downloaded files are unpacked into a temporary folder, read as text and deleted.
 | `.aegis/attack_paths.json`, `.aegis/attack_paths/<decision id>.json` | install decisions; `guard_cli.py paths` | attack paths for the decision |
 | `.aegis/osv/` | `guard_cli.py paths --judge` | OSV advisory texts for the agent to quote |
 | `.aegis/reports/*.md` | every BLOCK; `guard_cli.py report --format md` | a Markdown report of the decision |
-| `.aegis/cache/verdicts.json` | only when the verdict cache is on | cached verdicts per package version |
+| `.aegis/cache/verdicts.json` | auto mode, when an install is held | the held packages the agent was shown in the last 30 minutes (so the same install sent again goes ahead once) |
 | `.aegis/policy.json` | only when you create it | mode, allow and deny lists |
 
 `.aegis-ai/cve_judgments.json` is written by the agent during `paths --judge`, not by the guard.
@@ -49,6 +49,7 @@ AegisPilot writes `.aegis/.gitignore` (ignore everything) the first time it crea
 
 | Path | Written when | Contents |
 | --- | --- | --- |
+| `~/.aegis/cache/verdicts.json` | when the verdict cache is on (default) | verdicts per release file (name, version, file hash), kept 6 hours, and npm publish times |
 | `~/.aegis/acks.json` | auto mode, when an ack id is issued | ack ids, a fingerprint of the refused action, a one-line summary. Entries are dropped after 24 hours. |
 | `~/.aegis/indexes.json` | when an install uses a package index other than the defaults | the indexes seen, and whether the agent added them |
 | `~/.aegis/mcp_snapshot.json` | when an MCP config file is edited | the MCP servers already seen per config file, so only new ones are flagged |
