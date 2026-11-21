@@ -37,10 +37,21 @@ def _look_back(packages) -> tuple[dict, dict, dict, list]:
             except Exception:
                 pass
             try:
+                import scan_engine
+                import verdict_cache
+                ck = scan_engine._cache_key_pypi(name, meta, version)
+                ck = "vdiff|" + ck if ck else None
+                found, kept = verdict_cache.aux_get(ck)          # the same release file compared before (6 h)
+                if found and isinstance(kept, dict):
+                    vdiff_box[(name, version)] = kept.get("diff")
+                    if kept.get("feats"):
+                        vfeat_box[(name, version)] = kept["feats"]
+                    return
                 feats: dict = {}
-                vdiff_box[(name, version)] = vdiff_check(name, version, meta, features_out=feats)
+                vdiff_box[(name, version)] = diff = vdiff_check(name, version, meta, features_out=feats)
                 if feats:
                     vfeat_box[(name, version)] = feats
+                    verdict_cache.aux_put(ck, {"diff": diff, "feats": feats})   # both releases were read
             except Exception:
                 vdiff_box[(name, version)] = None
         for name, version in packages[:VDIFF_MAX_PACKAGES]:
@@ -218,7 +229,7 @@ def _deps_stage(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None
         if not direct:
             return None
         cfg = transitive.settings()
-        deadline = _t.monotonic() + cfg["budget_seconds"]
+        deadline = _t.monotonic() + cfg["budget_seconds"] * transitive.BUDGET_SCALE
         from sources import pypi
         found, notes = transitive.walk(direct, pypi.metadata, parsed.lock_pins, deadline=deadline)
         malicious = {}
@@ -303,7 +314,7 @@ def _finish_dependencies(early: dict, parsed, results, osv_ok: bool, out: Outcom
     import scan_engine
     import transitive as _tr
     th = early["thread"]
-    th.join(_tr.settings()["budget_seconds"] + EARLY_DEPS_EXTRA_WAIT)
+    th.join(_tr.settings()["budget_seconds"] * _tr.BUDGET_SCALE + EARLY_DEPS_EXTRA_WAIT)
     try:
         direct = _direct_list(parsed, results)
     except Exception as e:

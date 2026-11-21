@@ -98,7 +98,7 @@ def begin(project_dir) -> None:
             user = {}                                   # another guard, rules or models: start empty
         proj = _read(Path(project_dir) / ".aegis") or {}
         doc = {"fp": fp, "entries": dict(user.get("entries") or {}), "times": dict(user.get("times") or {}),
-               "held": dict(proj.get("held") or {})}
+               "aux": dict(user.get("aux") or {}), "held": dict(proj.get("held") or {})}
         _state.update(dir=str(project_dir), doc=doc, fp=fp)
 
 
@@ -119,11 +119,17 @@ def _merge(mine: dict, theirs: dict | None, now: float) -> dict:
     for k, e in (mine.get("times") or {}).items():
         if k not in times or float(e.get("t", 0)) >= float(times[k].get("t", 0)):
             times[k] = e
+    aux = dict(theirs.get("aux") or {})
+    for k, e in (mine.get("aux") or {}).items():
+        if k not in aux or float(e.get("t", 0)) >= float(aux[k].get("t", 0)):
+            aux[k] = e
+    aux = {k: e for k, e in aux.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
     entries = {k: e for k, e in entries.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
     held = {k: t for k, t in held.items() if now - abs(float(t)) < AS_IS_SECONDS}
     times = {k: e for k, e in times.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
     return {"fp": mine.get("fp"), "entries": dict(sorted(entries.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES]),
-            "held": held, "times": dict(sorted(times.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES])}
+            "held": held, "times": dict(sorted(times.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES]),
+            "aux": dict(sorted(aux.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES])}
 
 
 def _write(base: Path, part: dict) -> None:
@@ -159,7 +165,8 @@ def end() -> None:
         _state.update(dir=None, doc=None, dirty=False, fp=None)
     if not (d and doc and dirty):
         return
-    _write(user_base(), {"fp": doc.get("fp"), "entries": doc.get("entries") or {}, "times": doc.get("times") or {}})
+    _write(user_base(), {"fp": doc.get("fp"), "entries": doc.get("entries") or {}, "times": doc.get("times") or {},
+                         "aux": doc.get("aux") or {}})
     if doc.get("held"):
         _write(Path(d) / ".aegis", {"fp": doc.get("fp"), "held": doc.get("held") or {}})
 
@@ -297,3 +304,31 @@ def note_published(name: str, version: str, when: str) -> None:
         doc.setdefault("times", {})[_tkey(name, version)] = {"t": time.time(), "p": when}
         _state["dirty"] = True
 
+
+def aux_get(k: str | None):
+    """Another result kept for a release file (the version comparison, checks/pypi._look_back): (found, value)."""
+    if not k:
+        return False, None
+    with _lock:
+        e = ((_state["doc"] or {}).get("aux") or {}).get(k)
+    try:
+        if e and time.time() - float(e["t"]) < TTL_SECONDS:
+            return True, e.get("v")
+    except (TypeError, ValueError, KeyError):
+        pass
+    return False, None
+
+
+def aux_put(k: str | None, value) -> None:
+    if not k:
+        return
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        return
+    with _lock:
+        doc = _state["doc"]
+        if doc is None:
+            return
+        doc.setdefault("aux", {})[k] = {"t": time.time(), "v": value}
+        _state["dirty"] = True

@@ -31,6 +31,7 @@ import collect
 import rule_engine
 
 OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
+BUDGET_SCALE = 1.0      # prescan.py raises it: nobody waits on a check started by an edit, so its scans may finish
 
 
 def settings() -> dict:

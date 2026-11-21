@@ -77,6 +77,36 @@ try:
 finally:
     pypi.metadata, se._scan_release, se.query_osv, post_rules.osv_reachable = saved
 
+# the version comparison (look-back) of the same release file is reused within 6 hours, when both releases were read
+import version_diff  # noqa: E402
+import verdict_cache as VC  # noqa: E402
+from checks import pypi as cp  # noqa: E402
+calls = []
+saved_vd, saved_meta = version_diff.check, pypi.metadata
+
+
+def fake_check(name, version, meta=None, features_out=None, **k):
+    calls.append((name, version))
+    if features_out is not None:
+        features_out["files_changed"] = 1
+    return {"previous": "1.9", "signals": [], "since": None, "safe_version": None}
+
+
+try:
+    version_diff.check = fake_check
+    pypi.metadata = lambda n: META
+    with tempfile.TemporaryDirectory() as proj:
+        for _ in range(2):
+            VC.begin(proj)
+            vd, _late, vf, ths = cp._look_back([("good", "2.0")])
+            for th in ths:
+                th.join(10)
+            VC.end()
+            assert vd[("good", "2.0")]["previous"] == "1.9" and vf[("good", "2.0")] == {"files_changed": 1}, (vd, vf)
+        assert calls == [("good", "2.0")], calls                  # compared once, reused the second time
+finally:
+    version_diff.check, pypi.metadata = saved_vd, saved_meta
+
 # the hook returns at once, writes nothing, and ignores files that are not dependency files
 ev = {"session_id": "t", "transcript_path": "/dev/null", "cwd": HOME, "hook_event_name": "PostToolUse", "tool_name": "Write",
       "tool_input": {"file_path": str(Path(HOME) / "notes.md"), "content": "x"}, "tool_response": {}}

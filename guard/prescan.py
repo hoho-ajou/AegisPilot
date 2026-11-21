@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 WAIT_SECONDS = 90.0              # an install waits this long at most for a check of the same project still running
+DEPS_BUDGET_SCALE = 5.0          # the dependency stage's time budget here (nobody waits): unfinished scans are not kept
 REQUIREMENTS_HINTS = ("requirements", "constraints")
 PROJECT_FILES = {"pyproject.toml", "setup.cfg", "Pipfile", "Pipfile.lock", "uv.lock", "poetry.lock", "pdm.lock"}
 NPM_FILES = {"package.json", "package-lock.json"}
@@ -92,6 +93,8 @@ def _run_once(project_dir: str, cwd: str, command: str) -> None:
     parsed = parse_install_command(command, cwd, env=dict(os.environ))
     if not checks.wanted(parsed):
         return
+    import transitive
+    transitive.BUDGET_SCALE = DEPS_BUDGET_SCALE        # this process only checks; it exits after
     scan_engine.command_begin()
     verdict_cache.begin(project_dir)
     try:
