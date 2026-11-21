@@ -18,8 +18,12 @@ import gzip
 import hashlib
 import io
 import json
+import marshal
 import math
+import os
 import struct
+import sys
+from pathlib import Path
 
 FORMAT = "aegis-forest/2"
 MAX_FILE_BYTES = 64 * 1024 * 1024        # the file as downloaded
@@ -64,14 +68,42 @@ def _gunzip(data):
     return out.getvalue()
 
 
+def _fast_path(path, sha256):
+    """Beside the model: the same model already parsed, in this Python's marshal format (no code, plain data). Reading
+    JSON took most of a model's load (npm model: 0.7 of 1.0 s); this takes about 0.15 s. Its name carries the SHA-256
+    of the model file it was made from, and that file is still read and checked every time."""
+    p = Path(path)
+    return p.with_name(f".{p.name}.{sha256[:16]}.py{sys.version_info[0]}{sys.version_info[1]}.marshal")
+
+
 def load(path, sha256):
     """The forest in `path`, only after its bytes match `sha256` (from models.json)."""
     data = _read_checked(path, sha256)
+    fast = _fast_path(path, sha256)
+    try:
+        if fast.is_file() and not fast.is_symlink() and fast.stat().st_size <= MAX_JSON_BYTES * 2:
+            d = marshal.loads(fast.read_bytes())
+            if isinstance(d, dict) and d.get("format") == FORMAT:
+                return Forest(d)
+    except (OSError, EOFError, ValueError, TypeError, ModelError):
+        pass                                           # a damaged copy: read the model file as before
     try:
         d = json.loads(_gunzip(data))
     except (OSError, EOFError, ValueError) as e:
         raise ModelError(f"{path}: not a readable model ({type(e).__name__})")
-    return Forest(d)
+    forest = Forest(d)
+    try:                                               # best effort: a read-only model folder just stays slower
+        tmp = fast.with_name(fast.name + f".{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(marshal.dumps(d))
+        os.replace(tmp, fast)
+    except (OSError, ValueError):
+        try:
+            os.unlink(tmp)
+        except (OSError, UnboundLocalError):
+            pass
+    return forest
 
 
 class Forest:
