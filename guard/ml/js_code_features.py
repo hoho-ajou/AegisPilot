@@ -73,6 +73,15 @@ PAT = {
     "recon": re.compile(r"\bos\.(?:hostname|userInfo|networkInterfaces|homedir)\s*\("),
     "obf_ident": re.compile(r"\b_0x[0-9a-f]{4,6}\b"),
 }
+# A pattern runs only when a file holds a string every match of it contains (same counts, less time).
+_NEEDS = {"exec": ("eval", "Function", "vm."),
+          "decode": ("Buffer.from", "atob", "zlib.", "fromCharCode"),
+          "network": ("http", "net", "tls", "dns", "dgram", "fetch", "axios", "XMLHttpRequest", "WebSocket"),
+          "sensitive": (".ssh/", ".npmrc", ".aws/credentials", "Login Data", "Local State", "process.env"),
+          "recon": ("os.",),
+          "obf_ident": ("_0x",)}
+_NEEDS_LOWER = ("discord", "api.telegram.org", "pastebin.com", "ngrok", "keylog", "metamask", "wallet.dat", "exodus",
+                "electrum")   # the case-insensitive part of "sensitive"
 LONG_BLOB = re.compile(r"[A-Za-z0-9+/=_\-]{200,}")
 CHAIN = re.compile(r"(?<![\w.$])(?:eval|Function)\s*\([^\n]{0,4000}?(?:Buffer\.from|atob\s*\(|fromCharCode"
                    r"|zlib\.(?:inflate|gunzip|unzip))")
@@ -237,18 +246,23 @@ def file_counts(text, install_time=False):
     c.update(size_counts(text))
     c["max_line_len"] = max((len(l.rstrip()) for l in code.split("\n")), default=0)   # comments do not count
     c["minified_files"] = int(c["max_line_len"] > 1000 and c["code_lines"] < 50)
-    exec_pos = [m.start() for m in PAT["exec"].finditer(code)]
+    has = lambda k: any(n in code for n in _NEEDS[k])   # noqa: E731
+    exec_pos = [m.start() for m in PAT["exec"].finditer(code)] if has("exec") else []
     c["exec_cnt"] = len(exec_pos)
-    c["decode_cnt"] = len(PAT["decode"].findall(code))
-    c["long_blob_cnt"] = len(LONG_BLOB.findall(code))
-    c["obf_ident_cnt"] = len(PAT["obf_ident"].findall(code))
+    c["decode_cnt"] = len(PAT["decode"].findall(code)) if has("decode") else 0
+    c["long_blob_cnt"] = len(LONG_BLOB.findall(code)) if len(code) >= 200 else 0
+    c["obf_ident_cnt"] = len(PAT["obf_ident"].findall(code)) if has("obf_ident") else 0
     proc_mods, proc_pos = _process_hits(code)
     c["process_cnt"] = proc_mods + len(proc_pos)
-    net_pos = [m.start() for m in PAT["network_call"].finditer(code)]
-    c["network_cnt"] = len(PAT["network_mod"].findall(code)) + len(net_pos)
-    c["sensitive_cnt"] = len(PAT["sensitive"].findall(code))
-    c["recon_cnt"] = len(PAT["recon"].findall(code))
-    c["decode_exec_chain"] = len(CHAIN.findall(code))
+    net_pos, net_mods = [], 0
+    if has("network"):
+        net_pos = [m.start() for m in PAT["network_call"].finditer(code)]
+        net_mods = len(PAT["network_mod"].findall(code))
+    c["network_cnt"] = net_mods + len(net_pos)
+    sens = has("sensitive") or not code.isascii() or any(n in code.lower() for n in _NEEDS_LOWER)   # (?i): see PyPI
+    c["sensitive_cnt"] = len(PAT["sensitive"].findall(code)) if sens else 0
+    c["recon_cnt"] = len(PAT["recon"].findall(code)) if has("recon") else 0
+    c["decode_exec_chain"] = len(CHAIN.findall(code)) if exec_pos else 0
     if install_time:                                  # everything an install script runs, runs at install
         for k in ("exec", "decode", "process", "network", "sensitive"):
             c[f"install_{k}"] = int(c[f"{k}_cnt"] > 0)

@@ -72,9 +72,9 @@ def _pat_counts(code):
     out = {}
     for k, p in PAT.items():
         hit = any(s in code for s in _NEEDS[k])
-        if not hit and k == "sensitive":
+        if not hit and k == "sensitive":   # (?i) also matches a few non-ASCII letters (e.g. U+017F for s): no skip then
             low = code.lower()
-            hit = any(s in low for s in _NEEDS_LOWER)
+            hit = not code.isascii() or any(s in low for s in _NEEDS_LOWER)
         out[k] = len(p.findall(code)) if hit else 0
     return out
 
