@@ -24,6 +24,7 @@ import tarfile
 import zipfile
 import ast
 import tokenize
+import workers
 
 VERSION = 3
 MAX_MEMBER = 5 * 1024 * 1024    # largest single file read (compression bombs)
@@ -370,7 +371,6 @@ def _iter_py(data, depth, budget):
 _MAX_KEYS = ("max_line_len", "setup_exec", "setup_decode", "setup_process", "setup_network", "setup_sensitive",
              "install_hook")
 PARALLEL_MIN_FILES = 40      # below this, worker processes cost more than they save
-PARALLEL_WORKERS = 4
 
 
 def _file_features(item) -> dict:
@@ -399,57 +399,6 @@ def _file_features(item) -> dict:
     return f
 
 
-def _child(files, conn) -> None:
-    import os
-    try:
-        conn.send([_file_features(item) for item in files])
-    except BaseException as e:                          # the parent reads the files itself then
-        try:
-            conn.send(e)
-        except BaseException:
-            pass
-    finally:
-        conn.close()
-        os._exit(0)
-
-
-def _parallel(files: list) -> list | None:
-    """The features of each file, read by worker processes (fork: the files and the function are inherited, nothing is
-    pickled but the results). None when that is not possible here or a worker fails; the caller then reads the files
-    itself, with the same result."""
-    import multiprocessing as mp
-    import os
-    if "fork" not in mp.get_all_start_methods() or (os.cpu_count() or 1) < 2:
-        return None
-    n = min(PARALLEL_WORKERS, os.cpu_count() or 1)
-    ctx = mp.get_context("fork")
-    procs, conns = [], []
-    try:
-        for i in range(n):
-            r, w = ctx.Pipe(duplex=False)
-            pr = ctx.Process(target=_child, args=(files[i::n], w), daemon=True)
-            pr.start()
-            w.close()
-            procs.append(pr)
-            conns.append(r)
-        parts = []
-        for r in conns:
-            got = r.recv()                                  # EOFError when a worker died without an answer
-            if not isinstance(got, list):
-                return None
-            parts.extend(got)
-        return parts
-    except Exception:
-        return None
-    finally:
-        for r in conns:
-            r.close()
-        for pr in procs:
-            pr.join(5)
-            if pr.is_alive():
-                pr.kill()
-
-
 def code_features(data, debug=False):
     f = {k: 0 for k in CODE_FEATURES}
     files = []
@@ -457,7 +406,7 @@ def code_features(data, debug=False):
         if debug:
             print("   read:", name)
         files.append((name, text))
-    parts = _parallel(files) if len(files) >= PARALLEL_MIN_FILES and not debug else None
+    parts = workers.run_parallel(_file_features, files) if len(files) >= PARALLEL_MIN_FILES and not debug else None
     if parts is None:
         parts = map(_file_features, files)
     for part in parts:

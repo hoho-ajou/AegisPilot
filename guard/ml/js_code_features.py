@@ -36,6 +36,7 @@ import re
 import tarfile
 import zipfile
 
+import workers  # noqa: E402
 from code_features import (MAX_MEMBER, MAX_TOTAL, MAX_DEPTH, AES_COMPRESS_TYPE, ArchiveLimitError,  # noqa: F401
                            UnreadableArchive, _check_inflation)
 
@@ -342,6 +343,15 @@ def norm(path, root):
     return posixpath.normpath(rel)
 
 
+PARALLEL_MIN_FILES = 40          # fewer files or characters: worker processes cost more than they save (ml/workers.py)
+PARALLEL_MIN_CHARS = 1_000_000
+
+
+def _job_counts(job):
+    text, at_install = job
+    return file_counts(text, at_install)
+
+
 def code_features(files, install_files=(), inline_install_code=()):
     """The features of a package: files = [(path relative to the package root, text)], install_files = the paths the
     lifecycle scripts run, inline_install_code = `node -e` code of the lifecycle scripts."""
@@ -352,15 +362,22 @@ def code_features(files, install_files=(), inline_install_code=()):
     # install-time code first, then the smallest files (attack code is small; bundles are large), then by path
     sources.sort(key=lambda s: (not s[2], len(s[1]), s[0]))
     budget = ANALYZE_BUDGET
+    jobs, sized = [], []
     for _, text, at_install in sources:
         if at_install:                                 # code run at install is always read in full, outside the budget
-            c = file_counts(text, True)
+            jobs.append((text, True))
         elif len(text) <= budget:
             budget -= len(text)
-            c = file_counts(text, False)
+            jobs.append((text, False))
         else:
             budget = 0                                 # past the budget: the rest are only counted and measured
-            c = size_counts(text)
+            sized.append(text)
+    parts = None
+    if len(jobs) >= PARALLEL_MIN_FILES and sum(len(t) for t, _ in jobs) >= PARALLEL_MIN_CHARS:
+        parts = workers.run_parallel(_job_counts, jobs)
+    if parts is None:
+        parts = map(_job_counts, jobs)
+    for c in list(parts) + [size_counts(t) for t in sized]:   # sums and maxima: the order does not matter
         for k, v in c.items():
             if k == "max_line_len":
                 f[k] = max(f[k], v)

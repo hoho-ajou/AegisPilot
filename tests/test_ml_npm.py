@@ -157,7 +157,7 @@ class Features(unittest.TestCase):
 
     def test_no_third_party_imports(self):
         import ast
-        allowed = set(sys.stdlib_module_names) | {"js_code_features", "code_features", "npm_features", "features", "forest"}
+        allowed = set(sys.stdlib_module_names) | {"js_code_features", "code_features", "npm_features", "features", "forest", "workers"}
         for name in ("npm_features.py", "js_code_features.py"):
             for node in ast.walk(ast.parse((ML / name).read_text())):
                 mods = [a.name for a in node.names] if isinstance(node, ast.Import) else \
