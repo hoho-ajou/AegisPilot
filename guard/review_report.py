@@ -855,7 +855,8 @@ def rule_description(name: str, rec: dict | None = None, when: bool = True) -> s
     if name == "policy_deny":
         return "on the deny list of the organization or project"
     if name == "ml_score":
-        why = [clean(w, 60) for w in (rec.get("ml_why") or [])[:2] if w]      # the model's own reason table, not package text
+        why = [clean(re.sub(r"\s+\(.*", "", str(w)), 60) for w in (rec.get("ml_why") or [])[:2] if w]   # the model's own reason
+        why = [w for w in why if w]                                                                 # table, details dropped
         return "the ML model rates it like known malicious packages" + (f" ({'; '.join(why)})" if why else "")
     try:
         from checks.base import POST_LABELS
