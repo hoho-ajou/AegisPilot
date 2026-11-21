@@ -41,3 +41,27 @@ finally:
 assert a == b, {k: (a[k], b[k]) for k in a if a[k] != b[k]}
 assert a["n_py"] == CF.PARALLEL_MIN_FILES + 25 and a["install_hook"] == 1 and a["setup_process"] == 1, a
 print("ok")
+
+# the faster per-file counting gives the visitor's and the regexes' own results
+import ast  # noqa: E402
+samples = ["import os\nos.system('x')\ndef f():\n    os.system('y')\nif __name__ == '__main__':\n    exec(base64.b64decode('a'))\n",
+           "@deco(subprocess.run('x'))\ndef g(a=urllib.request.urlopen('u')):\n    pass\nlambda: eval('1')\n",
+           "x = " + "(" * 250 + "1" + ")" * 250 + "\nsubprocess.call('a')\n",            # deeper than the iterative walk goes
+           "URL = 'https://DISCORD.com/api/webhooks/1'\nopen('~/.ssh/id_rsa')\np = 'Chrome/Login Data'\n"]
+for src in samples:
+    for setup in (False, True):
+        try:
+            tree = ast.parse(src)
+        except (SyntaxError, RecursionError):
+            continue
+        v = CF._AutoVisitor(setup)
+        try:
+            v.visit(tree)
+            want = v.c
+        except RecursionError:
+            want = None
+        got = CF._auto_counts(tree, setup)
+        assert got is None or want is None or got == want, (src[:40], got, want)
+        assert CF.auto_features(src, setup) is not None
+    assert CF._pat_counts(src) == {k: len(p.findall(src)) for k, p in CF.PAT.items()}, src[:40]
+print("ok (counts)")
