@@ -409,8 +409,13 @@ def _check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dic
     ctx = checks.Context(parsed, project_dir, lambda items: scan_packages(items), _time.monotonic() + CHECKS_BUDGET_SECONDS)
     blocked, review, records, extra_report = [], [], [], {}
     outcomes = checks.run_all(ctx)
+    # a local source archive that is itself held needs no second hold for its unknown dependencies (one question per file)
+    held_files = {rec.get("local_file") for _, out in outcomes for rec, verdict in out.records
+                  if rec.get("local_file") and verdict != "ALLOW"}
     for _, out in outcomes:
         for rec, verdict in out.records:
+            if rec.get("local_deps_of") and rec["local_deps_of"] in held_files:
+                continue
             _file(rec, verdict, records, blocked, review)
     for name, out in outcomes:
         for rec, verdict in out.dependencies:

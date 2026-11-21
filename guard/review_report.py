@@ -620,6 +620,8 @@ def unscanned_record(item: dict) -> dict:
         "other_reasons": [clean(item["reason"], 160)],
         "headline": info["label"],
         "source": _source_info(item),
+        **({"ecosystem": "npm"} if item.get("ecosystem") == "npm" else {}),
+        **({"local_deps_of": clean(item["local_of"], 200)} if item.get("local_of") else {}),
     }
 
 
@@ -836,7 +838,8 @@ def rule_description(name: str, rec: dict | None = None, when: bool = True) -> s
     if name.startswith("scan_failed."):
         kind = name.split(".", 1)[1]
         extra = f" ({TRIED})" if kind in RETRYABLE_FAILURES else ""
-        return f"could not scan: {FAILURE_LABELS.get(kind, kind.replace('_', ' '))}{extra}"
+        label = failure_label(kind, rec.get("ecosystem")) if kind in FAILURE_LABELS else kind.replace("_", " ")
+        return f"could not scan: {label}{extra}"
     if name.startswith("unscanned."):
         kind = name.split(".", 1)[1]
         return _UNSCANNED_WORDS.get(kind, "source not scanned")
@@ -852,7 +855,8 @@ def rule_description(name: str, rec: dict | None = None, when: bool = True) -> s
     if name == "policy_deny":
         return "on the deny list of the organization or project"
     if name == "ml_score":
-        return "the ML model rates it like known malicious packages"
+        why = [clean(w, 60) for w in (rec.get("ml_why") or [])[:2] if w]      # the model's own reason table, not package text
+        return "the ML model rates it like known malicious packages" + (f" ({'; '.join(why)})" if why else "")
     try:
         from checks.base import POST_LABELS
         if name in POST_LABELS:

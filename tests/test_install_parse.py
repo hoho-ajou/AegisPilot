@@ -364,3 +364,21 @@ for cmd in ("python3 -I -m pip list", "python3 -I script.py install six", "pytho
     check(cmd, [])
 
 print("install_parse: all cases passed")
+
+# a folder other than the project is scanned like an sdist (local_dirs); the project's own folder is the person's code
+with tempfile.TemporaryDirectory() as d:
+    proj = Path(d)
+    (proj / "setup.py").write_text("from setuptools import setup\nsetup()\n")
+    (proj / "dl").mkdir()
+    (proj / "dl" / "setup.py").write_text("from setuptools import setup\nsetup()\n")
+    assert parse_install_command("pip install .", proj).local_dirs == []
+    assert parse_install_command("pip install -e .", proj).local_dirs == []
+    p = parse_install_command("pip install ./dl", proj)
+    assert p.local_dirs == [("./dl", str(proj / "dl"))], p.local_dirs
+    assert all(u.get("local_of") == "./dl" for u in p.unscanned), p.unscanned
+    p = parse_install_command("cd dl && pip install .", proj)
+    assert [Path(x).resolve() for _, x in p.local_dirs] == [(proj / "dl").resolve()], p.local_dirs
+# npm items that cannot be scanned carry their ecosystem (the messages name npm, not PyPI)
+p = parse_install_command("npm install http://example.com/foo.tgz", "/tmp")
+assert p.unscanned and all(u.get("ecosystem") == "npm" for u in p.unscanned), p.unscanned
+print("local folders and npm unscanned items: ok")
