@@ -37,6 +37,7 @@ TTL_SECONDS = 6 * 3600
 MAX_ENTRIES = 4000
 
 _lock = threading.Lock()
+WRITE_THROUGH = False      # prescan.py: every new entry is written to the file at once (an install may stop the process)
 _state: dict = {"dir": None, "doc": None, "dirty": False, "fp": None}
 
 
@@ -215,10 +216,10 @@ def put(k: str | None, verdict) -> None:
             return
         _state["doc"]["entries"][k] = {"t": time.time(), "v": v}
         _state["dirty"] = True
+    _through()
 
 
 AS_IS_SECONDS = 30 * 60      # auto mode: a held version sent again within this time is the agent going ahead as is
-
 
 def held_key(rec: dict) -> str | None:
     """A held package of a decision record: ecosystem, name, version (what the agent sends again to go ahead)."""
@@ -303,6 +304,7 @@ def note_published(name: str, version: str, when: str) -> None:
             return
         doc.setdefault("times", {})[_tkey(name, version)] = {"t": time.time(), "p": when}
         _state["dirty"] = True
+    _through()
 
 
 def aux_get(k: str | None):
@@ -332,3 +334,15 @@ def aux_put(k: str | None, value) -> None:
             return
         doc.setdefault("aux", {})[k] = {"t": time.time(), "v": value}
         _state["dirty"] = True
+    _through()
+
+
+def _through() -> None:
+    if not WRITE_THROUGH:
+        return
+    with _lock:
+        doc = _state["doc"]
+        part = None if doc is None else {"fp": doc.get("fp"), "entries": dict(doc.get("entries") or {}),
+                                         "times": dict(doc.get("times") or {}), "aux": dict(doc.get("aux") or {})}
+    if part is not None:
+        _write(user_base(), part)

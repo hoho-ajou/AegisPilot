@@ -5,9 +5,10 @@ it off, and it is off with the verdict cache, AEGIS_CACHE=0).
 An agent usually edits requirements.txt / pyproject.toml / package.json first and runs the install a little later. The
 PostToolUse hook (hooks/posttooluse_prescan.py) starts this in the background the moment such a file is written: it
 runs the same checks the install command will get, on the install command that file implies, and keeps only what the
-checks leave in the verdict cache (verdict_cache.py). No decision is made, recorded or shown here. When the install
-comes, its own check runs as always and finds the scans already done; if this is still running then, the install waits
-for it (at most WAIT_SECONDS) instead of scanning the same packages a second time.
+checks leave in the verdict cache (verdict_cache.py), each scan written as soon as it is done. No decision is made,
+recorded or shown here. When the install comes, its own check runs as always: a check of the same project still running
+is stopped first (stop_running), and the install takes what it finished from the cache and scans the rest itself. So
+an install is never slower for this than without it, and faster by whatever was done before it came.
 
 One run per project at a time: a file written while one runs marks the project to be checked again once it ends.
 """
@@ -19,7 +20,6 @@ import sys
 import time
 from pathlib import Path
 
-WAIT_SECONDS = 90.0              # an install waits this long at most for a check of the same project still running
 DEPS_BUDGET_SCALE = 5.0          # the dependency stage's time budget here (nobody waits): unfinished scans are not kept
 REQUIREMENTS_HINTS = ("requirements", "constraints")
 PROJECT_FILES = {"pyproject.toml", "setup.cfg", "Pipfile", "Pipfile.lock", "uv.lock", "poetry.lock", "pdm.lock"}
@@ -59,27 +59,44 @@ def _open_lock(project_dir: str) -> int | None:
         return None
 
 
-def wait_for(project_dir: str, timeout: float = WAIT_SECONDS) -> float:
-    """Wait (at most `timeout`) while a check of this project started by an edit is still running. Seconds waited."""
+def stop_running(project_dir: str, wait: float = 2.0) -> bool:
+    """Stop a check of this project started by an edit, if one runs (the install's own check takes over). True if one
+    was stopped."""
     if not project_dir or not _lock_path(project_dir).exists():
-        return 0.0
+        return False
     try:
         import fcntl
+        import signal
     except ImportError:
-        return 0.0
+        return False
     fd = _open_lock(project_dir)
     if fd is None:
-        return 0.0
-    t0 = time.monotonic()
+        return False
     try:
-        while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False                                 # none running
+        except OSError:
+            pass
+        try:
+            pid = int(os.pread(fd, 32, 0).decode().strip() or 0)
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes() if Path(f"/proc/{pid}").exists() else b"prescan"
+        except (ValueError, OSError):
+            return False
+        if pid <= 1 or b"prescan" not in cmd:           # only our own background check
+            return False
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return False
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < wait:              # its lock goes with it
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                return time.monotonic() - t0
+                break
             except OSError:
-                if time.monotonic() - t0 >= timeout:
-                    return time.monotonic() - t0
-                time.sleep(0.2)
+                time.sleep(0.05)
+        return True
     finally:
         os.close(fd)
 
@@ -97,6 +114,7 @@ def _run_once(project_dir: str, cwd: str, command: str) -> None:
     transitive.BUDGET_SCALE = DEPS_BUDGET_SCALE        # this process only checks; it exits after
     scan_engine.command_begin()
     verdict_cache.begin(project_dir)
+    verdict_cache.WRITE_THROUGH = True                   # each scan reaches the file at once: an install may stop this
     try:
         ctx = checks.Context(parsed, project_dir, lambda items: guard_core.scan_packages(items),
                              time.monotonic() + guard_core.CHECKS_BUDGET_SECONDS)
@@ -125,6 +143,8 @@ def run(project_dir: str, file_path: str) -> int:
             pending.write_text(file_path)                # one is running: it checks again when it ends
             os.close(fd)
             return 0
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, str(os.getpid()).encode(), 0)      # for stop_running
         try:
             while True:
                 pending.unlink(missing_ok=True)

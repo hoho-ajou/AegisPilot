@@ -142,7 +142,7 @@ In a clone of the default branch (not a release build), these switches are read 
 
 ## Checking dependencies before the install
 
-On by default (off with `AEGIS_PRESCAN=0` or with the verdict cache off). When the agent writes `requirements*.txt`, `pyproject.toml`, `setup.cfg`, `Pipfile`, a lock file (`uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`), `package.json` or `package-lock.json`, a `PostToolUse` hook starts the checks the matching install (`pip install -r <file>`, `pip install .`, `npm install`) will need, in the background. It makes no decision and shows nothing: it only fills the verdict cache, with more time for the dependency scans than an install gets (nobody waits on it). The install command is still checked as always and finds the scans done; if the background check is still running then, the install waits for it (at most 90 seconds) instead of scanning the same packages twice.
+On by default (off with `AEGIS_PRESCAN=0` or with the verdict cache off). When the agent writes `requirements*.txt`, `pyproject.toml`, `setup.cfg`, `Pipfile`, a lock file (`uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`), `package.json` or `package-lock.json`, a `PostToolUse` hook starts the checks the matching install (`pip install -r <file>`, `pip install .`, `npm install`) will need, in the background. It makes no decision and shows nothing: it only fills the verdict cache, with more time for the dependency scans than an install gets (nobody waits on it). Each finished scan is written to the cache at once. The install command is still checked as always: a background check still running then is stopped, and the install takes what it finished and scans the rest itself, so an install is never slower for it.
 
 ## Verdict cache
 

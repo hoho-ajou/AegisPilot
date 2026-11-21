@@ -57,15 +57,19 @@ try:
         # no decision was recorded by the prescan itself (only the install wrote one)
         assert (Path(proj) / ".aegis" / "last_review.json").exists()
 
-        # an install that comes while the edit's check still runs waits for it instead of scanning twice
+        # each finished scan reaches the file at once (an install may stop the background check before it ends)
+        import verdict_cache as VC0
         scans.clear()
         (Path(HOME) / ".aegis" / "cache" / "verdicts.json").unlink()
-        th = threading.Thread(target=prescan.run, args=(proj, str(req)))
-        th.start()
-        time.sleep(0.1)
-        r = guard_core.check_command("pip install -r requirements.txt", proj)
-        th.join()
-        assert r.action == "allow" and scans == [("good", "2.0")], scans
+        VC0.begin(proj)
+        VC0.WRITE_THROUGH = True
+        try:
+            se.scan_package("good", "2.0")
+            doc = json.loads((Path(HOME) / ".aegis" / "cache" / "verdicts.json").read_text())
+            assert any(k.startswith("pypi:good==2.0#") for k in doc["entries"]), doc
+        finally:
+            VC0.WRITE_THROUGH = False
+            VC0.end()
 
         # off: AEGIS_PRESCAN=0 (or the verdict cache off) does nothing
         scans.clear()
@@ -106,6 +110,21 @@ try:
         assert calls == [("good", "2.0")], calls                  # compared once, reused the second time
 finally:
     version_diff.check, pypi.metadata = saved_vd, saved_meta
+
+# an install stops a background check of the same project still running (and only such a process)
+with tempfile.TemporaryDirectory() as proj:
+    lock = prescan._lock_path(proj)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    holder = subprocess.Popen([sys.executable, "-c", (
+        "import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX); "
+        "os.pwrite(fd, str(os.getpid()).encode(), 0); print('ready', flush=True); time.sleep(60)"), str(lock), "prescan"],
+        stdout=subprocess.PIPE, text=True)
+    assert holder.stdout.readline().strip() == "ready"
+    t = time.monotonic()
+    assert prescan.stop_running(proj) is True
+    holder.wait(5)
+    assert holder.returncode is not None and time.monotonic() - t < 5
+    assert prescan.stop_running(proj) is False                    # nothing running any more
 
 # the hook returns at once, writes nothing, and ignores files that are not dependency files
 ev = {"session_id": "t", "transcript_path": "/dev/null", "cwd": HOME, "hook_event_name": "PostToolUse", "tool_name": "Write",
