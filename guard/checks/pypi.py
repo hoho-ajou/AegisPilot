@@ -229,7 +229,7 @@ def _deps_stage(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None
         if not direct:
             return None
         cfg = transitive.settings()
-        deadline = _t.monotonic() + cfg["budget_seconds"] * transitive.BUDGET_SCALE
+        deadline = _t.monotonic() + cfg["budget_seconds"]
         from sources import pypi
         found, notes = transitive.walk(direct, pypi.metadata, parsed.lock_pins, deadline=deadline)
         malicious = {}
@@ -314,7 +314,7 @@ def _finish_dependencies(early: dict, parsed, results, osv_ok: bool, out: Outcom
     import scan_engine
     import transitive as _tr
     th = early["thread"]
-    th.join(_tr.settings()["budget_seconds"] * _tr.BUDGET_SCALE + EARLY_DEPS_EXTRA_WAIT)
+    th.join(_tr.settings()["budget_seconds"] + EARLY_DEPS_EXTRA_WAIT)
     try:
         direct = _direct_list(parsed, results)
     except Exception as e:

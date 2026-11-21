@@ -32,7 +32,6 @@ Start a new Claude Code session afterwards. The plugin registers:
 
 - a `PreToolUse` hook on `Bash` (`hooks/pretooluse_check.py`), which checks install and settings-change commands;
 - a `PreToolUse` hook on `Edit`, `MultiEdit` and `Write` (`hooks/pretooluse_editwrite_check.py`), which checks edits of agent settings, package-index settings and the guard's own files;
-- a `PostToolUse` hook on `Edit`, `MultiEdit` and `Write` (`hooks/posttooluse_prescan.py`), which starts checking a project's dependencies in the background when a dependency file is written (see [configuration.md](configuration.md#checking-dependencies-before-the-install));
 - a `SessionStart` hook, which prints a notice when Python 3.11 or later is missing, and a warning when the guard is also registered in a settings file;
 - the `aegis` skill. Type `/aegis` (shown as `/aegis-pilot:aegis`) to get the last decision explained.
 

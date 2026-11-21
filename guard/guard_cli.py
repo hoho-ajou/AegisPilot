@@ -390,9 +390,6 @@ if __name__ == "__main__":
     elif cmd == "profile":
         from env_profile import main as profile_main
         sys.exit(profile_main(sys.argv[2:]))
-    elif cmd == "prescan":                          # started by the PostToolUse hook, in the background (prescan.py)
-        import prescan
-        sys.exit(prescan.main(sys.argv[2:]))
     elif cmd == "verify":
         sys.exit(verify())
     elif cmd == "repair":
