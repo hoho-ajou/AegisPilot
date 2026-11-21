@@ -132,11 +132,17 @@ Format:
 | `AEGIS_HOOK_DEADLINE_SECONDS` | `570` | time limit of one check. When it is reached, the command is not checked and the guard asks (or refuses with `AEGIS_FAIL_CLOSED=1`). |
 | `AEGIS_ARTIFACT_POLICY` | `installed` | which release file of a PyPI package to read. `installed`: the file pip would install (a compatible wheel, else the sdist). `sdist_first`: the sdist when there is one. |
 | `AEGIS_CACHE` | `1` | `0`: turn off the verdict cache (below) |
+| `AEGIS_FACTS_CACHE` | `1` | `0`: turn off the per-file analysis cache (`~/.aegis/cache/facts.sqlite`): what the behavior check found in a file is reused when the same file content comes again, for example in the next release of a package |
+| `AEGIS_PRESCAN` | `1` | `0`: do not check a project's dependencies in the background when a dependency file is written (below) |
 | `AEGIS_ML_DIR` | `~/.aegis/ml` | the folder of the [ML model](ml.md) (its model files) |
 
 `guard_cli.py verify` lists switches that are set in the environment but ignored.
 
 In a clone of the default branch (not a release build), these switches are read from the environment.
+
+## Checking dependencies before the install
+
+On by default (off with `AEGIS_PRESCAN=0` or with the verdict cache off). When the agent writes `requirements*.txt`, `pyproject.toml`, `setup.cfg`, `Pipfile`, a lock file (`uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`), `package.json` or `package-lock.json`, a `PostToolUse` hook starts the checks the matching install (`pip install -r <file>`, `pip install .`, `npm install`) will need, in the background. It makes no decision and shows nothing: it only fills the verdict cache. The install command is still checked as always and finds the scans done; if the background check is still running then, the install waits for it (at most 90 seconds) instead of scanning the same packages twice.
 
 ## Verdict cache
 

@@ -346,6 +346,12 @@ def check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dict
     except Exception:
         scan_engine = None
     try:
+        if parsed.installs or parsed.project_installs or getattr(parsed, "ecosystem_packages", None):
+            import prescan                             # a check of this project started by an edit: use what it scans
+            prescan.wait_for(project_dir)
+    except Exception:
+        pass
+    try:
         import verdict_cache
         verdict_cache.begin(project_dir)               # ALLOW verdicts of the same files within 6 hours (verdict_cache.py)
     except Exception:

@@ -1,0 +1,87 @@
+"""Checking a project's dependencies when a dependency file is written (prescan.py), before the install comes
+(run: python3 tests/test_prescan.py). Offline: PyPI and OSV are fakes; the scan pipeline is the real one."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+HOME = tempfile.mkdtemp(prefix="prescan-home-")
+os.environ["HOME"] = HOME
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "guard"))
+import guard_core  # noqa: E402
+import post_rules  # noqa: E402
+import prescan  # noqa: E402
+import scan_engine as se  # noqa: E402
+from sources import pypi  # noqa: E402
+
+# which written file implies which install
+assert prescan.command_for("/p/requirements.txt") == ("/p", "pip install -r requirements.txt")
+assert prescan.command_for("/p/requirements-dev.in") == ("/p", "pip install -r requirements-dev.in")
+assert prescan.command_for("/p/pyproject.toml") == ("/p", "pip install .")
+assert prescan.command_for("/p/web/package.json") == ("/p/web", "npm install")
+assert prescan.command_for("/p/README.md") is None and prescan.command_for("/p/notes.txt") is None
+
+OLD = "2024-01-01T00:00:00Z"
+WHEEL = {"filename": "good-2.0-py3-none-any.whl", "packagetype": "bdist_wheel", "url": "https://files.pythonhosted.org/w",
+         "size": 10, "upload_time_iso_8601": OLD, "yanked": False, "digests": {"sha256": "a" * 64}}
+META = {"info": {"name": "good", "version": "2.0"}, "releases": {"2.0": [WHEEL]}}
+scans = []
+saved = (pypi.metadata, se._scan_release, se.query_osv, post_rules.osv_reachable)
+
+
+def fake_release(features, eco, version, fetch, release, ml, finish):
+    scans.append((features.name, version))
+    time.sleep(0.5)                                     # a scan takes a while
+    features.fetch_ok = True
+    return se.Verdict("ALLOW", 0.0, [], features)
+
+
+try:
+    pypi.metadata = lambda n: META
+    se._scan_release = fake_release
+    se.query_osv = lambda *a, **k: []
+    post_rules.osv_reachable = lambda *a, **k: True
+    with tempfile.TemporaryDirectory() as proj:
+        req = Path(proj) / "requirements.txt"
+        req.write_text("good==2.0\n")
+        # the edit's check fills the cache; the install that follows scans nothing again
+        assert prescan.run(proj, str(req)) == 0
+        assert scans == [("good", "2.0")], scans
+        r = guard_core.check_command("pip install -r requirements.txt", proj)
+        assert r.action == "allow" and scans == [("good", "2.0")], (r.action, scans)
+        # no decision was recorded by the prescan itself (only the install wrote one)
+        assert (Path(proj) / ".aegis" / "last_review.json").exists()
+
+        # an install that comes while the edit's check still runs waits for it instead of scanning twice
+        scans.clear()
+        (Path(HOME) / ".aegis" / "cache" / "verdicts.json").unlink()
+        th = threading.Thread(target=prescan.run, args=(proj, str(req)))
+        th.start()
+        time.sleep(0.1)
+        r = guard_core.check_command("pip install -r requirements.txt", proj)
+        th.join()
+        assert r.action == "allow" and scans == [("good", "2.0")], scans
+
+        # off: AEGIS_PRESCAN=0 (or the verdict cache off) does nothing
+        scans.clear()
+        os.environ["AEGIS_PRESCAN"] = "0"
+        (Path(HOME) / ".aegis" / "cache" / "verdicts.json").unlink()
+        prescan.run(proj, str(req))
+        assert scans == []
+        os.environ.pop("AEGIS_PRESCAN")
+finally:
+    pypi.metadata, se._scan_release, se.query_osv, post_rules.osv_reachable = saved
+
+# the hook returns at once, writes nothing, and ignores files that are not dependency files
+ev = {"session_id": "t", "transcript_path": "/dev/null", "cwd": HOME, "hook_event_name": "PostToolUse", "tool_name": "Write",
+      "tool_input": {"file_path": str(Path(HOME) / "notes.md"), "content": "x"}, "tool_response": {}}
+t = time.monotonic()
+p = subprocess.run([sys.executable, "-I", str(ROOT / "guard" / "hooks" / "posttooluse_prescan.py")], input=json.dumps(ev),
+                   capture_output=True, text=True, timeout=30)
+assert p.returncode == 0 and p.stdout == "" and time.monotonic() - t < 10, (p.returncode, p.stdout, p.stderr)
+print("ok")
