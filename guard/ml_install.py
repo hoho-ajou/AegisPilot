@@ -84,11 +84,27 @@ def check_models(folder: Path, group: str = "pypi") -> str | None:
         return f"no {group} model in models.json"
     for m in models.values():
         f = Path(folder) / m["file"]
+        if _npz_source(f) == m["sha256"]:
+            continue                                     # read once already and kept as NPZ (ml/forest.load)
         if f.is_symlink() or not f.is_file():
             return f"{m['file']} missing"
         if _sha256(f) != m["sha256"]:
             return f"{m['file']} differs from models.json (SHA-256)"
     return None
+
+
+def _npz_source(model_file: Path) -> str | None:
+    """The SHA-256 recorded in the NPZ kept for this model file (ml/forest.npz_path, write_npz), None without one."""
+    import zipfile
+    name = model_file.name
+    npz = model_file.with_name(name[:-len(".json.gz")] + ".npz" if name.endswith(".json.gz") else name + ".npz")
+    try:
+        if npz.is_symlink() or not npz.is_file():
+            return None
+        with zipfile.ZipFile(npz) as z:
+            return str(json.loads(z.read("meta.json")).get("source_sha256") or "") or None
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return None
 
 
 def _fetch(url: str, dest: Path, timeout: int = 120) -> None:

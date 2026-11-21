@@ -57,7 +57,7 @@ AegisPilot writes `.aegis/.gitignore` (ignore everything) the first time it crea
 | `~/.aegis/quarantine/<time>/` | `guard_cli.py repair` | the files repair replaced or removed, and `REPAIR.json` |
 | `~/.aegis/config.json` | only when you create it | switches (see [configuration.md](configuration.md#environment-switches)) |
 | `~/.aegis/rules/` | only when you create it | your rule modules |
-| `~/.aegis/ml/` | on the first PyPI check, or when you run `guard_cli.py ml-install` | the [ML model](ml.md) files, and beside each one a parsed copy for this Python (`.<file>.<hash>.pyXY.marshal`, made on first use, about 4 times the model's size) that loads several times faster; `~/.aegis/ml.off` after `ml-uninstall` |
+| `~/.aegis/ml/` | on the first PyPI check, or when you run `guard_cli.py ml-install` | the [ML model](ml.md) files: downloaded as `.json.gz`, checked against the SHA-256 in `models.json`, then kept as `.npz` (NumPy's array format, compressed; it records that SHA-256) and the `.json.gz` removed, so later checks load it without parsing; `~/.aegis/ml.off` after `ml-uninstall` |
 
 ### Elsewhere
 

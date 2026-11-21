@@ -14,11 +14,11 @@ Important: scikit-learn casts X to float32 before walking the trees. vector() do
 result for inputs near a split threshold.
 Based on pure_forest.py (checked against scikit-learn and shap, 2026-11-02).
 """
+import array
 import gzip
 import hashlib
 import io
 import json
-import marshal
 import math
 import os
 import struct
@@ -68,41 +68,122 @@ def _gunzip(data):
     return out.getvalue()
 
 
-def _fast_path(path, sha256):
-    """Beside the model: the same model already parsed, in this Python's marshal format (no code, plain data). Reading
-    JSON took most of a model's load (npm model: 0.7 of 1.0 s); this takes about 0.15 s. Its name carries the SHA-256
-    of the model file it was made from, and that file is still read and checked every time."""
+INTS, FLOATS = ("left", "right", "feature"), ("threshold", "p1", "cover")
+
+
+def npz_path(path) -> Path:
+    """Where the model of `path` (a downloaded .json.gz) is kept once read: the same name with .npz."""
     p = Path(path)
-    return p.with_name(f".{p.name}.{sha256[:16]}.py{sys.version_info[0]}{sys.version_info[1]}.marshal")
+    return p.with_name(p.name[:-len(".json.gz")] + ".npz" if p.name.endswith(".json.gz") else p.name + ".npz")
+
+
+def _npy(a) -> bytes:
+    """One array as a .npy member (NumPy's documented format 1.0; little-endian int32 / float64)."""
+    if sys.byteorder == "big":
+        a = array.array(a.typecode, a)
+        a.byteswap()
+    head = "{'descr': '%s', 'fortran_order': False, 'shape': (%d,), }" % ("<i4" if a.typecode == "i" else "<f8", len(a))
+    head += " " * (64 - (10 + len(head) + 1) % 64) + "\n"
+    return b"\x93NUMPY\x01\x00" + len(head).to_bytes(2, "little") + head.encode("latin1") + a.tobytes()
+
+
+def _from_npy(b: bytes, typecode: str):
+    if b[:8] != b"\x93NUMPY\x01\x00":
+        raise ModelError("not a .npy array")
+    n = int.from_bytes(b[8:10], "little")
+    want = "'<i4'" if typecode == "i" else "'<f8'"
+    if want not in b[10:10 + n].decode("latin1"):
+        raise ModelError("unexpected array type")
+    a = array.array(typecode)
+    if a.itemsize != (4 if typecode == "i" else 8):
+        raise ModelError("this platform's array sizes differ")
+    a.frombytes(b[10 + n:])
+    if sys.byteorder == "big":
+        a.byteswap()
+    return a
+
+
+def write_npz(d: dict, path, source_sha256: str) -> None:
+    """The model as NPZ (a zip of .npy arrays, compressed; meta.json holds the rest and the SHA-256 of the model file
+    it was read from). Written to a temporary name, then moved into place."""
+    import zipfile
+    meta = {k: v for k, v in d.items() if k != "trees"}
+    meta["sizes"] = [len(t["left"]) for t in d["trees"]]
+    meta["source_sha256"] = source_sha256
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("meta.json", json.dumps(meta))
+            for k in INTS + FLOATS:
+                z.writestr(k + ".npy", _npy(array.array("i" if k in INTS else "d", (x for t in d["trees"] for x in t[k]))))
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def npz_source(path) -> str | None:
+    """The SHA-256 of the model file an NPZ was made from (its meta.json), None when it is not a readable model NPZ."""
+    import zipfile
+    try:
+        p = Path(path)
+        if p.is_symlink() or not p.is_file():
+            return None
+        with zipfile.ZipFile(p) as z:
+            meta = json.loads(z.read("meta.json"))
+        return str(meta.get("source_sha256") or "") or None
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return None
+
+
+def read_npz(path) -> dict:
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            meta = json.loads(z.read("meta.json"))
+            cols = {k: _from_npy(z.read(k + ".npy"), "i" if k in INTS else "d").tolist() for k in INTS + FLOATS}
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
+        raise ModelError(f"{path}: not a readable model ({type(e).__name__})")
+    sizes = meta.pop("sizes")
+    meta.pop("source_sha256", None)
+    if any(len(c) != sum(sizes) for c in cols.values()):
+        raise ModelError(f"{path}: arrays of different lengths")
+    trees, i = [], 0
+    for n in sizes:
+        trees.append({k: cols[k][i:i + n] for k in cols})
+        i += n
+    meta["trees"] = trees
+    return meta
 
 
 def load(path, sha256):
-    """The forest in `path`, only after its bytes match `sha256` (from models.json)."""
+    """The forest of the model file `path` (a .json.gz named in models.json with `sha256`).
+
+    The first time: the file is read only after its bytes match `sha256`, then kept as NPZ (npz_path, which records
+    `sha256`) and the .json.gz removed. After that the NPZ is read: its numbers need no parsing (npm model 0.98 -> about
+    0.25 s). An NPZ made from another model file (a new model in models.json) is not used. The model folder is the
+    guard's own (~/.aegis/ml, a protected path); a process able to rewrite it already runs code as the user."""
+    npz = npz_path(path)
+    if npz_source(npz) == sha256:
+        try:
+            return Forest(read_npz(npz))
+        except ModelError:
+            pass                                       # damaged: read the model file, if it is still there
     data = _read_checked(path, sha256)
-    fast = _fast_path(path, sha256)
-    try:
-        if fast.is_file() and not fast.is_symlink() and fast.stat().st_size <= MAX_JSON_BYTES * 2:
-            d = marshal.loads(fast.read_bytes())
-            if isinstance(d, dict) and d.get("format") == FORMAT:
-                return Forest(d)
-    except (OSError, EOFError, ValueError, TypeError, ModelError):
-        pass                                           # a damaged copy: read the model file as before
     try:
         d = json.loads(_gunzip(data))
     except (OSError, EOFError, ValueError) as e:
         raise ModelError(f"{path}: not a readable model ({type(e).__name__})")
     forest = Forest(d)
-    try:                                               # best effort: a read-only model folder just stays slower
-        tmp = fast.with_name(fast.name + f".{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(marshal.dumps(d))
-        os.replace(tmp, fast)
-    except (OSError, ValueError):
-        try:
-            os.unlink(tmp)
-        except (OSError, UnboundLocalError):
-            pass
+    try:                                               # best effort: a read-only model folder keeps the .json.gz
+        write_npz(d, npz, sha256)
+        if npz_source(npz) == sha256 and Forest(read_npz(npz)).trees == forest.trees:
+            os.unlink(path)
+    except (OSError, ValueError, ModelError):
+        pass
     return forest
 
 
