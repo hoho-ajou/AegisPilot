@@ -2901,8 +2901,9 @@ def finish(ctx) -> None:
     """The functions no top-level code reached, analyzed with unknown arguments (see Interp.leftovers)."""
     import time
     while ctx.py_pending:
-        if time.monotonic() > ctx.deadline:
-            ctx.not_analyzed.append(("*", f"time limit: functions of {len(ctx.py_pending)} files not analyzed"))
+        if time.monotonic() > ctx.deadline or ctx.memory_over():
+            why = "memory limit" if ctx.memory_hit else "time limit"
+            ctx.not_analyzed.append(("*", f"{why}: functions of {len(ctx.py_pending)} files not analyzed"))
             ctx.py_pending.clear()
             break
         interp = ctx.py_pending.pop(0)
