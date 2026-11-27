@@ -98,6 +98,8 @@ class Context:
         if self.downloaded:
             self.impure = True
         n = self._norm(path)
+        if len(re.sub(r"xunkx|\x00|[/.\\]", "", n)) < 3:    # (almost) only unknown parts (python.PH / js.PH): no name
+            return False
         known = {self._norm(d) for d in self.downloaded}
         if n in known:
             return True
