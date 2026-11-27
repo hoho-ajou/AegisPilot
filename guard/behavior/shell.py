@@ -107,11 +107,39 @@ def _argv(cmd: str) -> list[str]:
         return cmd.split()
 
 
-def _prog(argv: list[str]) -> str:
+# programs that run the rest of the line as another command, with the options that take a value
+WRAPPERS = {"sudo": {"-u", "-g", "-C", "-p", "-h"}, "nohup": set(), "exec": {"-a"}, "env": {"-u", "-C", "-S"},
+            "time": set(), "setsid": set(), "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "stdbuf": {"-i", "-o", "-e"},
+            "timeout": {"-s", "-k", "--signal", "--kill-after"}, "doas": {"-u"}}
+# shell syntax words that close a block: not commands
+CLOSERS = {"done", "fi", "esac", "}", ")", ";;"}
+
+
+def _start(argv: list[str]) -> int:
+    """Index of the program a simple command runs: after VAR=value, `do` / `then` ... and wrappers such as
+    `nohup`, `setsid`, `env -i`, `timeout 5`, `nice -n 10`, `sudo -u x` (`nohup python3 f` runs python3 on f)."""
     i = 0
-    while i < len(argv) and (re.match(r"^\w+=", argv[i]) or argv[i] in ("sudo", "nohup", "exec", "env", "time", "start", "&",
-                                                                          "call", "-b", "/b", "/min") + KEYWORDS):
+    while i < len(argv):
+        a = argv[i]
+        if re.match(r"^\w+=", a) or a in ("start", "&", "call", "-b", "/b", "/min") + KEYWORDS:
+            i += 1
+            continue
+        w = a.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if w not in WRAPPERS:
+            break
         i += 1
+        while i < len(argv) and argv[i].startswith("-") and argv[i] != "-":
+            opt = argv[i]
+            i += 1
+            if opt in WRAPPERS[w] and i < len(argv):
+                i += 1
+        if w == "timeout" and i < len(argv) and re.match(r"^\d", argv[i]):
+            i += 1                                       # the duration
+    return i
+
+
+def _prog(argv: list[str]) -> str:
+    i = _start(argv)
     p = argv[i] if i < len(argv) else ""
     return p.replace("\\", "/").rsplit("/", 1)[-1].lower() if not p.startswith("./") else p
 
@@ -186,8 +214,12 @@ def analyze(text: str, ctx, phase: str, file: str, line: int, depth: int = 0, ta
                 if m and _identity(m.group(2), tainted):
                     tainted.add(m.group(1))
             argv = _argv(cmd)
-            if not argv:
-                continue
+            if argv and argv[0].startswith("(") and len(argv[0]) > 1:
+                argv[0] = argv[0][1:]                    # (cmd ...) in a subshell
+            if not argv or argv[0] in CLOSERS or argv[0] in ("for", "case", "select"):
+                continue                                 # loop / case syntax: the commands inside are read one by one
+            st = _start(argv)
+            args = argv[st:]                             # the program and its own arguments, wrappers left out
             prog = _prog(argv)
             info["programs"].append(prog)
             cmd_low = cmd.lower()
@@ -215,7 +247,7 @@ def analyze(text: str, ctx, phase: str, file: str, line: int, depth: int = 0, ta
             elif prog in NET_SEND:
                 info["network"] = True
                 reads = re.search(r"<\s*['\"]?([^\s'\";|&]+)", cmd)
-                sent = [a for a in argv[1:] if path_class(a) == "credential"] if prog in ("scp", "sftp") else []
+                sent = [a for a in args[1:] if path_class(a) == "credential"] if prog in ("scp", "sftp") else []
                 if (k > 0 and secret_in) or sent or (reads and path_class(reads.group(1)) == "credential"):
                     ctx.emit("secret_exfil", phase, file, line, " | ".join(pipeline))
                 fetched = True
@@ -224,16 +256,16 @@ def analyze(text: str, ctx, phase: str, file: str, line: int, depth: int = 0, ta
                     ctx.emit("sysinfo_beacon", phase, file, line, cmd)
             elif prog in DECODERS and re.search(r"(^|\s)(-d|--decode|-D|-r)\b|\benc\s+-d\b", cmd) or prog in ("rev",):
                 decoded = True
-            elif prog in ("cat", "type", "get-content", "gc") and any(path_class(a) == "credential" for a in argv[1:]):
+            elif prog in ("cat", "type", "get-content", "gc") and any(path_class(a) == "credential" for a in args[1:]):
                 secret_in = True
             elif WHOLE_ENV.match(cmd.strip()):
                 secret_in = True
-            if prog in WIPERS and any(wipe_target(a) for a in argv[1:] if not a.startswith("-")):
+            if prog in WIPERS and any(wipe_target(a) for a in args[1:] if not a.startswith("-")):
                 ctx.emit("wipe", phase, file, line, cmd)
             elif prog.startswith("mkfs") or prog in ("wipefs", "format") or \
                     (prog == "dd" and re.search(r"\bof=/dev/(sd|hd|nvme|disk|xvd|vd|mmcblk)", cmd_low)):
                 ctx.emit("wipe", phase, file, line, cmd)
-            elif prog == "find" and "-delete" in argv and len(argv) > 1 and wipe_target(argv[1]):
+            elif prog == "find" and "-delete" in args and len(args) > 1 and wipe_target(args[1]):
                 ctx.emit("wipe", phase, file, line, cmd)
             if prog in PERSIST_CMD:
                 if prog.startswith("reg") and "currentversion\\run" not in cmd_low and "currentversion/run" not in cmd_low:
@@ -248,9 +280,9 @@ def analyze(text: str, ctx, phase: str, file: str, line: int, depth: int = 0, ta
             if m and path_class(m.group(1)) == "autostart":
                 ctx.emit("persistence", phase, file, line, cmd)
             # running a file this command line (or earlier code) downloaded
-            target = argv[1] if prog in ("sh", "bash", "zsh", "python", "python3", "node", "start-process", "start", "invoke-item",
+            target = args[1] if prog in ("sh", "bash", "zsh", "python", "python3", "node", "start-process", "start", "invoke-item",
                                          "cmd", "powershell", "pwsh", "msiexec", "rundll32", "regsvr32", "wscript", "cscript", "mshta") \
-                and len(argv) > 1 else argv[0]
+                and len(args) > 1 else (args[0] if args else argv[0])
             t = target.strip("'\"").replace("\\", "/")
             if ctx.was_downloaded(t):
                 ctx.emit("download_exec", phase, file, line, cmd)
@@ -268,22 +300,22 @@ def analyze(text: str, ctx, phase: str, file: str, line: int, depth: int = 0, ta
                 code = _ps_code(argv)
                 if code and code != text:
                     analyze(code, ctx, phase, file, line, depth + 1)
-            if prog in ("sh", "bash", "zsh", "dash") and "-c" in argv:
-                code = argv[argv.index("-c") + 1] if argv.index("-c") + 1 < len(argv) else ""
+            if prog in ("sh", "bash", "zsh", "dash") and "-c" in args:
+                code = args[args.index("-c") + 1] if args.index("-c") + 1 < len(args) else ""
                 if code and code != text:
                     analyze(code, ctx, phase, file, line, depth + 1, tainted)
-            if prog.startswith("python") and "-c" in argv and argv.index("-c") + 1 < len(argv):
-                ctx.nested_python(argv[argv.index("-c") + 1], phase, file, line, depth + 1)
+            if prog.startswith("python") and "-c" in args and args.index("-c") + 1 < len(args):
+                ctx.nested_python(args[args.index("-c") + 1], phase, file, line, depth + 1)
             # an interpreter started on one of the package's files: that file runs at this phase too
             if (prog in ("node", "nodejs", "bun", "deno", "sh", "bash", "zsh", "dash") or prog.startswith("python")) \
-                    and not {"-e", "--eval", "-c", "-m", "-p", "--print"} & set(argv[1:]):
-                script = next((a for a in argv[1:] if not a.startswith("-")), None)
+                    and not {"-e", "--eval", "-c", "-m", "-p", "--print"} & set(args[1:]):
+                script = next((a for a in args[1:] if not a.startswith("-")), None)
                 if script and hasattr(ctx, "run_script"):
                     ctx.run_script(script, prog, phase, file, line, depth)
-            if prog in ("node", "bun", "deno") and ("-e" in argv or "--eval" in argv):
-                flag = "-e" if "-e" in argv else "--eval"
-                if argv.index(flag) + 1 < len(argv):
-                    ctx.nested_js(argv[argv.index(flag) + 1], phase, file, line, depth + 1)
+            if prog in ("node", "bun", "deno") and ("-e" in args or "--eval" in args):
+                flag = "-e" if "-e" in args else "--eval"
+                if args.index(flag) + 1 < len(args):
+                    ctx.nested_js(args[args.index(flag) + 1], phase, file, line, depth + 1)
             if prog in ("whoami", "hostname", "id", "uname", "ipconfig", "ifconfig", "systeminfo", "pwd") or SYSINFO_SUB.search(cmd):
                 info["sysinfo"] = True
     return info
