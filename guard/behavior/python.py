@@ -37,8 +37,16 @@ CRED_PATH, AUTOSTART_PATH, SOCK, NET_FILE, FILE = "CRED_PATH", "AUTOSTART_PATH",
 # unreadable_exec is judged on these (js.py has the same): OPAQUE = computed from constants by code the analysis could
 # not follow (a custom decoder, a size limit); ENV = an environment variable's value (code handed in from outside)
 OPAQUE, ENV = "OPAQUE", "ENV"
+# BUILD: the build's own configuration (sysconfig / distutils config vars such as CC, CFLAGS) or what a build tool printed
+# (xcrun -find clang, pkg-config --cflags): a program or arguments from there are the build's (run_process build_run)
+BUILD = "BUILD"
+# argument tags that make a build tool's run more than a build step: fetched, secret, decoded or unreadable data
+NOT_BUILD_ARGS = {NET, NET_FILE, SECRET, SECRET_ENV, DECODED, CRED_PATH, AUTOSTART_PATH, SOCK, OPAQUE}
 SOURCE_TAGS = {NET, SECRET, SECRET_ENV, SYSINFO, DECODED, LOCAL, FILE}
 PH = "XUNKX"
+# code that changes sys.argv (argv = [...], argv[1] = ..., argv.append(...), del argv[...], setattr)
+_ARGV_WRITE = re.compile(r"\bargv\s*(\[[^\]\n]*\])?\s*[-+*]?=(?!=)|\bargv\s*\.\s*(append|insert|extend|pop|remove|clear|"
+                         r"reverse|sort|__setitem__|__iadd__)\b|\bdel\s+[\w.]*argv\b|\bsetattr\s*\(")
 RELEVANT = re.compile(r"exec|eval|compile|system|popen|subprocess|spawn|pty|socket|url|request|http|fetch|environ|getenv|"
                       r"b64|base64|b32|b85|hex|decode|decompress|marshal|pickle|loads|getattr|__import__|import_module|"
                       r"builtins|globals|vars\(|dup2|winreg|chmod|startfile|getuser|hostname|getlogin|node\(|uname|getcwd|"
@@ -557,12 +565,57 @@ class Interp:
             if ph == "install":
                 self.block(st.body, sc, ph, definite=True)
                 return
+        # `if sys.argv[-1] == "publish":` in setup.py runs only when someone types that command; pip never passes it
+        if ph == "install" and self.argv_names_other_command(t, sc):
+            self.branch([st.body], sc, "command")
+            self.block(st.orelse, sc, ph, definite=True)
+            return
         tv = self.ev(t, sc, ph)
         c = conc(tv)
         if c is not NOVAL and not isinstance(c, (list, dict)) and tv.ref is None:
             self.block(st.body if c else st.orelse, sc, ph, definite=True)
         else:
             self.branch([st.body, st.orelse], sc, ph)
+
+    def argv_names_other_command(self, t, sc) -> bool:
+        """A test on literal setup.py commands - `sys.argv[...] == "x"`, `"x" in sys.argv`, `sys.argv[1:] == ["x"]`,
+        `sys.argv[1] in ("x", "y")`, or an `and` with one of them - where no literal is a command pip runs
+        (rules/behavior.json pip_commands) or an option: true only then. Anything else is decided as before."""
+        pip = self.ctx.pol.pip_commands
+        if pip is None or _ARGV_WRITE.search(self.source or ""):
+            return False                          # the code changes sys.argv itself: its tests say nothing about pip
+        if isinstance(t, ast.BoolOp) and isinstance(t.op, ast.And):
+            return any(self.argv_names_other_command(x, sc) for x in t.values)
+        if not (isinstance(t, ast.Compare) and len(t.ops) == 1):
+            return False
+        left, op, right = t.left, t.ops[0], t.comparators[0]
+
+        def strs(n):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                return [n.value]
+            if isinstance(n, (ast.List, ast.Tuple, ast.Set)) and n.elts and \
+                    all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in n.elts):
+                return [e.value for e in n.elts]
+            return None
+
+        def argv(n, sub_only=False):
+            if isinstance(n, ast.Subscript):
+                n = n.value
+            elif sub_only:
+                return False
+            if isinstance(n, ast.Attribute) and n.attr == "argv" and isinstance(n.value, ast.Name):
+                return canon(self.name(n.value.id, sc).ref) == "sys"
+            return isinstance(n, ast.Name) and canon(self.name(n.id, sc).ref) == "sys.argv"
+
+        lits = None
+        if isinstance(op, ast.Eq):
+            lits = strs(right) if argv(left) else strs(left) if argv(right) else None
+        elif isinstance(op, ast.In):
+            if isinstance(left, ast.Constant) and argv(right):
+                lits = strs(left)
+            elif argv(left, sub_only=True):
+                lits = strs(right)
+        return bool(lits) and all(x not in pip and not x.startswith("-") for x in lits)
 
     def iter_items(self, v: Val):
         if not v.known:
@@ -668,6 +721,8 @@ class Interp:
             if base.known and isinstance(base.c, dict) and key.known and isinstance(key.c, (str, int, bytes)):
                 base.c[key.c] = v
                 base.tags = base.tags | v.tags
+            elif base.known and isinstance(base.c, dict):
+                base.meta = dict(base.meta or {}, open=True)     # d[unknown] = v: a key that is not known
             elif base.known and isinstance(base.c, list) and key.known and isinstance(key.c, int):
                 try:
                     base.c[key.c] = v
@@ -812,7 +867,7 @@ class Interp:
                     items.append(self.ev(e, sc, ph))
             return Val(tuple(items) if isinstance(node, ast.Tuple) else items, T(*items))
         if isinstance(node, ast.Dict):
-            d, tags, ok = {}, set(), True
+            d, tags, ok, open_ = {}, set(), True, False
             for k, x in zip(node.keys, node.values):
                 xv = self.ev(x, sc, ph)
                 tags |= xv.tags
@@ -821,6 +876,9 @@ class Interp:
                         tags.add(SECRET)
                     if xv.known and isinstance(xv.c, dict):
                         d.update(xv.c)
+                        open_ = open_ or bool(M(xv, "open"))
+                    else:
+                        open_ = True                     # {**unknown, ...}: more keys than these
                     continue
                 kv = self.ev(k, sc, ph)
                 tags |= kv.tags
@@ -828,7 +886,7 @@ class Interp:
                     d[kv.c] = xv
                 else:
                     ok = False
-            return Val(d, tags) if ok else V(NOVAL, tags)
+            return (Val(d, tags, None, {"open": True}) if open_ else Val(d, tags)) if ok else V(NOVAL, tags)
         if isinstance(node, ast.Subscript):
             return self.subscript(self.ev(node.value, sc, ph), node.slice, sc, ph)
         if isinstance(node, ast.Slice):
@@ -1090,7 +1148,9 @@ class Interp:
             if (ta is not None or tb is not None) and not (isinstance(ca, (int, float)) or isinstance(cb, (int, float))):
                 p = (ta if ta is not None else PH) + (tb if tb is not None else PH)
                 return V(NOVAL, tags | path_tags(p), partial=p[: self.lim["max_string"]])
-            if a.known and isinstance(a.c, list) or b.known and isinstance(b.c, list):
+            if a.known and isinstance(a.c, list):
+                return V(NOVAL, tags, head=a.c)          # [prog, "-c", f] + flags: the program is still known
+            if b.known and isinstance(b.c, list):
                 return V(NOVAL, tags)
         if isinstance(op, ast.Mod) and a.known and isinstance(a.c, str):
             return self.format_partial(a.c, b, "%")
@@ -1443,6 +1503,8 @@ class Interp:
                 r = self.method(a, name, V(ref="#meth", self=a, name=name), args, kw, sc, ph, node)
                 out = r if out is None else merge(out, r)
             if out is not None:
+                if BUILD in obj.tags and BUILD not in out.tags:      # get_config_var("CC").split(): still the build's
+                    out = Val(out.c, out.tags | {BUILD}, out.ref, out.meta)
                 return out
         src = M(obj, "src")
         if name in ("start", "run") and src is not None:
@@ -1510,6 +1572,8 @@ class Interp:
             if name == "update":
                 c.update({k: v for k, v in kw.items()})
                 obj.tags = obj.tags | T(*args, *kw.values())
+                if args or "**" in kw:
+                    obj.meta = dict(obj.meta or {}, open=True)   # update(unknown): more keys than these
                 return Val(None)
             if name == "setdefault" and args and cargs[0] is not NOVAL:
                 return c.setdefault(cargs[0], args[1] if len(args) > 1 else Val(None))
@@ -1839,6 +1903,7 @@ class Interp:
             if k in kw and SOCK in kw[k].tags:
                 self.emit("remote_shell", ph, node)
         v = argv_or_cmd
+        head = M(v, "head")                      # [prog, ...] + unknown flags: only the build check reads it
         if not v.known:                          # an argument list built in branches: read its known form
             lst = next((a for a in M(v, "alts", ()) if a.known and isinstance(a.c, (list, tuple))), None)
             if lst is not None:
@@ -1883,6 +1948,15 @@ class Interp:
         if ph in ("install", "interpreter_start") and cmd is not None:
             self.runs_package_files(v, cmd, ph, node, kw)
         tags = set()
+        build = self.build_run(v, head)
+        if build:
+            tags.add(BUILD)
+        if self.depth == 0 and self.line_base is None:
+            # what each process call of the code did, by call site: the verdict leaves out the process keywords of a
+            # setup.py whose every call was a build step (behavior.analyze, explained_setup_keywords)
+            site = (self.file, node.lineno, getattr(node, "end_lineno", None) or node.lineno)
+            self.ctx.proc_sites.setdefault(site, set()).add(
+                ("build" if build else "other") if ph in ("install", "interpreter_start") else "elsewhere")
         if info.get("sysinfo"):
             tags.add(SYSINFO)
         if info.get("network"):
@@ -1891,6 +1965,58 @@ class Interp:
             if any(path_class(tok) == "credential" for tok in re.split(r"[\s'\"]+", t or "") if tok):
                 tags.add(SECRET)
         return V(NOVAL, tags, "#proc")
+
+    def build_run(self, v: Val, head=None) -> bool:
+        """A compiler or build tool (rules/behavior.json build_tools) run with an argument list, or a plain command line
+        without shell syntax, whose arguments are constants or the build's own values (no fetched, secret, decoded or
+        unreadable data). The program is named, or comes from the build configuration (sysconfig CC: tag BUILD)."""
+        tools = self.ctx.pol.build_tools
+        if not tools:
+            return False
+        if v.known and isinstance(v.c, (list, tuple)):
+            items = list(v.c)
+        elif not v.known and isinstance(head, (list, tuple)) and head:
+            items = list(head)                    # [cc, "-c", f] + flags: the flags carry the value's tags
+        elif text(v) is not None and v.known:
+            t = text(v)
+            if re.search(r"[|;&`$<>()\n\\]", t) or not t.split():
+                return False
+            items = [Val(x) for x in t.split()]
+        else:
+            return False
+        if not items or not all(isinstance(x, Val) for x in items):
+            return False
+        if _deep_tags(v) & NOT_BUILD_ARGS or any(_deep_tags(x) & NOT_BUILD_ARGS for x in items):
+            return False
+        prog_val = items[0]
+        cands_ = [text(a) for a in ([prog_val] if prog_val.known else []) + list(M(prog_val, "alts", ()))]
+        if prog_val.known:
+            names = cands_
+        elif BUILD in prog_val.tags:
+            names = [c for c in cands_ if c]           # its known alternatives too (None / "" never run anything)
+        else:
+            return False
+        def tool(name):
+            if not isinstance(name, str) or PH in name:
+                return None
+            prog = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            prog = prog[:-4] if prog.endswith(".exe") else prog
+            return prog if prog in tools else None
+
+        progs = [tool(name) for name in names]
+        if None in progs or not progs and prog_val.known:      # no known name: the build configuration's own
+            return False
+        args = [text(x) for x in items[1:]]
+        for a in args:                            # output into the home folder or a credential / autostart path
+            if a is not None and (a.startswith("~") or path_class(a.split("=", 1)[-1]) in ("credential", "autostart")):
+                return False
+        if "xcrun" in progs:                      # xcrun [-sdk x] [--find] <tool> ...: the tool it starts is a build tool
+            i = 0
+            while i < len(args) and args[i] is not None and args[i].startswith("-"):
+                i += 2 if args[i] in ("-sdk", "--sdk", "-toolchain", "--toolchain") else 1
+            if i < len(args) and (args[i] is None or tool(args[i]) is None):
+                return False
+        return True
 
     # ----------------------------------------------------------------- package files the code hands work to
     def find_package_file(self, t: str, cwd: str = "") -> tuple[str, str | None, object]:
@@ -2788,20 +2914,47 @@ def _h_regset(self, ref, args, kw, sc, ph, node):
     return Val()
 
 
+@_h("sysconfig.get_config_var", "sysconfig.get_config_vars", "distutils.sysconfig.get_config_var",
+    "distutils.sysconfig.get_config_vars", "setuptools._distutils.sysconfig.get_config_var",
+    "setuptools._distutils.sysconfig.get_config_vars")
+def _h_build_config(self, ref, args, kw, sc, ph, node):
+    """The interpreter's build configuration (CC, CFLAGS, LDSHARED ...): values of the build itself."""
+    return V(NOVAL, {BUILD})
+
+
 @_h("setuptools.setup", "distutils.core.setup")
 def _h_setup(self, ref, args, kw, sc, ph, node):
-    """setup(cmdclass={...}): the command classes' methods run during the build / install."""
+    """setup(cmdclass={...}): the command classes' methods run during the build / install. At install, a class given
+    only for commands pip never runs (test, docs, publish: rules/behavior.json pip_commands) runs when someone types
+    that command, so its methods are read at "command". What the setup.py's commands are is kept for the verdict
+    (behavior.analyze: setup_cmdclass, command_spans)."""
     cmd = kw.get("cmdclass")
-    for cv in (cmd.c.values() if cmd is not None and cmd.known and isinstance(cmd.c, dict) else []):
+    known = cmd is not None and cmd.known and isinstance(cmd.c, dict) and not M(cmd, "open") and \
+        all(isinstance(k, str) and k != "**" for k in cmd.c)
+    pip = self.ctx.pol.pip_commands
+    opts = kw.get("options")
+    if pip is not None and (self.ctx.command_aliases(self.file) or "**" in kw or opts is not None and not (
+            opts.known and isinstance(opts.c, dict) and not M(opts, "open") and "aliases" not in opts.c)):
+        pip = None                                # aliases can make a command pip runs start any other one
+    if ph == "install" and self.depth == 0:
+        keys = tuple(cmd.c) if known and pip is not None else () if cmd is None and "**" not in kw else None
+        self.ctx.setup_cmdclass.append((self.file, keys))
+    by_cls: dict = {}
+    for key, cv in (cmd.c.items() if cmd is not None and cmd.known and isinstance(cmd.c, dict) else []):
         ci = M(cv, "cls")
-        if not isinstance(ci, ClassInfo):
-            continue
+        if isinstance(ci, ClassInfo):
+            other = ph == "install" and known and pip is not None and key not in pip
+            prev = by_cls.get(id(ci), (ci, True))
+            by_cls[id(ci)] = (ci, prev[1] and other)
+    for ci, other in by_cls.values():
         inst = V(ref="#inst", cls=ci)
         for v in list(ci.scope.vars.values()):
             fn = M(v, "func")
             if fn is not None and isinstance(fn.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if other and fn.interp.depth == 0:
+                    self.ctx.command_spans.add((fn.interp.file, fn.node.lineno, fn.node.end_lineno or fn.node.lineno))
                 n = len(fn.node.args.args) - 1
-                self.invoke(fn, [Val() for _ in range(max(n, 0))], {}, ph, inst)
+                self.invoke(fn, [Val() for _ in range(max(n, 0))], {}, "command" if other else ph, inst)
     return Val()
 
 
