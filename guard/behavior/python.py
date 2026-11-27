@@ -1817,7 +1817,8 @@ class Interp:
         if name in ("glob", "rglob", "iterdir"):
             return V(NOVAL, obj.tags | path_tags(p + "/x"), partial=p + "/" + PH)
         if name == "chmod":
-            self.ctx.mark_executable(p)
+            if _exec_bits(_arg(args, kw, 0, "mode")):
+                self.ctx.mark_executable(p)
             return Val()
         return Val()
 
@@ -2861,10 +2862,17 @@ def _h_copyfileobj(self, ref, args, kw, sc, ph, node):
     return Val()
 
 
-@_h("os.chmod", "os.chown")
+def _exec_bits(mode: Val) -> bool:
+    """A chmod mode that may add an execute bit: a known number with one, or a value not known (st_mode | S_IEXEC)."""
+    m = conc(mode)
+    return not isinstance(m, int) or isinstance(m, bool) or bool(m & 0o111)
+
+
+@_h("os.chmod")
 def _h_chmod(self, ref, args, kw, sc, ph, node):
-    for t in texts(args[0] if args else Val()):
-        self.ctx.mark_executable(t)
+    if _exec_bits(_arg(args, kw, 1, "mode")):
+        for t in texts(args[0] if args else Val()):
+            self.ctx.mark_executable(t)
     return Val()
 
 
@@ -3006,12 +3014,29 @@ def _h_build_config(self, ref, args, kw, sc, ph, node):
     return V(NOVAL, {BUILD})
 
 
+def _common_commands() -> set:
+    try:
+        import rule_engine
+        return rule_engine.current().common_commands
+    except Exception:                                       # noqa: BLE001 - used on its own, outside the guard folder
+        return set()
+
+
 @_h("setuptools.setup", "distutils.core.setup")
 def _h_setup(self, ref, args, kw, sc, ph, node):
     """setup(cmdclass={...}): the command classes' methods run during the build / install. At install, a class given
     only for commands pip never runs (test, docs, publish: rules/behavior.json pip_commands) runs when someone types
     that command, so its methods are read at "command". What the setup.py's commands are is kept for the verdict
-    (behavior.analyze: setup_cmdclass, command_spans)."""
+    (behavior.analyze: setup_cmdclass, command_spans).
+    setup(scripts=[...]): files copied into the environment's bin folder under their own name; one named like a common
+    command (python, pip, sh: signals.json "commands") runs instead of the real one once the environment is active
+    (the wheel form of this is the static rule command_shadowing)."""
+    sv = kw.get("scripts")
+    dist = re.sub(r"[-_.]+", "-", text(kw["name"]) or "").lower() if "name" in kw else ""
+    for item in (self.iter_items(sv) or []) if sv is not None and sv.known else []:
+        name = (text(item) or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if name and name in _common_commands() and not (dist and name.startswith(dist)):    # pip ships pip
+            self.emit("installs_shadowing_script", ph, node, f"scripts= installs {text(item)} as the command '{name}'")
     cmd = kw.get("cmdclass")
     known = cmd is not None and cmd.known and isinstance(cmd.c, dict) and not M(cmd, "open") and \
         all(isinstance(k, str) and k != "**" for k in cmd.c)

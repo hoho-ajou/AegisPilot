@@ -138,10 +138,25 @@ def _start(argv: list[str]) -> int:
     return i
 
 
+def _prog_token(argv: list[str]) -> str:
+    """The program word of a command, as written (after VAR=x, sudo, nohup, env ...)."""
+    i = _start(argv)
+    return argv[i] if i < len(argv) else ""
+
+
 def _prog(argv: list[str]) -> str:
     i = _start(argv)
     p = argv[i] if i < len(argv) else ""
     return p.replace("\\", "/").rsplit("/", 1)[-1].lower() if not p.startswith("./") else p
+
+
+def _exec_mode(argv: list[str]) -> bool:
+    """chmod arguments that add an execute bit: +x, u+x, a+rx, 755, 0o700 ..."""
+    for a in argv[1:]:
+        if re.fullmatch(r"[ugoa]*[+=][rwxXst]*[xX][rwxXst]*(,\S*)?", a) or re.fullmatch(r"0?o?[0-7]{3,4}", a) and \
+                any(int(d) & 1 for d in a[-3:]):
+            return True
+    return False
 
 
 def _fetch_output(argv: list[str]) -> str | None:
@@ -286,8 +301,17 @@ def analyze(text: str, ctx, phase: str, file: str, line: int, depth: int = 0, ta
             t = target.strip("'\"").replace("\\", "/")
             if ctx.was_downloaded(t):
                 ctx.emit("download_exec", phase, file, line, cmd)
-            if prog in ("chmod",) and len(argv) > 2 and ctx.was_downloaded(argv[-1]):
-                ctx.mark_executable(argv[-1])
+            if prog in ("chmod",) and len(argv) > 2:
+                if _exec_mode(argv[:-1]):                     # chmod +x a b: every file named after the mode
+                    for a in argv[argv.index(next(m for m in argv[1:] if _exec_mode(["chmod", m]))) + 1:]:
+                        ctx.mark_executable(a)
+                elif ctx.was_downloaded(argv[-1]):
+                    ctx.mark_executable(argv[-1])
+            # a native executable the package ships, started by code that runs by itself (the finding's phases)
+            if phase in pol.findings["runs_shipped_binary"].get("phases", pol.auto) and hasattr(ctx, "shipped_binary"):
+                why = ctx.shipped_binary(_prog_token(argv), file)
+                if why:
+                    ctx.emit("runs_shipped_binary", phase, file, line, f"{why}: {cmd}")
             if prog.startswith(("powershell", "pwsh")):
                 enc = _ps_decode(argv)
                 if enc:
