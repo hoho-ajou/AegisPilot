@@ -224,13 +224,23 @@ def wrap(x, tags=frozenset(), lim=None) -> Val:
     return V(NOVAL, tags)
 
 
+_CANON: dict = {}             # canon() by ref: ALIASES never changes, so the answer for one ref is always the same
+
+
 def canon(ref: str | None) -> str | None:
     if not ref:
         return ref
-    for a, b in ALIASES.items():
-        if b and (ref == a or ref.startswith(a + ".")):
-            return b + ref[len(a):]
-    return ref
+    out = _CANON.get(ref)
+    if out is None:
+        out = ref
+        for a, b in ALIASES.items():
+            if b and (ref == a or ref.startswith(a + ".")):
+                out = b + ref[len(a):]
+                break
+        if len(_CANON) > 100000:
+            _CANON.clear()
+        _CANON[ref] = out
+    return out
 
 
 def _limited_decompress(fn, data: bytes, lim) -> bytes | None:
