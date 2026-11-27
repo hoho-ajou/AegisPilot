@@ -39,6 +39,9 @@ CRED_PATH, AUTOSTART_PATH, SOCK, NET_FILE, FILE = "CRED_PATH", "AUTOSTART_PATH",
 OPAQUE, ENV = "OPAQUE", "ENV"
 SOURCE_TAGS = {NET, SECRET, SECRET_ENV, SYSINFO, DECODED, LOCAL, FILE}
 PH = "XUNKX"
+# code that changes sys.argv (argv = [...], argv[1] = ..., argv.append(...), del argv[...], setattr)
+_ARGV_WRITE = re.compile(r"\bargv\s*(\[[^\]\n]*\])?\s*[-+*]?=(?!=)|\bargv\s*\.\s*(append|insert|extend|pop|remove|clear|"
+                         r"reverse|sort|__setitem__|__iadd__)\b|\bdel\s+[\w.]*argv\b|\bsetattr\s*\(")
 RELEVANT = re.compile(r"exec|eval|compile|system|popen|subprocess|spawn|pty|socket|url|request|http|fetch|environ|getenv|"
                       r"b64|base64|b32|b85|hex|decode|decompress|marshal|pickle|loads|getattr|__import__|import_module|"
                       r"builtins|globals|vars\(|dup2|winreg|chmod|startfile|getuser|hostname|getlogin|node\(|uname|getcwd|"
@@ -557,12 +560,57 @@ class Interp:
             if ph == "install":
                 self.block(st.body, sc, ph, definite=True)
                 return
+        # `if sys.argv[-1] == "publish":` in setup.py runs only when someone types that command; pip never passes it
+        if ph == "install" and self.argv_names_other_command(t, sc):
+            self.branch([st.body], sc, "command")
+            self.block(st.orelse, sc, ph, definite=True)
+            return
         tv = self.ev(t, sc, ph)
         c = conc(tv)
         if c is not NOVAL and not isinstance(c, (list, dict)) and tv.ref is None:
             self.block(st.body if c else st.orelse, sc, ph, definite=True)
         else:
             self.branch([st.body, st.orelse], sc, ph)
+
+    def argv_names_other_command(self, t, sc) -> bool:
+        """A test on literal setup.py commands - `sys.argv[...] == "x"`, `"x" in sys.argv`, `sys.argv[1:] == ["x"]`,
+        `sys.argv[1] in ("x", "y")`, or an `and` with one of them - where no literal is a command pip runs
+        (rules/behavior.json pip_commands) or an option: true only then. Anything else is decided as before."""
+        pip = self.ctx.pol.pip_commands
+        if pip is None or _ARGV_WRITE.search(self.source or ""):
+            return False                          # the code changes sys.argv itself: its tests say nothing about pip
+        if isinstance(t, ast.BoolOp) and isinstance(t.op, ast.And):
+            return any(self.argv_names_other_command(x, sc) for x in t.values)
+        if not (isinstance(t, ast.Compare) and len(t.ops) == 1):
+            return False
+        left, op, right = t.left, t.ops[0], t.comparators[0]
+
+        def strs(n):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                return [n.value]
+            if isinstance(n, (ast.List, ast.Tuple, ast.Set)) and n.elts and \
+                    all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in n.elts):
+                return [e.value for e in n.elts]
+            return None
+
+        def argv(n, sub_only=False):
+            if isinstance(n, ast.Subscript):
+                n = n.value
+            elif sub_only:
+                return False
+            if isinstance(n, ast.Attribute) and n.attr == "argv" and isinstance(n.value, ast.Name):
+                return canon(self.name(n.value.id, sc).ref) == "sys"
+            return isinstance(n, ast.Name) and canon(self.name(n.id, sc).ref) == "sys.argv"
+
+        lits = None
+        if isinstance(op, ast.Eq):
+            lits = strs(right) if argv(left) else strs(left) if argv(right) else None
+        elif isinstance(op, ast.In):
+            if isinstance(left, ast.Constant) and argv(right):
+                lits = strs(left)
+            elif argv(left, sub_only=True):
+                lits = strs(right)
+        return bool(lits) and all(x not in pip and not x.startswith("-") for x in lits)
 
     def iter_items(self, v: Val):
         if not v.known:
