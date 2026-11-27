@@ -102,6 +102,8 @@ class Context:
         if n in known:
             return True
         base = n.rsplit("/", 1)[-1]
+        if "xunkx" in base or "\x00" in base:             # an unknown part (python.PH / js.PH) is no name to match on
+            return False
         return len(base) > 2 and any(d.rsplit("/", 1)[-1] == base for d in known)
 
     def mark_executable(self, path) -> None:

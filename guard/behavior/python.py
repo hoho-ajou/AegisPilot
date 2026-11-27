@@ -302,7 +302,7 @@ class Shared:
         self.entered: set = set()
         self.file_tags: dict = {}          # normalized path -> tags of the data written there
         self.load_depth = 0
-        self.ret_net: dict = {}            # id(function node) -> NET / NET_FILE of what it returned (calls cut off by depth)
+        self.ret_net: dict = {}            # id(function node) -> NET / NET_FILE its returns had (for calls cut off by depth)
 
 
 def _shared(ctx) -> Shared:
@@ -1099,6 +1099,11 @@ class Interp:
                     return Val(tuple(items) if isinstance(a.c, tuple) else items, tags)
                 return wrap(fn(ca, cb), tags, self.lim)
             return V(NOVAL, tags | {OPAQUE})
+        if isinstance(op, ast.Add) and a.known and b.known and isinstance(a.c, (list, tuple)) and \
+                type(a.c) is type(b.c):
+            # an argument list grown with unknown items (cmd += ["--base", path]) stays a list: its program is known
+            items = list(a.c) + list(b.c)
+            return Val(tuple(items) if isinstance(a.c, tuple) else items, tags)
         if isinstance(op, ast.Add):
             ta, tb = text(a), text(b)
             if (ta is not None or tb is not None) and not (isinstance(ca, (int, float)) or isinstance(cb, (int, float))):
@@ -1304,7 +1309,7 @@ class Interp:
         passed = _arg_tags(list(args) + list(kw.values()))
         if sh.call_depth >= limit and not force:
             sh.entered.add(id(node))
-            # past the depth limit: what went in, and the fetched data / downloaded file the function was seen to return
+            # past the depth limit: what went in, and the fetched data / downloaded file the function was seen to make
             return V(NOVAL, passed | sh.ret_net.get(id(node), frozenset()))
         sig = (id(node), ph, tuple(_sig(a) for a in args), tuple(sorted((k, _sig(v)) for k, v in kw.items())),
                id(M(self_val, "cls")) if self_val is not None else None)
@@ -1370,7 +1375,7 @@ class Interp:
         finally:
             sh.call_depth -= 1
         sh.cache[sig] = ret
-        net = ret.tags & {NET, NET_FILE}
+        net = (ret.tags & {NET, NET_FILE}) - passed       # made by the function (a fetch), not handed in by a caller
         if net:
             sh.ret_net[id(node)] = sh.ret_net.get(id(node), frozenset()) | net
         return ret
@@ -1665,17 +1670,19 @@ class Interp:
     def taint_path(self, pv, tags):
         if pv is None or not tags:
             return
-        if NET in tags and isinstance(pv, Val) and pv.ref != "os.environ":
+        # a path with unknown parts is kept by its text when enough of it is known ("<dir>/core.bin.part")
+        named = [t for t in texts(pv) if PH not in t or len(re.sub(r"[/.\\]", "", t.replace(PH, ""))) >= 3]
+        if NET in tags and named and isinstance(pv, Val) and pv.ref != "os.environ":
             # the path value itself now names a downloaded file: it keeps that through variables, attributes, return
-            # values and arguments (the same object), so a later process start or exec of it is download_exec
+            # values and arguments (the same object), so a later process start or exec of it is download_exec. Not a
+            # path with (almost) nothing known: that value may be any folder of the program (an unread ROOT constant)
             pv.tags = pv.tags | {NET_FILE}
-        for t in texts(pv):
-            # a path with unknown parts is kept by its text when enough of it is known ("<dir>/core.bin.part")
-            if PH not in t or len(re.sub(r"[/.\\]", "", t.replace(PH, ""))) >= 3:
-                key = self.ctx._norm(t)
-                self.sh.file_tags[key] = self.sh.file_tags.get(key, set()) | set(tags)
-                if NET in tags and PH not in t.replace("\\", "/").rsplit("/", 1)[-1]:
-                    self.ctx.add_downloaded(t)
+            pv.meta = dict(pv.meta or {}, dlfile=True)
+        for t in named:
+            key = self.ctx._norm(t)
+            self.sh.file_tags[key] = self.sh.file_tags.get(key, set()) | set(tags)
+            if NET in tags and PH not in t:
+                self.ctx.add_downloaded(t)              # by name too (was_downloaded): only a fully known path
 
     def under_downloaded_dir(self, t: str) -> bool:
         """A path inside a folder that downloaded content was unpacked or copied into."""
@@ -1937,6 +1944,9 @@ class Interp:
             pv = prog_val if prog_val is not None else v
             if v.known and isinstance(v.c, (list, tuple)):
                 pv = Val(NOVAL, pv.tags - {OPAQUE, ENV})   # a program with an argument list is not code text
+            elif NET_FILE in pv.tags and not (M(pv, "dlfile") or pv.ref == "#path" or text(pv) is not None):
+                # an unknown argument list that only holds a downloaded file somewhere (cmd += ["--base", dir])
+                pv = Val(NOVAL, pv.tags - {NET_FILE})
             self.judge_unknown_exec(pv, ph, node)
         if ph in ("install", "interpreter_start") and cmd is not None:
             self.runs_package_files(v, cmd, ph, node, kw)
