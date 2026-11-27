@@ -60,6 +60,12 @@ class Context:
         self._aside: dict[str, Path] | None = None
         self._left: set[str] = set()
         self.impure = False                       # the file being read asked about another file (facts_cache)
+        # python setup.py, for the verdict (analyze): what each process call site did ({"build", "other", "elsewhere"}
+        # by (file, first line, last line)), the cmdclass keys of each setup() reached at install (None: not known),
+        # and the method spans of command classes given only for commands pip never runs
+        self.proc_sites: dict[tuple, set] = {}
+        self.setup_cmdclass: list[tuple] = []
+        self.command_spans: set[tuple] = set()
 
     def unread(self, rel: str, phase: str, why: str) -> None:
         """A file not (fully) analyzed; one that runs by itself (install, interpreter start, import) is a finding,
@@ -127,6 +133,20 @@ class Context:
     def shell(self, text, phase, file, line, depth=0) -> dict:
         from . import shell
         return shell.analyze(text, self, phase, file, line, depth)
+
+    def command_aliases(self, setup_rel: str) -> bool:
+        """setup.cfg next to setup.py has [aliases] (or is too large to read): a command pip runs may start any other
+        command, so no command class counts as one pip never runs."""
+        here = setup_rel.rsplit("/", 1)[0] + "/" if "/" in setup_rel else ""
+        st, path = self.bundled(here + "setup.cfg")
+        if st == "left":
+            return True
+        if path is None:
+            return False
+        try:
+            return re.search(r"^\s*\[\s*aliases\s*\]", path.read_text(errors="ignore"), re.I | re.M) is not None
+        except OSError:
+            return True
 
     # ---------------------------------------------------------------- files of the package that are not planned
     def _side(self) -> dict[str, Path]:
@@ -632,6 +652,70 @@ def analyze(files: list[Path], features, stop=None) -> None:
         features.evidence.append({"rule": finding, "file": file, "line": line or 1, "snippet": detail[:rs.snippet_max],
                                   "phase": phase, "action": action, "label": f["label"], "text": f["text"]})
     features.behavior_not_analyzed = ctx.not_analyzed[:20]
+    try:
+        _setup_hook(ctx, files, features, rs, rule_engine)
+    except Exception:                                        # noqa: BLE001 - the text rules' result stands
+        pass
+
+
+# process keywords of setup.py (signals.json dangerous_keywords) a build step explains
+PROCESS_KEYWORDS = ("subprocess.", "os.system(")
+
+
+def _setup_hook(ctx: Context, files: list[Path], features, rs, rule_engine) -> None:
+    """The setup.py hard rule (scoring.json install_hook_with_keywords) with what the analysis read:
+    - has_install_hook stays only when a setup() reached at install maps a command pip runs (behavior.json
+      pip_commands) or its cmdclass is not known; a test / docs / publish cmdclass is no install hook. A setup.py
+      that never reached setup() with a known cmdclass, or that patches a command class (`install.run = ...`,
+      setattr), keeps the text rule's answer.
+    - setup_keyword_total leaves out subprocess / os.system keywords at process calls that were build steps (a
+      compiler or build tool with the build's own arguments) or that run only under a command pip never runs -
+      only when nothing else at install was found: no fact at install or interpreter start, no network or hidden
+      shell in setup.py, every file read."""
+    pol = ctx.pol
+    setups = {rule_engine.package_relative(p).replace("\\", "/") for p in rule_engine.install_time_setups(rs, files)}
+    if not setups or pol.pip_commands is None:
+        return
+    seen = [keys for f, keys in ctx.setup_cmdclass if f in setups]
+    if getattr(features, "has_install_hook", False) and seen and all(k is not None for k in seen) \
+            and any(seen) and not any(set(k) & pol.pip_commands for k in seen) \
+            and not any(_patches_commands(ctx.by_rel.get(f), pol.pip_commands) for f in setups):
+        features.has_install_hook = False
+        features.evidence = [e for e in features.evidence if e["rule"] != "install_hook"]
+    lines = [x for x in getattr(features, "setup_keyword_lines", ()) if x[2] in PROCESS_KEYWORDS and x[0] in setups]
+    if not lines or getattr(features, "setup_network", False) or getattr(features, "setup_hidden_shell", False):
+        return
+    if any(ph in ("install", "interpreter_start") for (_f, ph, _file, _line) in ctx.facts) or \
+            any(f in setups or f == "*" for f, _why in ctx.not_analyzed):
+        return
+    explained = 0
+    for rel, line, _kw, n in lines:
+        at = [st for (f, a, b), st in ctx.proc_sites.items() if f == rel and a <= line <= b]
+        if any("other" in st for st in at):
+            continue
+        if at or any(f == rel and a <= line <= b for f, a, b in ctx.command_spans):
+            explained += n
+    features.setup_keyword_total = max(0, features.setup_keyword_total - explained)
+
+
+def _patches_commands(path: Path | None, pip: set) -> bool:
+    """setup.py assigns a command's method or class (`install.run = f`, `cmd.install = C`) or calls setattr."""
+    import ast
+    if path is None:
+        return True
+    try:
+        tree = ast.parse(path.read_text(errors="ignore"))
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return True
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                if isinstance(t, ast.Attribute) and (t.attr == "run" or t.attr in pip) and \
+                        not (isinstance(t.value, ast.Name) and t.value.id == "self"):
+                    return True
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "setattr":
+            return True
+    return False
 
 
 __all__ = ["analyze", "analyze_files", "plan", "Context", "LimitExceeded"]

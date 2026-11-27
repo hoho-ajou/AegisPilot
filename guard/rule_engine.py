@@ -760,6 +760,11 @@ def _keyword_count(st: _Scan, rule: dict, path: Path, text: str, norm_text: str,
             st.per_file_keywords[path] = st.per_file_keywords.get(path, 0) + n
             if path in st.install_setups:
                 features.setup_keyword_total += n
+                rel = package_relative(path).replace("\\", "/")
+                for idx, line in enumerate(lines):       # by line: the behavior check may explain some (behavior.analyze)
+                    k = len(pat.findall(line))
+                    if k:
+                        features.setup_keyword_lines.append((rel, idx + 1, kw, k))
             for idx, line in enumerate(lines):
                 if pat.search(line):
                     add_evidence(rs, features, evidence_id(rule), path, orig_lines, idx, {"pattern": kw})

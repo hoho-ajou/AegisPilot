@@ -716,6 +716,8 @@ class Interp:
             if base.known and isinstance(base.c, dict) and key.known and isinstance(key.c, (str, int, bytes)):
                 base.c[key.c] = v
                 base.tags = base.tags | v.tags
+            elif base.known and isinstance(base.c, dict):
+                base.meta = dict(base.meta or {}, open=True)     # d[unknown] = v: a key that is not known
             elif base.known and isinstance(base.c, list) and key.known and isinstance(key.c, int):
                 try:
                     base.c[key.c] = v
@@ -860,7 +862,7 @@ class Interp:
                     items.append(self.ev(e, sc, ph))
             return Val(tuple(items) if isinstance(node, ast.Tuple) else items, T(*items))
         if isinstance(node, ast.Dict):
-            d, tags, ok = {}, set(), True
+            d, tags, ok, open_ = {}, set(), True, False
             for k, x in zip(node.keys, node.values):
                 xv = self.ev(x, sc, ph)
                 tags |= xv.tags
@@ -869,6 +871,9 @@ class Interp:
                         tags.add(SECRET)
                     if xv.known and isinstance(xv.c, dict):
                         d.update(xv.c)
+                        open_ = open_ or bool(M(xv, "open"))
+                    else:
+                        open_ = True                     # {**unknown, ...}: more keys than these
                     continue
                 kv = self.ev(k, sc, ph)
                 tags |= kv.tags
@@ -876,7 +881,7 @@ class Interp:
                     d[kv.c] = xv
                 else:
                     ok = False
-            return Val(d, tags) if ok else V(NOVAL, tags)
+            return (Val(d, tags, None, {"open": True}) if open_ else Val(d, tags)) if ok else V(NOVAL, tags)
         if isinstance(node, ast.Subscript):
             return self.subscript(self.ev(node.value, sc, ph), node.slice, sc, ph)
         if isinstance(node, ast.Slice):
@@ -1558,6 +1563,8 @@ class Interp:
             if name == "update":
                 c.update({k: v for k, v in kw.items()})
                 obj.tags = obj.tags | T(*args, *kw.values())
+                if args or "**" in kw:
+                    obj.meta = dict(obj.meta or {}, open=True)   # update(unknown): more keys than these
                 return Val(None)
             if name == "setdefault" and args and cargs[0] is not NOVAL:
                 return c.setdefault(cargs[0], args[1] if len(args) > 1 else Val(None))
@@ -2838,18 +2845,37 @@ def _h_regset(self, ref, args, kw, sc, ph, node):
 
 @_h("setuptools.setup", "distutils.core.setup")
 def _h_setup(self, ref, args, kw, sc, ph, node):
-    """setup(cmdclass={...}): the command classes' methods run during the build / install."""
+    """setup(cmdclass={...}): the command classes' methods run during the build / install. At install, a class given
+    only for commands pip never runs (test, docs, publish: rules/behavior.json pip_commands) runs when someone types
+    that command, so its methods are read at "command". What the setup.py's commands are is kept for the verdict
+    (behavior.analyze: setup_cmdclass, command_spans)."""
     cmd = kw.get("cmdclass")
-    for cv in (cmd.c.values() if cmd is not None and cmd.known and isinstance(cmd.c, dict) else []):
+    known = cmd is not None and cmd.known and isinstance(cmd.c, dict) and not M(cmd, "open") and \
+        all(isinstance(k, str) and k != "**" for k in cmd.c)
+    pip = self.ctx.pol.pip_commands
+    opts = kw.get("options")
+    if pip is not None and (self.ctx.command_aliases(self.file) or "**" in kw or opts is not None and not (
+            opts.known and isinstance(opts.c, dict) and not M(opts, "open") and "aliases" not in opts.c)):
+        pip = None                                # aliases can make a command pip runs start any other one
+    if ph == "install" and self.depth == 0:
+        keys = tuple(cmd.c) if known and pip is not None else () if cmd is None and "**" not in kw else None
+        self.ctx.setup_cmdclass.append((self.file, keys))
+    by_cls: dict = {}
+    for key, cv in (cmd.c.items() if cmd is not None and cmd.known and isinstance(cmd.c, dict) else []):
         ci = M(cv, "cls")
-        if not isinstance(ci, ClassInfo):
-            continue
+        if isinstance(ci, ClassInfo):
+            other = ph == "install" and known and pip is not None and key not in pip
+            prev = by_cls.get(id(ci), (ci, True))
+            by_cls[id(ci)] = (ci, prev[1] and other)
+    for ci, other in by_cls.values():
         inst = V(ref="#inst", cls=ci)
         for v in list(ci.scope.vars.values()):
             fn = M(v, "func")
             if fn is not None and isinstance(fn.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if other and fn.interp.depth == 0:
+                    self.ctx.command_spans.add((fn.interp.file, fn.node.lineno, fn.node.end_lineno or fn.node.lineno))
                 n = len(fn.node.args.args) - 1
-                self.invoke(fn, [Val() for _ in range(max(n, 0))], {}, ph, inst)
+                self.invoke(fn, [Val() for _ in range(max(n, 0))], {}, "command" if other else ph, inst)
     return Val()
 
 

@@ -117,6 +117,7 @@ class ScanFeatures:
 
     setup_keyword_total: int = 0       # dangerous keywords inside setup.py only
     setup_import_keyword_total: int = 0   # ...and in the local modules setup.py imports (its install hook can run them)
+    setup_keyword_lines: list = field(default_factory=list)   # [(file, line, keyword, hits)] of setup_keyword_total
     setup_network: bool = False        # network call at install time
     setup_hidden_shell: bool = False   # powershell/EncodedCommand/pythonw at install time
 
