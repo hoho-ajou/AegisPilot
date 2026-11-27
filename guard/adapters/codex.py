@@ -8,6 +8,8 @@ Codex PreToolUse hook contract (https://learn.chatgpt.com/docs/hooks.md, read 20
            tool_input.command ("*** Add File: <path>" / "*** Update File: <path>" / "*** Delete File: <path>")
   - stdout: {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
             "permissionDecisionReason": "..."}}; plain text on stdout is ignored
+  - stdout may also carry a top-level "systemMessage" (alone, or next to a deny): Codex shows it to the person as a
+    warning. The guard's notice goes there (codex-rs hooks/src/engine/output_parser.rs, rust-v0.162.0).
   - "ask" is "parsed but not supported yet": Codex marks the hook as failed and RUNS the tool call. So this adapter
     never answers "ask" - a CONFIRM becomes a refusal with the same reason (SUPPORTS_CONFIRM = False).
   - hooks live in ~/.codex/hooks.json, <repo>/.codex/hooks.json or [hooks] in config.toml; project hooks need the
@@ -199,10 +201,17 @@ def _for_codex(text: str) -> str:
 
 
 def answer(action: str, reason: str, notice: str = "") -> str | None:
+    """deny + reason for a refusal (a CONFIRM arrives here already turned into one: hook_runtime.emit). notice = what
+    the person should see: Codex shows a top-level "systemMessage" as a warning, next to a deny or alone (an allow
+    that has something to tell the person). Nothing to say -> None (empty output = the call goes on)."""
+    notice = _for_codex(notice)
     if action not in ("confirm", "refuse", "ask", "deny"):
-        return None
-    return json.dumps({"hookSpecificOutput": {
+        return json.dumps({"systemMessage": notice}, ensure_ascii=False) if action == "allow" and notice else None
+    out = {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
-        "permissionDecisionReason": reason,
-    }}, ensure_ascii=False)
+        "permissionDecisionReason": _for_codex(reason),
+    }}
+    if notice:
+        out["systemMessage"] = notice
+    return json.dumps(out, ensure_ascii=False)
