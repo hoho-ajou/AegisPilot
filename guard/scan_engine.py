@@ -131,6 +131,7 @@ class ScanFeatures:
     skipped_members: list = field(default_factory=list)   # [(name, reason)] members with unsafe names the extractor skipped
     dependencies: list = field(default_factory=list)   # direct deps that apply to a plain install [{name, spec, extras}]
     requires_dist: list = field(default_factory=list)  # the release's raw Requires-Dist (extras asked for are applied later)
+    url_dependencies: list = field(default_factory=list)   # [{name, url, where}] `name @ <url>` outside PyPI (collect.off_pypi)
     deps_error: str | None = None
 
     min_edit_distance: int | None = None
@@ -442,12 +443,20 @@ def scan_package(name: str, version: str | None = None) -> Verdict:
     def fetch(dest: Path, art: dict) -> list:
         _, files = pypi.fetch(name, version, dest, art, meta)
         features.artifact, features.artifact_kind = art.get("artifact"), art.get("artifact_kind")
+        # an sdist's dependencies may live only in setup.py (its PKG-INFO then has no Requires-Dist)
+        try:
+            for setup in rule_engine.install_time_setups(RULESET, files):
+                found = collect.parse_requires(collect.setup_py_requires(setup), own=name)
+                features.url_dependencies += collect.off_pypi(found, "setup.py install_requires")
+        except Exception:                                 # noqa: BLE001 - an extra reading; the scan goes on
+            pass
         return files
 
     def release(art: dict, stop) -> None:
         rel_box["rel"] = rel = collect.fetch_release(name, resolved, meta)
         features.requires_dist = list(rel.get("info", {}).get("requires_dist") or [])
         features.dependencies = collect.fetch_requires(name, resolved, meta, rel=rel)
+        features.url_dependencies += collect.off_pypi(features.dependencies, "release metadata (Requires-Dist)")
 
     def ml(art: dict, stop):
         art["release_done"].wait(60)

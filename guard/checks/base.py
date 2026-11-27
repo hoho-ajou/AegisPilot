@@ -45,6 +45,21 @@ class Outcome:
         """A source the check could not read: a REVIEW that says so, never a silent pass."""
         self.add(unscanned_record({"kind": kind, "text": text, "reason": reason}), "NEEDS_HUMAN_REVIEW")
 
+    def url_dependencies(self, name: str, version, features, via: str | None = None) -> None:
+        """A PyPI package's own dependencies given as `dep @ <url>` outside PyPI (features.url_dependencies): pip
+        installs what that address serves, so each is a REVIEW naming it - the same record as `pip install <url>`."""
+        seen = set()
+        for d in getattr(features, "url_dependencies", None) or []:
+            if (d["name"], d["url"]) in seen:
+                continue
+            seen.add((d["name"], d["url"]))
+            of = f"{name} {version}" if version else name
+            rec = unscanned_record({"kind": "vcs_or_url", "text": f"{d['name']} @ {d['url']}",
+                                    "reason": f"a dependency of {of} ({d['where']}) installed from this address, outside "
+                                              f"PyPI: its code is not scanned"})
+            rec["via"] = clean(" → ".join(x for x in (via or name, d["name"]) if x), 160)
+            self.add(rec, "NEEDS_HUMAN_REVIEW", dependency=True)
+
 
 @dataclass
 class Check:
