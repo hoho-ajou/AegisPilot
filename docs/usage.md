@@ -148,8 +148,8 @@ These actions are:
 
 - editing, moving or deleting guard files, the installed plugins folder, `.aegis/` in a project, or `~/.aegis/`;
 - `claude plugin disable` or `claude plugin uninstall` of `aegis-pilot`, or removing its marketplace;
-- editing an agent settings file so that a guard hook disappears, the plugin is disabled (`"enabledPlugins"` set to `false`), or `"disableAllHooks"` is turned on;
-- shell commands that write agent settings files, including `claude config set` of `hooks`, `disableAllHooks` or `enabledPlugins`, and starting the agent with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` set;
+- editing an agent settings file so that a guard hook disappears, the plugin is disabled (`"enabledPlugins"` set to `false`), `"disableAllHooks"` is turned on, or Codex's `[features] hooks` is set to `false`;
+- shell commands that write agent settings files, including `claude config set` of `hooks`, `disableAllHooks` or `enabledPlugins`, `codex features disable hooks`, and starting the agent with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` set;
 - running `guard_cli.py installs`, `repair`, `system-install`, `system-uninstall`, `ml-install` or `ml-uninstall` through the agent.
 
 Reading these files is not affected.

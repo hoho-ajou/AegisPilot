@@ -66,7 +66,10 @@ def snippet() -> dict:
 
 
 def codex_snippet() -> dict:
-    hook = {"type": "command", "command": f"python3 {PY_FLAGS} {HERE / 'hooks' / 'codex_pretooluse.py'}", "timeout": HOOK_TIMEOUT_SECONDS}
+    # Codex runs a hook command with `$SHELL -lc`: the path is quoted, so a folder with a space or a shell character in
+    # its name still names this file (always single-quoted)
+    script = "'" + str(HERE / 'hooks' / 'codex_pretooluse.py').replace("'", "'\\''") + "'"
+    hook = {"type": "command", "command": f"python3 {PY_FLAGS} {script}", "timeout": HOOK_TIMEOUT_SECONDS}
     return {"hooks": {"PreToolUse": [{"matcher": "^(Bash|apply_patch)$", "hooks": [hook]}]}}
 
 
