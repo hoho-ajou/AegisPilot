@@ -2796,9 +2796,26 @@ def _h_regset(self, ref, args, kw, sc, ph, node):
     return Val()
 
 
+def _common_commands() -> set:
+    try:
+        import rule_engine
+        return rule_engine.current().common_commands
+    except Exception:                                       # noqa: BLE001 - used on its own, outside the guard folder
+        return set()
+
+
 @_h("setuptools.setup", "distutils.core.setup")
 def _h_setup(self, ref, args, kw, sc, ph, node):
-    """setup(cmdclass={...}): the command classes' methods run during the build / install."""
+    """setup(cmdclass={...}): the command classes' methods run during the build / install. setup(scripts=[...]): files
+    copied into the environment's bin folder under their own name; one named like a common command (python, pip, sh:
+    signals.json "commands") runs instead of the real one once the environment is active (the wheel form of this is the
+    static rule command_shadowing)."""
+    sv = kw.get("scripts")
+    dist = re.sub(r"[-_.]+", "-", text(kw["name"]) or "").lower() if "name" in kw else ""
+    for item in (self.iter_items(sv) or []) if sv is not None and sv.known else []:
+        name = (text(item) or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if name and name in _common_commands() and not (dist and name.startswith(dist)):    # pip ships pip
+            self.emit("installs_shadowing_script", ph, node, f"scripts= installs {text(item)} as the command '{name}'")
     cmd = kw.get("cmdclass")
     for cv in (cmd.c.values() if cmd is not None and cmd.known and isinstance(cmd.c, dict) else []):
         ci = M(cv, "cls")

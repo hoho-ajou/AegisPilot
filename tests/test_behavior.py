@@ -198,6 +198,15 @@ class PyPhases(unittest.TestCase):
         ctx = behavior.analyze_files(sorted(root.rglob("*")), feats)
         self.assertIn("runs_shipped_binary", {f for (f, _ph, _file, _line) in ctx.facts})
 
+    def test_setup_scripts_named_like_a_command(self):
+        got = py_facts({"setup.py": "from distutils.core import setup\nsetup(name='tool', scripts=['bin/python'])\n",
+                        "bin/python": "PK\x03\x04\x00\x00data"}, sdist=True)
+        self.assertIn(("installs_shadowing_script", "install"), got)
+        for code in ("from setuptools import setup\nsetup(name='tool', scripts=['bin/tool-run', 'scripts/migrate.py'])\n",
+                     "from setuptools import setup\nsetup(name='pip-tools', scripts=['bin/pip-sync'])\n",
+                     "from setuptools import setup\nsetup(name='pipx', scripts=['bin/pipx'])\n"):
+            self.assertNotIn(("installs_shadowing_script", "install"), py_facts({"setup.py": code}, sdist=True))
+
     def test_native_kind(self):
         import safe_extract
         pe = bytearray(b"MZ" + b"\x00" * 200)
