@@ -137,9 +137,9 @@
       "quick": ["publish"]
     },
     "js_obfuscator_io": {
-      "description": "JavaScript run through obfuscator.io-style mangling (_0x… names and a string table read through a decoder function). Normal minifiers do not produce these names",
-      "regex": ["\\bfunction\\s+_0x[0-9a-f]{4,6}\\s*\\(\\s*_0x[0-9a-f]{4,6}\\s*,", "\\b(const|var|let)\\s+_0x[0-9a-f]{4,6}\\s*=\\s*_0x[0-9a-f]{4,6}\\s*[;,]", "\\b_0x[0-9a-f]{4,6}\\s*=\\s*_0x[0-9a-f]{4,6}\\s*-\\s*0x[0-9a-f]+"],
-      "quick": ["_0x"]
+      "description": "JavaScript run through obfuscator.io-style mangling (_0x… names and a string table read through a decoder function, or, with other names, the table's checksum rotation loop `while(!![]){try{const x=parseInt(...)`). Normal minifiers do not produce these names or this loop",
+      "regex": ["\\bfunction\\s+_0x[0-9a-f]{4,6}\\s*\\(\\s*_0x[0-9a-f]{4,6}\\s*,", "\\b(const|var|let)\\s+_0x[0-9a-f]{4,6}\\s*=\\s*_0x[0-9a-f]{4,6}\\s*[;,]", "\\b_0x[0-9a-f]{4,6}\\s*=\\s*_0x[0-9a-f]{4,6}\\s*-\\s*0x[0-9a-f]+", "while\\s*\\(\\s*!!\\[\\]\\s*\\)\\s*\\{\\s*try\\s*\\{\\s*(const|var|let)\\s+[\\w$]+\\s*=\\s*-?\\s*parseInt\\s*\\("],
+      "quick": ["_0x", "!![]"]
     },
     "shell_raw_address": {
       "description": "A shell command contacts a bare IP address, or an http host on an unusual port (curl, wget, nc), the way install-time beacons and data drops do. Loopback and private addresses are left out",
