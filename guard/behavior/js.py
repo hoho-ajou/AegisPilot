@@ -6,7 +6,9 @@ next statement boundary. An abstract evaluator then walks the program with the s
 
   values    literals, + and templates, string / array / Buffer methods, atob, String.fromCharCode, Buffer.from(..,
             'base64'|'hex'), zlib inflate/gunzip, decodeURIComponent; short local functions and arrows are evaluated with
-            their arguments (depth limit), so `['ev','al'].join('')` or `x.split('').reverse().join('')` is a known value
+            their arguments (depth limit), so `['ev','al'].join('')` or `x.split('').reverse().join('')` is a known value;
+            a local function called with literal arguments is first run for real (js_exact: loops, branches, a
+            custom XOR / shuffle decoder, obfuscator.io's string table and its rotation loop)
   names     require / import aliases, destructuring, global / globalThis / window, process.mainModule.require,
             obj['ev' + 'al'], escaped identifiers and strings; a sensitive function reached through a computed or
             escaped name keeps a `hidden` mark
@@ -28,7 +30,7 @@ import re
 import urllib.parse
 import zlib
 
-from . import LimitExceeded
+from . import LimitExceeded, js_exact
 from .values import (DECODED, LOCAL, NET, NOVAL, SECRET, SECRET_ENV, SYSINFO, UNKNOWN, Val, endpoint_class,
                      is_secret_env, path_class, policy)
 
@@ -397,7 +399,7 @@ class Parser:
                 self.i += 1
                 d = self.declarations(v)
                 self.semi()
-                return d
+                return d + (v,)
             if v == "function" or (v == "async" and self.peek().v == "function" and not self.peek().nl):
                 f = self.function()
                 return ("fundecl", pos, f)
@@ -429,7 +431,7 @@ class Parser:
                 test = self.expression()
                 self.expect(")")
                 self.semi()
-                return ("loop", pos, None, test, None, body)
+                return ("loop", pos, None, test, None, body, True)          # do-while: the body runs first
             if v in ("return", "throw"):
                 self.i += 1
                 e = None
@@ -439,10 +441,11 @@ class Parser:
                 return (v, pos, e)
             if v in ("break", "continue"):
                 self.i += 1
+                label = None
                 if self.tok.t == "name" and not self.tok.nl:
-                    self.i += 1
+                    label = self.next().v
                 self.semi()
-                return ("empty", pos)
+                return (v, pos, label)
             if v == "try":
                 self.i += 1
                 body = self.block()
@@ -519,21 +522,21 @@ class Parser:
             self.no_in = True
             try:
                 if self.tok.t == "name" and self.tok.v in ("var", "let", "const") and self.peek().v not in ("in", "of", "="):
-                    self.i += 1
+                    kind = self.next().v
                     pat = self.binding()
                     if self.tok.v in ("of", "in") and self.tok.t == "name":
-                        kind = self.next().v
+                        how = self.next().v
                         self.no_in = False
-                        it = self.assign() if kind == "of" else self.expression()
+                        it = self.assign() if how == "of" else self.expression()
                         self.expect(")")
-                        return ("forof", pos, kind, pat, it, self.statement())
+                        return ("forof", pos, how, pat, it, self.statement(), kind)
                     decls = []
                     init_v = self.assign() if self.eat("=") else None
                     decls.append((pat, init_v))
                     while self.eat(","):
                         p2 = self.binding()
                         decls.append((p2, self.assign() if self.eat("=") else None))
-                    init = ("var", pos, decls)
+                    init = ("var", pos, decls, kind)
                 else:
                     e = self.expression()
                     if self.tok.v in ("of", "in") and self.tok.t == "name":
@@ -861,8 +864,7 @@ class Parser:
                 self.depth -= 1
         e = self.lhs()
         if self.tok.t == "punc" and self.tok.v in ("++", "--") and not self.tok.nl:
-            self.i += 1
-            return ("update", t.pos, e)
+            return ("update", t.pos, e, self.next().v)
         return e
 
     def args(self):
@@ -1200,6 +1202,10 @@ class Analyzer:
         self.cur_scope = self.globals
         if scope is None:
             self.globals.vars.update({"__dirname": Val(rel_dir), "__filename": Val(file)})
+        # exact runs (js_exact): properties set on functions, var names per body, functions that gave up
+        self.fn_props: dict = {}
+        self.var_names: dict = {}
+        self.exact_fails: dict = {}
 
     # ---------------------------------------------------------------- bookkeeping
     def step(self):
@@ -1845,6 +1851,13 @@ class Analyzer:
             return UNKNOWN
         node = f.node
         nid = id(node)
+        # a local function called with literal arguments (a string decoder, a table rotation) is first run for real;
+        # anything that is not plain computation sends it back to the abstract walk below
+        if not leftover and this is None and all(js_exact.simple_arg(a, _meta) for a in args):
+            r = js_exact.try_call(self, f, args)
+            if r is not None:
+                self.reached.add(nid)
+                return r
         if not leftover:
             if f in self.stack or len(self.stack) >= self.call_depth_limit or f.calls > 24:
                 return Val(NOVAL, _tags(*args))
