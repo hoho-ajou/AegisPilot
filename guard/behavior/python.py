@@ -407,7 +407,9 @@ class Interp:
         a, b = getattr(node, "lineno", 0), getattr(node, "end_lineno", 0)
         if not a or not b:
             return True
-        return RELEVANT.search("\n".join(self.lines[a - 1:b])) is not None
+        body = "\n".join(self.lines[a - 1:b])
+        # an import can run downloaded code once something was downloaded into a folder (Interp.imp_downloaded)
+        return RELEVANT.search(body) is not None or bool(self.sh.file_tags) and "import" in body
 
     # ----------------------------------------------------------------- statements
     def block(self, stmts, sc, ph, definite=True):
@@ -723,10 +725,18 @@ class Interp:
                 interp = self.ctx.py_scopes.get(key)
         return V(ref="#mod", mod=name, interp=interp)
 
+    def imp_downloaded(self, name: str, ph, node):
+        """An import of a module the package does not ship from a folder downloaded content was put in (a zip fetched at
+        import and copied into the package folder, then `from .toolkit.mod import f`): running downloaded code."""
+        if name and self.sh.file_tags and self.under_downloaded_dir(name.replace(".", "/") + ".py"):
+            self.emit("download_exec", ph, node)
+
     def imp(self, st, sc, ph):
         if isinstance(st, ast.Import):
             for a in st.names:
                 local = self.local_module(a.name)
+                if not local:
+                    self.imp_downloaded(a.name, ph, st)
                 if local:
                     mv = self.load_module(local, ph)
                     if a.asname:
@@ -744,6 +754,9 @@ class Interp:
             base = base[:len(base) - up] if up else base
             mod = ".".join([p for p in base if p] + ([mod] if mod else []))
         local = self.local_module(mod) if mod else None
+        if not local and self.sh.file_tags and (st.level or any(m.split(".")[0] == mod.split(".")[0]
+                                                                for m in self.ctx.modules)):
+            self.imp_downloaded(mod, ph, st)
         for a in st.names:
             if a.name == "*":
                 if local:
@@ -1418,6 +1431,14 @@ class Interp:
         if obj.ref == "#opener" and name == "open":
             return self.h_urlopen("urllib.request.urlopen", args, kw, sc, ph, node)
         if obj.ref == "#zip":
+            if NET in obj.tags:
+                # a downloaded archive: what it unpacks is downloaded content, and so are the members it hands out
+                if name in ("extractall", "extract"):
+                    self.taint_path(_arg(args, kw, 0 if name == "extractall" else 1, "path"), {NET})
+                    return Val()
+                if name in ("open", "read", "extractfile", "getmembers", "getnames", "namelist", "infolist",
+                            "__enter__"):
+                    return obj if name == "__enter__" else V(NOVAL, {NET})
             if name in ("write",) and args:
                 for t in texts(args[0]):
                     if path_class(t) == "credential":
@@ -1630,6 +1651,8 @@ class Interp:
             if self.ctx.was_downloaded(t):
                 read_tags.add(NET)
             read_tags |= self.sh.file_tags.get(self.ctx._norm(t), set())
+            if self.under_downloaded_dir(t):
+                read_tags.add(NET)
         if CRED_PATH in pv.tags:
             read_tags.add(SECRET)
         if NET_FILE in pv.tags:
@@ -1653,6 +1676,11 @@ class Interp:
                 self.sh.file_tags[key] = self.sh.file_tags.get(key, set()) | set(tags)
                 if NET in tags and PH not in t.replace("\\", "/").rsplit("/", 1)[-1]:
                     self.ctx.add_downloaded(t)
+
+    def under_downloaded_dir(self, t: str) -> bool:
+        """A path inside a folder that downloaded content was unpacked or copied into."""
+        parts = self.ctx._norm(t).split("/")
+        return any(NET in self.sh.file_tags.get("/".join(parts[:i]), ()) for i in range(1, len(parts)))
 
     def write_file(self, pv: Val, data: Val, ph, node, fobj: Val | None = None):
         """Data written to a path: an autostart place is persistence; fetched data makes it a downloaded file."""
@@ -2714,8 +2742,19 @@ def _h_zip(self, ref, args, kw, sc, ph, node):
         out = self.binop(ast.Add(), base, Val("." + (fmt if isinstance(fmt, str) else "zip")))
         self.taint_path(out, tags)
         return Val(out.c, out.tags | frozenset(tags), None, out.meta)
-    pv = args[0] if args else Val()
-    return V(NOVAL, frozenset(), "#zip", path=pv)
+    pv = _arg(args, kw, 0, "name" if ref == "tarfile.open" else "file")
+    src = kw.get("fileobj", pv)
+    # an archive of downloaded bytes or of a downloaded file (see the #zip methods)
+    net = NET in src.tags or NET_FILE in src.tags or (src.ref != "#file" and NET in self.open_file(src, "r", ph, node).tags)
+    return V(NOVAL, frozenset({NET}) if net else frozenset(), "#zip", path=pv)
+
+
+@_h("shutil.unpack_archive")
+def _h_unpack(self, ref, args, kw, sc, ph, node):
+    src, dst = _arg(args, kw, 0, "filename"), _arg(args, kw, 1, "extract_dir")
+    if NET in self.open_file(src, "r", ph, node).tags:
+        self.taint_path(dst, {NET})
+    return Val()
 
 
 # --- network
