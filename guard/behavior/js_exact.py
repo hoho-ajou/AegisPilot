@@ -26,6 +26,10 @@ RUN_STEPS = 1_000_000
 PACKAGE_STEPS = 4_000_000
 MAX_DEPTH = 60                     # nested exact calls (Python recursion stays far below its limit)
 MAX_LEN = 200_000                  # array length
+# values taken over from the abstract walk per run: a helper that writes into a large table (katex's defineSymbol into
+# its symbol map) would copy the whole table on every call; such a run gives up instead
+MAX_CONVERT = 4_000
+LAZY_DICT = 32                     # objects larger than this are read lazily (LDict)
 FAILS_PER_FUNC = 3                 # a function that gave up this often is not tried again
 
 
@@ -68,6 +72,18 @@ class Fn:
 
     def __init__(self, node, env, func=None, val=None):
         self.node, self.env, self.func, self.val, self.props = node, env, func, val, {}
+
+
+class LDict:
+    """A large object of the abstract walk (a lookup table), read item by item: only what the run touches is copied,
+    and what it writes is kept aside until the run finishes."""
+    __slots__ = ("val", "writes")
+
+    def __init__(self, val):
+        self.val, self.writes = val, {}
+
+    def has(self, k) -> bool:
+        return k in self.writes or k in self.val.c
 
 
 class Builtin:
@@ -123,6 +139,8 @@ class Exact:
         self.UNDEF = _js.UNDEF
         self.an = an
         self.steps = 0
+        self.converted = 0
+        self.lazy_written: list = []
         self.next_check = 4096
         self.depth = 0
         self.overlay: dict = {}            # (id(abstract scope), name) -> value written in this run
@@ -179,10 +197,15 @@ class Exact:
             return c
         if isinstance(c, (bytes, bytearray)):
             return bytes(c)
+        if isinstance(c, dict) and len(c) > LAZY_DICT:
+            out = LDict(v)
+            self.conv[key] = out
+            return out
         if isinstance(c, (list, dict)):
-            if len(c) > MAX_LEN:
+            self.converted += len(c) + 1
+            if self.converted > MAX_CONVERT:
                 raise Bail
-            self.tick(len(c) // 8)
+            self.tick(4 * (len(c) + 1))                 # a copied item costs about four steps
             out = JArr() if isinstance(c, list) else {}
             self.conv[key] = out
             self.back[id(out)] = v
@@ -225,6 +248,11 @@ class Exact:
                 v.c.clear()
                 v.c.update(items)
             return v
+        if isinstance(x, LDict):
+            for k, i in x.writes.items():
+                x.val.c[k] = self.to_val(i, memo)
+            x.writes.clear()
+            return x.val
         if isinstance(x, Fn):
             if x.func is not None:
                 if x.props:
@@ -258,6 +286,8 @@ class Exact:
         for i in list(self.dirty):
             if i in self.objs:
                 self.to_val(self.objs[i], memo)
+        for obj in self.lazy_written:
+            self.to_val(obj, memo)
         # a function made here and never run (a closure handed back, a helper nobody called) is still read later
         # by the abstract walk as a never-called function, like any other
         for nid, (node, env) in self.created.items():
@@ -806,7 +836,7 @@ class Exact:
         if isinstance(x, list):
             self.tick(len(x))
             return ",".join("" if i is None or i is self.UNDEF else self.to_string(i) for i in x)
-        if isinstance(x, dict):
+        if isinstance(x, (dict, LDict)):
             return "[object Object]"
         raise Bail                                              # a function's source text, a Buffer, ...
 
@@ -885,6 +915,17 @@ class Exact:
             if k in ("toString", "valueOf", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"):
                 raise Bail
             return U
+        if isinstance(obj, LDict):
+            k = key if isinstance(key, str) else self.js._num_str(key)
+            if k in obj.writes:
+                return obj.writes[k]
+            if k in obj.val.c:
+                return self.to_x(obj.val.c[k])
+            if k == "hasOwnProperty":
+                return Builtin("obj.hasOwnProperty")
+            if k in ("toString", "valueOf", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"):
+                raise Bail
+            return U
         if _is_num(obj) or isinstance(obj, bool):
             return Builtin("num." + key) if key in ("toString", "toFixed", "valueOf") else U
         if isinstance(obj, Fn):
@@ -940,6 +981,9 @@ class Exact:
                 raise Bail
             obj[key if isinstance(key, str) else self.js._num_str(key)] = v
             self.mutate(obj)
+        elif isinstance(obj, LDict):
+            obj.writes[key if isinstance(key, str) else self.js._num_str(key)] = v
+            self.lazy_written.append(obj)
         elif isinstance(obj, Fn):
             obj.props[key] = v
         elif isinstance(obj, (str, bool, int, float)):
@@ -1155,6 +1199,9 @@ class Exact:
                 return False
             return {"<": x < y, ">": x > y, "<=": x <= y, ">=": x >= y}[op]
         if op == "in":
+            if isinstance(b, LDict):
+                k = self.prop_key(a)
+                return b.has(k if isinstance(k, str) else js._num_str(k))
             if isinstance(b, dict):
                 return self.prop_key(a) in b if isinstance(self.prop_key(a), str) else js._num_str(a) in b
             if isinstance(b, list):
@@ -1249,6 +1296,9 @@ class Exact:
             return self.arr_method(recv, name, args)
         if isinstance(recv, dict) and name == "hasOwnProperty":
             return self.prop_key(a0) in recv
+        if isinstance(recv, LDict) and name == "hasOwnProperty":
+            k = self.prop_key(a0)
+            return recv.has(k if isinstance(k, str) else self.js._num_str(k))
         if _is_num(recv) or isinstance(recv, bool):
             if name == "toString":
                 radix = self.to_number(a0) if a0 is not U else 10
