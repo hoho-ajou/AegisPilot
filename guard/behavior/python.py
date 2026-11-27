@@ -310,6 +310,7 @@ class Shared:
         self.entered: set = set()
         self.file_tags: dict = {}          # normalized path -> tags of the data written there
         self.load_depth = 0
+        self.ret_net: dict = {}            # id(function node) -> NET / NET_FILE its returns had (for calls cut off by depth)
 
 
 def _shared(ctx) -> Shared:
@@ -414,7 +415,9 @@ class Interp:
         a, b = getattr(node, "lineno", 0), getattr(node, "end_lineno", 0)
         if not a or not b:
             return True
-        return RELEVANT.search("\n".join(self.lines[a - 1:b])) is not None
+        body = "\n".join(self.lines[a - 1:b])
+        # an import can run downloaded code once something was downloaded into a folder (Interp.imp_downloaded)
+        return RELEVANT.search(body) is not None or bool(self.sh.file_tags) and "import" in body
 
     # ----------------------------------------------------------------- statements
     def block(self, stmts, sc, ph, definite=True):
@@ -777,10 +780,18 @@ class Interp:
                 interp = self.ctx.py_scopes.get(key)
         return V(ref="#mod", mod=name, interp=interp)
 
+    def imp_downloaded(self, name: str, ph, node):
+        """An import of a module the package does not ship from a folder downloaded content was put in (a zip fetched at
+        import and copied into the package folder, then `from .toolkit.mod import f`): running downloaded code."""
+        if name and self.sh.file_tags and self.under_downloaded_dir(name.replace(".", "/") + ".py"):
+            self.emit("download_exec", ph, node)
+
     def imp(self, st, sc, ph):
         if isinstance(st, ast.Import):
             for a in st.names:
                 local = self.local_module(a.name)
+                if not local:
+                    self.imp_downloaded(a.name, ph, st)
                 if local:
                     mv = self.load_module(local, ph)
                     if a.asname:
@@ -798,6 +809,9 @@ class Interp:
             base = base[:len(base) - up] if up else base
             mod = ".".join([p for p in base if p] + ([mod] if mod else []))
         local = self.local_module(mod) if mod else None
+        if not local and self.sh.file_tags and (st.level or any(m.split(".")[0] == mod.split(".")[0]
+                                                                for m in self.ctx.modules)):
+            self.imp_downloaded(mod, ph, st)
         for a in st.names:
             if a.name == "*":
                 if local:
@@ -1143,6 +1157,11 @@ class Interp:
                     return Val(tuple(items) if isinstance(a.c, tuple) else items, tags)
                 return wrap(fn(ca, cb), tags, self.lim)
             return V(NOVAL, tags | {OPAQUE})
+        if isinstance(op, ast.Add) and a.known and b.known and isinstance(a.c, (list, tuple)) and \
+                type(a.c) is type(b.c):
+            # an argument list grown with unknown items (cmd += ["--base", path]) stays a list: its program is known
+            items = list(a.c) + list(b.c)
+            return Val(tuple(items) if isinstance(a.c, tuple) else items, tags)
         if isinstance(op, ast.Add):
             ta, tb = text(a), text(b)
             if (ta is not None or tb is not None) and not (isinstance(ca, (int, float)) or isinstance(cb, (int, float))):
@@ -1350,7 +1369,8 @@ class Interp:
         passed = _arg_tags(list(args) + list(kw.values()))
         if sh.call_depth >= limit and not force:
             sh.entered.add(id(node))
-            return V(NOVAL, passed)
+            # past the depth limit: what went in, and the fetched data / downloaded file the function was seen to make
+            return V(NOVAL, passed | sh.ret_net.get(id(node), frozenset()))
         sig = (id(node), ph, tuple(_sig(a) for a in args), tuple(sorted((k, _sig(v)) for k, v in kw.items())),
                id(M(self_val, "cls")) if self_val is not None else None)
         if sig in sh.cache:
@@ -1415,6 +1435,9 @@ class Interp:
         finally:
             sh.call_depth -= 1
         sh.cache[sig] = ret
+        net = (ret.tags & {NET, NET_FILE}) - passed       # made by the function (a fetch), not handed in by a caller
+        if net:
+            sh.ret_net[id(node)] = sh.ret_net.get(id(node), frozenset()) | net
         return ret
 
     # ----------------------------------------------------------------- methods of values
@@ -1464,9 +1487,23 @@ class Interp:
             return Val()
         if obj.ref == "#path":
             return self.path_method(obj, name, args, kw, sc, ph, node)
+        if obj.ref == "#fernet":
+            if name in ("decrypt", "decrypt_at_time") and args:
+                # the key is not used: AES is not in the standard library. A constant token is hidden code, like base64
+                tok = args[0]
+                return V(NOVAL, tok.tags | obj.tags | ({DECODED} if const_origin(tok) else set()))
+            return V(NOVAL, obj.tags)
         if obj.ref == "#opener" and name == "open":
             return self.h_urlopen("urllib.request.urlopen", args, kw, sc, ph, node)
         if obj.ref == "#zip":
+            if NET in obj.tags:
+                # a downloaded archive: what it unpacks is downloaded content, and so are the members it hands out
+                if name in ("extractall", "extract"):
+                    self.taint_path(_arg(args, kw, 0 if name == "extractall" else 1, "path"), {NET})
+                    return Val()
+                if name in ("open", "read", "extractfile", "getmembers", "getnames", "namelist", "infolist",
+                            "__enter__"):
+                    return obj if name == "__enter__" else V(NOVAL, {NET})
             if name in ("write",) and args:
                 for t in texts(args[0]):
                     if path_class(t) == "credential":
@@ -1683,6 +1720,8 @@ class Interp:
             if self.ctx.was_downloaded(t):
                 read_tags.add(NET)
             read_tags |= self.sh.file_tags.get(self.ctx._norm(t), set())
+            if self.under_downloaded_dir(t):
+                read_tags.add(NET)
         if CRED_PATH in pv.tags:
             read_tags.add(SECRET)
         if NET_FILE in pv.tags:
@@ -1695,12 +1734,24 @@ class Interp:
     def taint_path(self, pv, tags):
         if pv is None or not tags:
             return
-        for t in texts(pv):
-            if PH not in t:
-                key = self.ctx._norm(t)
-                self.sh.file_tags[key] = self.sh.file_tags.get(key, set()) | set(tags)
-                if NET in tags:
-                    self.ctx.add_downloaded(t)
+        # a path with unknown parts is kept by its text when enough of it is known ("<dir>/core.bin.part")
+        named = [t for t in texts(pv) if PH not in t or len(re.sub(r"[/.\\]", "", t.replace(PH, ""))) >= 3]
+        if NET in tags and named and isinstance(pv, Val) and pv.ref != "os.environ":
+            # the path value itself now names a downloaded file: it keeps that through variables, attributes, return
+            # values and arguments (the same object), so a later process start or exec of it is download_exec. Not a
+            # path with (almost) nothing known: that value may be any folder of the program (an unread ROOT constant)
+            pv.tags = pv.tags | {NET_FILE}
+            pv.meta = dict(pv.meta or {}, dlfile=True)
+        for t in named:
+            key = self.ctx._norm(t)
+            self.sh.file_tags[key] = self.sh.file_tags.get(key, set()) | set(tags)
+            if NET in tags and PH not in t:
+                self.ctx.add_downloaded(t)              # by name too (was_downloaded): only a fully known path
+
+    def under_downloaded_dir(self, t: str) -> bool:
+        """A path inside a folder that downloaded content was unpacked or copied into."""
+        parts = self.ctx._norm(t).split("/")
+        return any(NET in self.sh.file_tags.get("/".join(parts[:i]), ()) for i in range(1, len(parts)))
 
     def write_file(self, pv: Val, data: Val, ph, node, fobj: Val | None = None):
         """Data written to a path: an autostart place is persistence; fetched data makes it a downloaded file."""
@@ -1716,6 +1767,13 @@ class Interp:
                     auto = True
         if auto:
             self.emit("persistence", ph, node)
+        code = text(data)
+        if isinstance(code, str):
+            # a script the code writes and may run next (python3 /tmp/x.py): the text written so far through this file
+            if fobj is not None:
+                code = fobj.meta["text"] = (fobj.meta.get("text") or "") + code
+            for t in tset[:4]:
+                self.ctx.add_written(t, code)
         if NET in data.tags or NET_FILE in data.tags:
             self.taint_path(pv, {NET})
             if fobj is not None:
@@ -1844,9 +1902,12 @@ class Interp:
         """Code run as Python: rebuilt -> analyzed again; else judged by where it came from."""
         if M(code, "codeobj") is not None:
             code = M(code, "codeobj")
-        if not code.known and M(code, "fromfile") is not None and \
-                self.run_package_file(M(code, "fromfile"), ph, node, "python"):
-            return V(NOVAL, code.tags)                   # the text of a package file: that file was read at this phase
+        if not code.known and M(code, "fromfile") is not None:
+            if self.run_package_file(M(code, "fromfile"), ph, node, "python"):
+                return V(NOVAL, code.tags)               # the text of a package file: that file was read at this phase
+            if any(self.ctx.run_written(t, "python", ph, self.file, self.line(node), self.depth)
+                   for t in texts(M(code, "fromfile"))[:4]):
+                return V(NOVAL, code.tags)               # a file this code wrote a string to: that string was read
         known = [c for c in cands(code) if isinstance(c.s(), str)]
         for c in known[:4]:
             src = c.s()
@@ -1929,6 +1990,10 @@ class Interp:
             if t is not None:
                 program = t.split()[0] if t.split() else None
         info = {"programs": [], "sysinfo": False, "network": False}
+        listed = v.known and isinstance(v.c, (list, tuple))
+        # a command string carries the taint of every part: a downloaded file is run only when it is the program
+        # ("<file> --flag"), not when a known program gets it ("tar xzf <file>"; the shell checks the program by path)
+        runs_file = NET_FILE in (prog_val.tags if prog_val is not None else ()) and (listed or PH in (program or PH))
         if program and PH in program and PH not in program.replace("\\", "/").rsplit("/", 1)[-1]:
             program = program.replace("\\", "/").rsplit("/", 1)[-1]          # unknown folder, known program
         if cmd is not None and program and PH not in program:
@@ -1938,12 +2003,15 @@ class Interp:
             if ph in ("install", "interpreter_start") and prog not in self.ctx.pol.build and \
                     not (prog.startswith("python") and len(prog) < 12):
                 self.emit("install_process", ph, node)
-            if NET_FILE in (prog_val.tags if prog_val is not None else ()):
+            if runs_file:
                 self.emit("download_exec", ph, node)
         else:
             pv = prog_val if prog_val is not None else v
             if v.known and isinstance(v.c, (list, tuple)):
                 pv = Val(NOVAL, pv.tags - {OPAQUE, ENV})   # a program with an argument list is not code text
+            elif NET_FILE in pv.tags and not (M(pv, "dlfile") or pv.ref == "#path" or text(pv) is not None):
+                # an unknown argument list that only holds a downloaded file somewhere (cmd += ["--base", dir])
+                pv = Val(NOVAL, pv.tags - {NET_FILE})
             self.judge_unknown_exec(pv, ph, node)
         if ph in ("install", "interpreter_start") and cmd is not None:
             self.runs_package_files(v, cmd, ph, node, kw)
@@ -2637,6 +2705,12 @@ def _h_decoder(self, ref, args, kw, sc, ph, node):
     return _decode(self, fns[name], args)
 
 
+@_h("cryptography.fernet.Fernet", "fernet.Fernet", "cryptography.fernet.MultiFernet")
+def _h_fernet(self, ref, args, kw, sc, ph, node):
+    """Fernet(key): its decrypt() is a decoder (see Interp.method)."""
+    return V(NOVAL, T(*args), "#fernet")
+
+
 @_h("base64.b64encode", "base64.encodebytes", "base64.urlsafe_b64encode", "base64.b32encode", "base64.b16encode",
     "binascii.hexlify", "binascii.b2a_hex", "binascii.b2a_base64", "zlib.compress", "urllib.parse.quote",
     "urllib.parse.quote_plus", "urllib.parse.urlencode", "base64.standard_b64encode")
@@ -2804,8 +2878,19 @@ def _h_zip(self, ref, args, kw, sc, ph, node):
         out = self.binop(ast.Add(), base, Val("." + (fmt if isinstance(fmt, str) else "zip")))
         self.taint_path(out, tags)
         return Val(out.c, out.tags | frozenset(tags), None, out.meta)
-    pv = args[0] if args else Val()
-    return V(NOVAL, frozenset(), "#zip", path=pv)
+    pv = _arg(args, kw, 0, "name" if ref == "tarfile.open" else "file")
+    src = kw.get("fileobj", pv)
+    # an archive of downloaded bytes or of a downloaded file (see the #zip methods)
+    net = NET in src.tags or NET_FILE in src.tags or (src.ref != "#file" and NET in self.open_file(src, "r", ph, node).tags)
+    return V(NOVAL, frozenset({NET}) if net else frozenset(), "#zip", path=pv)
+
+
+@_h("shutil.unpack_archive")
+def _h_unpack(self, ref, args, kw, sc, ph, node):
+    src, dst = _arg(args, kw, 0, "filename"), _arg(args, kw, 1, "extract_dir")
+    if NET in self.open_file(src, "r", ph, node).tags:
+        self.taint_path(dst, {NET})
+    return Val()
 
 
 # --- network
@@ -2858,8 +2943,7 @@ def _h_urlretrieve(self, ref, args, kw, sc, ph, node):
     url = _arg(args, kw, 0, "url")
     self.send(url, [url], ph, node)
     dst = _arg(args, kw, 1, "filename" if ref.startswith("urllib") else "out")
-    if dst.known or M(dst, "partial"):
-        self.taint_path(dst, {NET})
+    self.taint_path(dst, {NET})
     return Val((Val(dst.c, dst.tags | {NET_FILE}, None, dst.meta), V(NOVAL, {NET})), frozenset({NET}),
                None, {"pair": [Val(dst.c, dst.tags | {NET_FILE}, None, dst.meta), V(NOVAL, {NET})]})
 
