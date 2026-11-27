@@ -74,7 +74,7 @@
                        "pkg-config", "llvm-config", "xcrun", "xcode-select", "uname", "which", "where", "whereis", "sw_vers", "lsb_release",
                        "ldconfig", "rustc", "cargo", "go", "javac", "mvn", "gradle", "ant", "npm", "yarn", "pnpm", "npx", "node-gyp", "tsc",
                        "python", "python3", "python2", "py", "sys.executable", "sh ./configure", "./configure", "configure", "autoreconf",
-                       "autoconf", "automake", "libtool", "svnversion", "patch", "install_name_tool", "otool", "patchelf", "strip", "lipo", "codesign",
+                       "autoconf", "automake", "libtool", "svnversion", "patch", "install_name_tool", "otool", "patchelf", "strip", "lipo", "codesign", "dsymutil",
                        "echo", "true", "test", "mkdir", "cp", "mv", "rm", "ln", "touch", "chmod", "tar", "unzip", "pip-compile", "pybind11-config",
                        "conda", "brew", "apt-get", "dpkg", "rpm", "nproc", "sysctl", "getconf", "ccache", "sccache", "doxygen", "sphinx-build",
                        "pandoc", "msgfmt", "pyrcc5", "pyuic5", "rcc", "uic", "moc", "qmake", "flex", "bison", "yacc", "lex", "m4", "perl", "node"],
