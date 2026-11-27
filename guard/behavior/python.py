@@ -302,6 +302,7 @@ class Shared:
         self.entered: set = set()
         self.file_tags: dict = {}          # normalized path -> tags of the data written there
         self.load_depth = 0
+        self.ret_net: dict = {}            # id(function node) -> NET / NET_FILE of what it returned (calls cut off by depth)
 
 
 def _shared(ctx) -> Shared:
@@ -1290,7 +1291,8 @@ class Interp:
         passed = _arg_tags(list(args) + list(kw.values()))
         if sh.call_depth >= limit and not force:
             sh.entered.add(id(node))
-            return V(NOVAL, passed)
+            # past the depth limit: what went in, and the fetched data / downloaded file the function was seen to return
+            return V(NOVAL, passed | sh.ret_net.get(id(node), frozenset()))
         sig = (id(node), ph, tuple(_sig(a) for a in args), tuple(sorted((k, _sig(v)) for k, v in kw.items())),
                id(M(self_val, "cls")) if self_val is not None else None)
         if sig in sh.cache:
@@ -1355,6 +1357,9 @@ class Interp:
         finally:
             sh.call_depth -= 1
         sh.cache[sig] = ret
+        net = ret.tags & {NET, NET_FILE}
+        if net:
+            sh.ret_net[id(node)] = sh.ret_net.get(id(node), frozenset()) | net
         return ret
 
     # ----------------------------------------------------------------- methods of values
@@ -1637,11 +1642,16 @@ class Interp:
     def taint_path(self, pv, tags):
         if pv is None or not tags:
             return
+        if NET in tags and isinstance(pv, Val) and pv.ref != "os.environ":
+            # the path value itself now names a downloaded file: it keeps that through variables, attributes, return
+            # values and arguments (the same object), so a later process start or exec of it is download_exec
+            pv.tags = pv.tags | {NET_FILE}
         for t in texts(pv):
-            if PH not in t:
+            # a path with unknown parts is kept by its text when enough of it is known ("<dir>/core.bin.part")
+            if PH not in t or len(re.sub(r"[/.\\]", "", t.replace(PH, ""))) >= 3:
                 key = self.ctx._norm(t)
                 self.sh.file_tags[key] = self.sh.file_tags.get(key, set()) | set(tags)
-                if NET in tags:
+                if NET in tags and PH not in t.replace("\\", "/").rsplit("/", 1)[-1]:
                     self.ctx.add_downloaded(t)
 
     def write_file(self, pv: Val, data: Val, ph, node, fobj: Val | None = None):
@@ -1880,6 +1890,10 @@ class Interp:
             if t is not None:
                 program = t.split()[0] if t.split() else None
         info = {"programs": [], "sysinfo": False, "network": False}
+        listed = v.known and isinstance(v.c, (list, tuple))
+        # a command string carries the taint of every part: a downloaded file is run only when it is the program
+        # ("<file> --flag"), not when a known program gets it ("tar xzf <file>"; the shell checks the program by path)
+        runs_file = NET_FILE in (prog_val.tags if prog_val is not None else ()) and (listed or PH in (program or PH))
         if program and PH in program and PH not in program.replace("\\", "/").rsplit("/", 1)[-1]:
             program = program.replace("\\", "/").rsplit("/", 1)[-1]          # unknown folder, known program
         if cmd is not None and program and PH not in program:
@@ -1889,7 +1903,7 @@ class Interp:
             if ph in ("install", "interpreter_start") and prog not in self.ctx.pol.build and \
                     not (prog.startswith("python") and len(prog) < 12):
                 self.emit("install_process", ph, node)
-            if NET_FILE in (prog_val.tags if prog_val is not None else ()):
+            if runs_file:
                 self.emit("download_exec", ph, node)
         else:
             pv = prog_val if prog_val is not None else v
@@ -2754,8 +2768,7 @@ def _h_urlretrieve(self, ref, args, kw, sc, ph, node):
     url = _arg(args, kw, 0, "url")
     self.send(url, [url], ph, node)
     dst = _arg(args, kw, 1, "filename" if ref.startswith("urllib") else "out")
-    if dst.known or M(dst, "partial"):
-        self.taint_path(dst, {NET})
+    self.taint_path(dst, {NET})
     return Val((Val(dst.c, dst.tags | {NET_FILE}, None, dst.meta), V(NOVAL, {NET})), frozenset({NET}),
                None, {"pair": [Val(dst.c, dst.tags | {NET_FILE}, None, dst.meta), V(NOVAL, {NET})]})
 
