@@ -332,8 +332,10 @@ class Interp:
         self.iters = 0
         self.funcs: list[Func] = []
         self.loaded = False                 # imported by other code being analyzed (load_module), not a planned file
-        self.source = source
         source = source or ""
+        # the text is only read again by argv_names_other_command (_ARGV_WRITE, whose every branch names argv or
+        # setattr); without either word it is not kept (a large package held its whole source twice: text and lines)
+        self.source = source if ("argv" in source or "setattr" in source) else ""
         self.lines = source.splitlines() if source else []
         # for _may_yield: a function without "yield" in its text is no generator. Its lines are lines[lineno-1:
         # end_lineno] only when the text has no line break that str.splitlines knows and the parser does not
