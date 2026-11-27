@@ -1404,6 +1404,12 @@ class Interp:
             return Val()
         if obj.ref == "#path":
             return self.path_method(obj, name, args, kw, sc, ph, node)
+        if obj.ref == "#fernet":
+            if name in ("decrypt", "decrypt_at_time") and args:
+                # the key is not used: AES is not in the standard library. A constant token is hidden code, like base64
+                tok = args[0]
+                return V(NOVAL, tok.tags | obj.tags | ({DECODED} if const_origin(tok) else set()))
+            return V(NOVAL, obj.tags)
         if obj.ref == "#opener" and name == "open":
             return self.h_urlopen("urllib.request.urlopen", args, kw, sc, ph, node)
         if obj.ref == "#zip":
@@ -2509,6 +2515,12 @@ def _h_decoder(self, ref, args, kw, sc, ph, node):
            "a85decode": base64.a85decode, "unhexlify": lambda b: binascii.unhexlify(re.sub(rb"\s+", b"", b)),
            "a2b_hex": binascii.a2b_hex, "fromhex": lambda b: bytes.fromhex(b.decode("latin-1"))}
     return _decode(self, fns[name], args)
+
+
+@_h("cryptography.fernet.Fernet", "fernet.Fernet", "cryptography.fernet.MultiFernet")
+def _h_fernet(self, ref, args, kw, sc, ph, node):
+    """Fernet(key): its decrypt() is a decoder (see Interp.method)."""
+    return V(NOVAL, T(*args), "#fernet")
 
 
 @_h("base64.b64encode", "base64.encodebytes", "base64.urlsafe_b64encode", "base64.b32encode", "base64.b16encode",

@@ -79,6 +79,16 @@ class PyValues(unittest.TestCase):
         self.assertIn(("decode_exec", "import"),
                       mod("import marshal, base64\nB = 'YwAAAAAAAAAA'\nexec(marshal.loads(base64.b64decode(B)))\n"))
 
+    def test_fernet_decrypt_is_a_decoder(self):
+        # a constant token decrypted with a constant key is hidden code; one read at run time is data
+        got = mod("from cryptography.fernet import Fernet\n"
+                  "exec(Fernet(b'a2V5LWtleS1rZXkta2V5LWtleS1rZXkta2V5LWtleS0=').decrypt(b'gAAAAABtoken-token-token-token'))\n")
+        self.assertIn(("decode_exec", "import"), got)
+        self.assertIn(("decode_exec", "import"),
+                      mod("import fernet\nf = fernet.Fernet(b'k' * 44)\nexec(f.decrypt(b'gAAAAABtoken-token-token-token'))\n"))
+        self.assertEqual(mod("from cryptography.fernet import Fernet\nf = Fernet(load_key())\n"
+                             "settings = f.decrypt(open('settings.bin', 'rb').read())\n"), set())
+
     def test_decoded_but_harmless(self):
         import base64
         inner = base64.b64encode(b"x = 1 + 1\n").decode()
