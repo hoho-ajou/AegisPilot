@@ -33,6 +33,7 @@ from .values import norm_path, policy
 
 ACTION_ORDER = {"block": 0, "review": 1, None: 2}
 SHELL_SUFFIXES = (".sh", ".bash")
+PH_PY, PH_JS = "XUNKX", "\x00"           # the front ends' placeholder for an unknown part of a string (python.py, js.py)
 
 
 class LimitExceeded(Exception):
@@ -59,6 +60,7 @@ class Context:
         self.pkg_root: Path | None = None         # the package root folder of the files given
         self._aside: dict[str, Path] | None = None
         self._left: set[str] = set()
+        self._heads: dict[str, str] = {}          # members left in the archive -> what their first bytes are
         self.impure = False                       # the file being read asked about another file (facts_cache)
 
     def unread(self, rel: str, phase: str, why: str) -> None:
@@ -105,6 +107,69 @@ class Context:
     def mark_executable(self, path) -> None:
         if isinstance(path, str):
             self.executable.add(self._norm(path))
+
+    def _made_executable(self, *paths) -> bool:
+        if self.executable:
+            self.impure = True
+        known = {self._norm(e) for e in self.executable}
+        for p in paths:
+            n = self._norm(p or "")
+            if not n:
+                continue
+            if n in known:
+                return True
+            base = n.rsplit("/", 1)[-1]
+            if len(base) > 2 and any(e.rsplit("/", 1)[-1] == base for e in known):
+                return True
+        return False
+
+    def shipped_binary(self, prog: str, file: str) -> str | None:
+        """Why `prog`, the program a command line starts (argv[0]), is an executable the package ships, or None: a file
+        of the package whose first bytes are an ELF / Mach-O / PE header, or one the code made executable (chmod +x)
+        whose content is not text. Files the extraction left in the archive are known by their first bytes
+        (safe_extract.native_list). Only a path with a folder counts (`bin/x`, `./x`, `<package dir>/x`): a bare name
+        is looked up on PATH, not in the package. Native extension modules that are imported (.so / .pyd / .node)
+        never reach here: they are not started as a process."""
+        import safe_extract
+        t = (prog or "").strip().strip("'\"").replace("\\", "/")
+        if not t or t.startswith(("-", "~", "$")) or "://" in t:
+            return None
+        ph = next((p for p in (PH_PY, PH_JS) if p in t), None)
+        if ph is None and ("/" not in t or t.startswith("/") or re.match(r"^[A-Za-z]:/", t)):
+            return None
+        self.impure = True                                  # the answer depends on the package's other files
+        self._side()
+        heads = self._heads
+        if ph is not None:                                  # leading folders unknown: one shipped file must end so
+            tail = norm_rel(t.split(ph)[-1])
+            if not tail:
+                return None
+            names = [r for r, _p in self.bundled_tail(tail)] + [r for r in heads if r == tail or r.endswith("/" + tail)]
+            if len(set(names)) != 1:
+                return None
+            cands = names[:1]
+        else:
+            here = file.rsplit("/", 1)[0] if "/" in file else ""
+            cands = [norm_rel(f"{base}/{t}" if base else t) for base in (("", here) if here else ("",))]
+        for rel in cands:
+            status, path = self.bundled(rel)
+            kind = None
+            if path is not None:
+                try:
+                    with open(path, "rb") as fh:
+                        kind = safe_extract.head_kind(fh.read(safe_extract.HEAD_BYTES))
+                except OSError:
+                    continue
+            elif rel in heads:
+                kind = heads[rel]
+            elif status == "absent":
+                continue
+            if kind and kind != "data":
+                return f"{rel}: {kind} executable shipped in the package"
+            if (kind == "data" or status == "left") and self._made_executable(t, rel):
+                return f"{rel}: made executable, not a text script"
+            return None
+        return None
 
     # ---------------------------------------------------------------- code inside code
     def nested_python(self, code, phase, file, line, depth, env=None) -> None:
@@ -153,6 +218,12 @@ class Context:
                         parts = ln.strip().split("/")
                         if len(parts) > above:
                             self._left.add("/".join(parts[above:]))
+                    heads = safe_extract.native_list(Path(*root.parts[:i + 1]))
+                    for ln in (heads.read_text(errors="replace").splitlines() if heads.is_file() else ()):
+                        kind, _, name = ln.partition("\t")
+                        parts = name.strip().split("/")
+                        if len(parts) > above:
+                            self._heads.setdefault("/".join(parts[above:]), kind)
                 except OSError:
                     pass
                 break

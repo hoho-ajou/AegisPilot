@@ -1695,7 +1695,8 @@ class Interp:
         if name in ("glob", "rglob", "iterdir"):
             return V(NOVAL, obj.tags | path_tags(p + "/x"), partial=p + "/" + PH)
         if name == "chmod":
-            self.ctx.mark_executable(p)
+            if _exec_bits(_arg(args, kw, 0, "mode")):
+                self.ctx.mark_executable(p)
             return Val()
         return Val()
 
@@ -2661,10 +2662,17 @@ def _h_copyfileobj(self, ref, args, kw, sc, ph, node):
     return Val()
 
 
-@_h("os.chmod", "os.chown")
+def _exec_bits(mode: Val) -> bool:
+    """A chmod mode that may add an execute bit: a known number with one, or a value not known (st_mode | S_IEXEC)."""
+    m = conc(mode)
+    return not isinstance(m, int) or isinstance(m, bool) or bool(m & 0o111)
+
+
+@_h("os.chmod")
 def _h_chmod(self, ref, args, kw, sc, ph, node):
-    for t in texts(args[0] if args else Val()):
-        self.ctx.mark_executable(t)
+    if _exec_bits(_arg(args, kw, 1, "mode")):
+        for t in texts(args[0] if args else Val()):
+            self.ctx.mark_executable(t)
     return Val()
 
 
