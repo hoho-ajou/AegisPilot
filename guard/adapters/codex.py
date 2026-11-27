@@ -16,8 +16,10 @@ Codex PreToolUse hook contract (https://learn.chatgpt.com/docs/hooks.md, read 20
 
 Codex's extension formats (config.toml [mcp_servers] / [plugins], hooks.json, `codex mcp add`) are data in
 agent_formats.json and read by agent_config.py, so they are checked whichever agent edits them. Codex's
-own edits arrive as apply_patch without the resulting text: config.toml is then a protected path (refusal with the
-reason), the MCP / hook / plugin scan needs the text and does not run.
+own edits arrive as apply_patch: an added file ("*** Add File:") carries its whole text in its "+" lines, so a new MCP /
+hook / plugin config gets the same scan as a Claude Code Write; an updated file has no reliable text after the patch,
+so config.toml is then a protected path (refusal with the reason) and the scan does not run. A patch can also come
+through the shell (`apply_patch <<'EOF'`, which Codex applies itself): its files get the same checks.
 Surface: no documented environment marker was checked, so it reports "unknown" (default width).
 """
 from __future__ import annotations
@@ -58,19 +60,98 @@ def shell_command(event: dict):
     return _command_text(event.get("tool_input")), event.get("cwd") or os.getcwd()
 
 
-def patched_files(event: dict) -> list[str]:
-    """Every path an apply_patch call adds, updates, deletes or moves to."""
-    if event.get("tool_name") != "apply_patch":
+# The patch grammar of codex-rs/apply-patch (rust-v0.162.0, streaming_parser.rs): markers are matched on the trimmed
+# line, an added file's text is its "+" lines (prefix dropped, each ended with a newline).
+_BEGIN, _END = "*** Begin Patch", "*** End Patch"
+_ADD, _UPDATE, _DELETE, _MOVE = "*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "
+# `cd <dir> && apply_patch <<'EOF'`: Codex applies the patch in <dir> (apply-patch/src/invocation.rs)
+_CD_APPLY = re.compile(r"""(?:^|[;&|(]\s*)cd\s+(?:'([^']*)'|"([^"]*)"|([^\s;&|'"]+))\s*&&\s*(?:apply_patch|applypatch)\b""", re.M)
+
+
+def parse_patch(text: str) -> list[dict]:
+    """[{"op": "add"|"update"|"delete", "path", "text" (add only), "move_to" (update only, or None)}] of every
+    "*** Begin Patch" ... "*** End Patch" block in `text` (an apply_patch call, or a shell command that carries one)."""
+    hunks, cur, started = [], None, False
+    for line in (text or "").splitlines():
+        t = line.strip()
+        if not started:
+            started = t == _BEGIN
+            continue
+        if t == _END:
+            started, cur = False, None
+            continue
+        if t.startswith(_ADD):
+            cur = {"op": "add", "path": t[len(_ADD):], "text": ""}
+        elif t.startswith(_UPDATE):
+            cur = {"op": "update", "path": t[len(_UPDATE):], "move_to": None}
+        elif t.startswith(_DELETE):
+            cur = {"op": "delete", "path": t[len(_DELETE):]}
+        elif cur is not None and cur["op"] == "add" and line.startswith("+"):
+            cur["text"] += line[1:] + "\n"
+            continue
+        elif cur is not None and cur["op"] == "update" and t.startswith(_MOVE) and cur["move_to"] is None:
+            cur["move_to"] = t[len(_MOVE):]
+            continue
+        else:
+            continue
+        if cur["path"]:
+            hunks.append(cur)
+    return hunks
+
+
+def _patch_source(event: dict):
+    """(patch text, folder its relative paths start from) of an apply_patch call, or of a shell command that carries a
+    patch: Codex intercepts `apply_patch <<'EOF' ... EOF` (and `cd <dir> && apply_patch ...`) sent through the shell
+    and applies it itself, with no second hook event (core/src/tools/handlers/unified_exec/exec_command.rs)."""
+    cwd = event.get("cwd") or os.getcwd()
+    tool = event.get("tool_name")
+    if tool == "apply_patch":
+        return _command_text(event.get("tool_input")), cwd
+    if tool == "Bash":
+        cmd = _command_text(event.get("tool_input"))
+        if _BEGIN in cmd:
+            m = _CD_APPLY.search(cmd)
+            workdir = next((g for g in m.groups() if g is not None), None) if m else None
+            return cmd, os.path.join(cwd, os.path.expanduser(workdir)) if workdir else cwd
+    return None, cwd
+
+
+def patch_writes(event: dict) -> list[tuple[str, str | None]]:
+    """(absolute path, text after the patch or None) for every file a patch adds, updates, deletes or moves to. Only an
+    added file's text is known exactly (its "+" lines); an update or a delete is None, as before."""
+    text, base = _patch_source(event)
+    if not text:
         return []
-    patch = _command_text(event.get("tool_input"))
-    return _PATCH_FILE.findall(patch) + _PATCH_MOVE.findall(patch)
+    out = []
+    for h in parse_patch(text):
+        for path in (h["path"], h.get("move_to")):
+            if path:
+                full = os.path.normpath(os.path.join(base, os.path.expanduser(path)))
+                out.append((full, h["text"] if h["op"] == "add" and path == h["path"] else None))
+    return out
+
+
+def patched_files(event: dict) -> list[str]:
+    """Every path an apply_patch call (or a patch sent through the shell) adds, updates, deletes or moves to."""
+    return [p for p, _ in patch_writes(event)]
 
 
 def file_write(event: dict, with_text: bool = True):
-    """The first patched file (a patch can touch several: hooks/codex_pretooluse.py checks them all via patched_files).
-    The text after the patch is not derived (None)."""
-    files = patched_files(event)
-    return (files[0], None, event.get("cwd") or os.getcwd()) if files else None
+    """The first patched file (a patch can touch several: hooks/codex_pretooluse.py checks them all via patch_writes).
+    The text after the patch is known for an added file only (else None)."""
+    writes = patch_writes(event)
+    if not writes:
+        return None
+    path, text = writes[0]
+    return path, text if with_text else None, event.get("cwd") or os.getcwd()
+
+
+# "/aegis" is the guard's Claude Code command; Codex has none. The decision record is where the details are.
+DETAILS_HINT = ".aegis/last_review.json"
+
+
+def _for_codex(text: str) -> str:
+    return re.sub(r"(?<![\w./-])/aegis(?![\w/-])", DETAILS_HINT, text or "")
 
 
 def answer(action: str, reason: str, notice: str = "") -> str | None:

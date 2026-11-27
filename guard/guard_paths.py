@@ -169,7 +169,7 @@ _CMD = r"(?:^|[;&|(`]\s*|\b(?:sudo|xargs|env|exec|command|nohup|time|busybox)\s+
 _WRITE_INDICATOR = re.compile(
     r"\bsed\s+-i\b|\bmv\b|\brm\b|\bcp\b|\btruncate\b|\btee\b|\bchmod\b|>>?|\bdd\b"
     # more tools that write, link or delete (an audit wrote the policy file with each of these unflagged, 2026-10-30)
-    + r"|" + _CMD + r"(?:ln|install|rsync|touch|unlink|rmdir|shred|chown|patch|zip|unzip|tar|sponge)\b"
+    + r"|" + _CMD + r"(?:ln|install|rsync|touch|unlink|rmdir|shred|chown|patch|apply_?patch|zip|unzip|tar|sponge)\b"
     + r"|" + _CMD + r"(?:perl\b[^|;&\n]*\s-[a-zA-Z]*i|awk\b[^|;&\n]*-i\s*inplace"
     + r"|git\s+(?:checkout|restore|reset|clean|apply|am|mv|rm|stash|switch|merge|pull|cherry-pick|revert)\b"
     + r"|(?:curl|wget)\b[^|;&\n]*\s-[a-zA-Z]*[oO]\b)"
@@ -245,7 +245,9 @@ _WRAPPERS = {"sudo": "ughpCDrtU", "doas": "u", "env": "uCS", "exec": "a", "comma
 _WRITERS = {"mv", "rm", "cp", "truncate", "tee", "chmod", "chown", "chgrp", "chattr", "dd", "ln", "link", "install",
             "rsync", "touch", "unlink", "rmdir", "shred", "patch", "zip", "unzip", "tar", "sponge", "split", "csplit",
             # editors: opened from the agent's shell they run a script (`vim -c`, `ex -sc`, `ed`) or write on exit
-            "vi", "vim", "nvim", "ex", "ed", "emacs", "nano"}
+            "vi", "vim", "nvim", "ex", "ed", "emacs", "nano",
+            # Codex's patch tool, also on its PATH inside a Codex session (it writes the files the patch names)
+            "apply_patch", "applypatch"}
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"}
 _INTERPRETER = re.compile(r"(?:python[\d.]*|pypy[\d.]*|node|nodejs|deno|bun|ruby|perl|php|lua|tclsh|Rscript|osascript)$",
                           re.I)
