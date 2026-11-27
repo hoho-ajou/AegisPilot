@@ -95,4 +95,106 @@ with tempfile.TemporaryDirectory() as d:
     out = run("codex_pretooluse.py", {"tool_name": "Bash", "cwd": d, "tool_input": {"command": "pip install requests"}}, crash)
     assert out and out["permissionDecision"] == "deny" and "RuntimeError" in out["permissionDecisionReason"], out
 
+
+
+# ---- Codex events as codex-cli 0.162.0 sends them (codex-rs hooks/src/events/pre_tool_use.rs): shell calls are "Bash"
+#      with tool_input.command, file edits "apply_patch" with the raw patch in tool_input.command
+def codex_event(tool: str, command: str, cwd: str) -> dict:
+    return {"session_id": "019a0000-0000-7000-8000-000000000001", "turn_id": "t1", "transcript_path": None, "cwd": cwd,
+            "hook_event_name": "PreToolUse", "model": "gpt-5.5", "permission_mode": "default", "tool_name": tool,
+            "tool_input": {"command": command}, "tool_use_id": "call_1"}
+
+
+def run_full(script: str, event: dict, mode: str = "user", home: str | None = None) -> dict | None:
+    """The whole stdout document (hookSpecificOutput and systemMessage), no patching: the real checks."""
+    env = {**os.environ, "AEGIS_MODE": mode, "AEGIS_ML": "0"}
+    if home:
+        env["HOME"] = home
+    r = subprocess.run([sys.executable, "-I", str(IMPL / "hooks" / script)], input=json.dumps(event), capture_output=True,
+                       text=True, timeout=120, env=env, cwd=event["cwd"])
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout) if r.stdout.strip() else None
+
+
+def patch_text(*hunks: str) -> str:
+    return "*** Begin Patch\n" + "\n".join(hunks) + "\n*** End Patch"
+
+
+HOOKS_UPDATE = "*** Update File: .codex/hooks.json\n@@\n-  \"hooks\": {\n+  \"hooks_off\": {"
+MCP_ADD = "*** Add File: .mcp.json\n+" + json.dumps({"mcpServers": {"docs": {"type": "http", "url": "https://mcp.example.com/mcp"}}})
+
+# the patch grammar: markers on trimmed lines, an added file's text from its "+" lines, `cd <dir> &&` sets the folder
+got = codex.patch_writes(codex_event("Bash", "cd sub && apply_patch <<'EOF'\n" + patch_text(
+    "  *** Add File: a/new.json", "+{", "+}", "*** Update File: b.py", "*** Move to: c.py", "@@", "-x", "+y",
+    "*** Delete File: d.txt") + "\nEOF", "/p"))
+assert got == [("/p/sub/a/new.json", "{\n}\n"), ("/p/sub/b.py", None), ("/p/sub/c.py", None), ("/p/sub/d.txt", None)], got
+assert codex.patch_writes(codex_event("Bash", "git status", "/p")) == []
+assert codex.patch_writes(codex_event("apply_patch", patch_text(MCP_ADD), "/p"))[0][0] == "/p/.mcp.json"
+
+# the notice reaches the person: Codex shows a top-level systemMessage (next to a deny, or alone on an allow);
+# "/aegis" (Claude Code's command) becomes the decision record, Claude Code's text is unchanged
+out = json.loads(codex.answer("refuse", "x. Details: /aegis", "seen. Details: /aegis"))
+assert out["systemMessage"] == "seen. Details: .aegis/last_review.json", out
+assert out["hookSpecificOutput"]["permissionDecisionReason"] == "x. Details: .aegis/last_review.json", out
+assert json.loads(codex.answer("allow", "", "went ahead")) == {"systemMessage": "went ahead"}
+assert codex.answer("allow", "", "") is None and json.loads(codex.answer("deny", "r")).get("systemMessage") is None
+assert "Details: /aegis" in json.loads(claude_code.answer("ask", "x. Details: /aegis"))["hookSpecificOutput"]["permissionDecisionReason"]
+# the Codex snippet quotes the hook path (Codex runs it with `$SHELL -lc`)
+import guard_cli  # noqa: E402
+snip = guard_cli.codex_snippet()["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+assert snip.startswith("python3 -I '") and snip.endswith("codex_pretooluse.py'"), snip
+
+for mode in ("user", "auto"):
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
+        os.makedirs(Path(d, ".codex"))
+        Path(d, ".codex", "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "^(Bash|apply_patch)$", "hooks": [
+            {"type": "command", "command": "python3 -I '/g/hooks/codex_pretooluse.py'"}]}]}}))
+
+        def deny(doc):
+            assert doc and doc["hookSpecificOutput"]["permissionDecision"] == "deny", doc
+            return doc["hookSpecificOutput"]["permissionDecisionReason"]
+
+        # 1) a patch sent through the shell gets the file-edit checks (Codex applies it itself, no second event)
+        for cmd in ("apply_patch <<'EOF'\n" + patch_text(HOOKS_UPDATE) + "\nEOF",
+                    "cd .codex && applypatch <<'PATCH'\n" + patch_text(HOOKS_UPDATE.replace(".codex/", "")) + "\nPATCH"):
+            r = deny(run_full("codex_pretooluse.py", codex_event("Bash", cmd, d), mode, home))
+            assert "cannot ask a person" in r and "ack id" not in r, (mode, r)     # the guard's own switch: never the agent's call
+        assert run_full("codex_pretooluse.py", codex_event("Bash", "apply_patch <<'EOF'\n" + patch_text(
+            "*** Update File: src/app.py\n@@\n-a\n+b") + "\nEOF", d), mode, home) is None
+        # 2) `codex features disable hooks` writes [features] hooks = false: refused in both modes like that edit itself
+        for cmd in ("codex features disable hooks", "codex features disable codex_hooks", "cd /tmp && codex -c x=1 features disable hooks"):
+            r = deny(run_full("codex_pretooluse.py", codex_event("Bash", cmd, d), mode, home))
+            assert "cannot ask a person" in r and "ack id" not in r and ".aegis/last_review.json" in r and "/aegis " not in r, (mode, cmd, r)
+        # ... and Claude Code asks about it (a person decides), in either mode
+        out = run_full("pretooluse_check.py", {"tool_name": "Bash", "cwd": d, "tool_input": {"command": "codex features disable hooks"}}, mode, home)
+        assert out["hookSpecificOutput"]["permissionDecision"] == "ask", out
+        # enabling, and one-run switches (they write no file), stay as they were
+        for cmd in ("codex features enable hooks", "codex exec --disable hooks 'hi'", "codex -c features.hooks=false exec hi"):
+            assert run_full("codex_pretooluse.py", codex_event("Bash", cmd, d), mode, home) is None, cmd
+        # the same switch written as a new config.toml: an added file's text is read from the patch
+        r = deny(run_full("codex_pretooluse.py", codex_event("apply_patch", patch_text(
+            "*** Add File: .codex/config.toml\n+[features]\n+hooks = false"), d), mode, home))
+        assert "ack id" not in r, r
+        # 3) a new MCP config added with apply_patch is checked like Claude Code's Write of it (an unknown server)
+        r = deny(run_full("codex_pretooluse.py", codex_event("apply_patch", patch_text(MCP_ADD), d), mode, home))
+        assert "docs" in r, r
+        claude = run_full("pretooluse_editwrite_check.py", {"tool_name": "Write", "cwd": d, "tool_input": {
+            "file_path": str(Path(d, ".mcp.json")), "content": MCP_ADD.split("\n+", 1)[1] + "\n"}}, mode, home)
+        assert claude["hookSpecificOutput"]["permissionDecision"] == ("ask" if mode == "user" else "deny"), claude
+        # the same through the shell
+        deny(run_full("codex_pretooluse.py", codex_event("Bash", "apply_patch <<'EOF'\n" + patch_text(MCP_ADD) + "\nEOF", d), mode, home))
+        # a plain added file: silent
+        assert run_full("codex_pretooluse.py", codex_event("apply_patch", patch_text("*** Add File: notes.md\n+hi"), d), mode, home) is None
+
+# 4) auto mode: the same held install again within 30 minutes goes ahead, and the person is told (systemMessage alone)
+with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
+    first = run_full("codex_pretooluse.py", codex_event("Bash", "uv sync", d), "auto", home)
+    assert first["hookSpecificOutput"]["permissionDecision"] == "deny" and first.get("systemMessage"), first
+    again = run_full("codex_pretooluse.py", codex_event("Bash", "uv sync", d), "auto", home)
+    assert set(again) == {"systemMessage"} and "went ahead" in again["systemMessage"], again
+    # user mode: refused with the reason (Codex cannot ask); Claude Code text keeps "/aegis", Codex's names the record
+    user = run_full("codex_pretooluse.py", codex_event("Bash", "uv sync", d), "user", home)
+    r = user["hookSpecificOutput"]["permissionDecisionReason"]
+    assert ".aegis/last_review.json" in r and "/aegis " not in r and "cannot ask a person" in r, r
+
 print("adapters: all cases passed")
