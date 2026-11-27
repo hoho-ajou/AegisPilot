@@ -801,12 +801,40 @@ TREE_MAX_PACKAGES = 1000          # distinct packages per command: 198 popular p
 TREE_WORKERS = 8
 
 
+HOSTED_GIT = ("github.com", "gitlab.com", "bitbucket.org")
+_SCP_GIT = re.compile(r"^(?:git\+)?[^@/\s:]+@([^:/\s]+):")          # git@host:owner/repo
+
+
+def off_registry_source(spec: str) -> str | None:
+    """The host of a dependency spec npm fetches from outside the registry and the three big git hosts: an http(s)
+    tarball URL, or a git URL on another host (`git+https://git.example.net/x.git`, `git@host:x/y`). None for a version
+    range, a tag, an alias, a local path, and git / URLs on github.com, gitlab.com or bitbucket.org (a spec with no
+    readable host is "unknown host")."""
+    s = str(spec or "").strip()
+    low = s.lower()
+    m = _SCP_GIT.match(s)
+    if m:
+        host = m.group(1).lower()
+    elif low.startswith(("http://", "https://", "git+", "git://")):
+        try:
+            host = (urllib.parse.urlsplit(s[4:] if low.startswith("git+") else s).hostname or "").lower()
+        except ValueError:
+            host = ""
+    else:
+        return None                     # a range, a tag, npm:alias, file:/link:, github:/gitlab:/bitbucket:, owner/repo
+    if any(host == h or host.endswith("." + h) for h in HOSTED_GIT):
+        return None
+    return host or "unknown host"
+
+
 def install_script_deps(roots: list[tuple[str, str | None]], deadline: float, skip: set | None = None,
-                        resolved: list | None = None) -> tuple[list[dict], list[str]]:
+                        resolved: list | None = None, off_registry: list | None = None) -> tuple[list[dict], list[str]]:
     """([{name, version, via}] of packages in the dependency tree of `roots` (name, spec) whose resolved version has an
     install script, [notes]). The tree is resolved like npm does for a fresh install (dependencies + optionalDependencies,
     highest version in range); `skip` = names already scanned. Stops at TREE_MAX_PACKAGES or `deadline` (noted).
-    `resolved`, when given, receives every {name, version, via} of the tree (for the OSV check of the whole tree)."""
+    `resolved`, when given, receives every {name, version, via} of the tree (for the OSV check of the whole tree).
+    `off_registry`, when given, receives {name, spec, host, of, via} for each dependency fetched from a URL or a git host
+    other than github / gitlab / bitbucket (off_registry_source): npm installs it, the walk cannot follow it."""
     import time
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     skip = set(skip or ())
@@ -859,7 +887,12 @@ def install_script_deps(roots: list[tuple[str, str | None]], deadline: float, sk
                     found.append({"name": name, "version": version, "via": via})
                 for key in ("dependencies", "optionalDependencies"):
                     for dep, dspec in (info.get(key) or {}).items() if isinstance(info.get(key), dict) else []:
-                        if isinstance(dspec, str) and not dspec.startswith(("file:", "link:", "git", "http", "workspace:")):
+                        if not isinstance(dspec, str):
+                            continue
+                        host = off_registry_source(dspec) if off_registry is not None else None
+                        if host:
+                            off_registry.append({"name": dep, "spec": dspec, "host": host, "of": name, "via": via})
+                        elif not dspec.startswith(("file:", "link:", "git", "http", "workspace:")):
                             queue.append((dep, dspec, via or name))
         for fut in running:
             fut.cancel()

@@ -13,7 +13,7 @@ The named npm packages themselves are checks/ecosystems.py.
 from __future__ import annotations
 
 from checks.base import Check, Outcome, post_rules_into
-from review_report import clean, package_record
+from review_report import clean, package_record, unscanned_record
 
 NPM_TREE_SECONDS = 20            # resolving an npm dependency tree from the registry
 NPM_SCRIPT_DEPS_MAX = 15         # dependencies with install scripts scanned per command
@@ -83,6 +83,30 @@ def run_lock(ctx) -> Outcome:
     return out
 
 
+def _off_registry_records(out: Outcome, off: list) -> None:
+    """A dependency given as a tarball URL or a git repository outside github / gitlab / bitbucket (sources/npm
+    off_registry_source): npm downloads and installs it - its install scripts too - but it is not on the registry, so
+    nothing here scans it. A REVIEW naming it (dependency-confusion stubs hide the payload this way:
+    `"ltidisafe": "https://<bucket>/ltidisafe-3.6.5.tgz"`)."""
+    seen = set()
+    for d in off:
+        key = (d["of"], d["name"], d["spec"])
+        if key in seen:
+            continue
+        seen.add(key)
+        what = "git repository" if _git_spec(d["spec"]) else "tarball URL"
+        rec = unscanned_record({"kind": "vcs_or_url", "text": f"{d['name']}@{d['spec']}", "ecosystem": "npm",
+                                "reason": f"a dependency of {d['of']} installed from a {what} on {d['host']}, outside the "
+                                          f"npm registry: its code is not scanned"})
+        rec["via"] = clean(" → ".join(x for x in dict.fromkeys((d.get("via"), d["of"], d["name"])) if x), 160)
+        out.add(rec, "NEEDS_HUMAN_REVIEW", dependency=True)
+
+
+def _git_spec(spec: str) -> bool:
+    low = str(spec).lower()
+    return low.startswith(("git+", "git://")) or ("@" in low.split("/", 1)[0] and ":" in low)
+
+
 def script_deps(ctx, out: Outcome) -> dict | None:
     """npm runs the install scripts of every package in the tree: the dependencies that have one (package-lock.json's
     hasInstallScript, or the registry's for a fresh resolve - sources/npm.install_script_deps) are scanned like the
@@ -102,10 +126,13 @@ def script_deps(ctx, out: Outcome) -> dict | None:
         if scan_engine.COMMAND_STOP.is_set():
             return {"notes": [scan_engine.COMMAND_STOP_NOTE]}
         tree: list = []
+        off: list = []
         if from_lock is not None:
             found, notes = [d for d in from_lock if d["name"] not in skip], []
         else:
-            found, notes = npm.install_script_deps(names, _t.monotonic() + NPM_TREE_SECONDS, skip, resolved=tree)
+            found, notes = npm.install_script_deps(names, _t.monotonic() + NPM_TREE_SECONDS, skip, resolved=tree,
+                                                   off_registry=off)
+        _off_registry_records(out, off)
         malicious = _tree_malicious(ctx, out, tree, skip, osv_ok, notes)
         found = [d for d in found if (d["name"], d["version"]) not in malicious]      # already BLOCK: no scan needed
         if len(found) > NPM_SCRIPT_DEPS_MAX:
