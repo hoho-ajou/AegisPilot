@@ -33,8 +33,52 @@ SUPPORTS_CONFIRM = False
 CONFIG_FRAGMENTS = [".codex/config.toml", ".codex/hooks.json", ".codex/hooks/"]
 MCP_CONFIG_NAMES: tuple[str, ...] = ()
 CONFIG_ENV_VARS = ("CODEX_HOME",)                 # moves the config folder (hooks.json, config.toml)
-_PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$", re.M)
-_PATCH_MOVE = re.compile(r"^\*\*\* Move to: (.+?)\s*$", re.M)
+
+
+# Codex's switch for every hook, the guard's included: `[features] hooks = false` in config.toml (`codex_hooks` is the
+# older name of the same feature; both checked with codex-cli 0.162.0 `codex features list`). Key paths in the settings
+# document; guard_paths.settings_change_disables_guard reads them from every adapter.
+HOOKS_OFF_KEYS = (("features", "hooks"), ("features", "codex_hooks"))
+_HOOK_FEATURES = {k[-1] for k in HOOKS_OFF_KEYS}
+# options of `codex` and `codex features` that take a value (codex-cli 0.162.0 --help)
+_VALUE_OPTS = {"-c", "--config", "--enable", "--disable", "-p", "--profile", "-m", "--model", "-C", "--cd",
+               "-s", "--sandbox", "-a", "--ask-for-approval", "--local-provider", "-i", "--image", "--add-dir"}
+
+
+def argv_disables_hooks(argv: list) -> bool:
+    """`codex [options] features [options] disable hooks`: writes `[features] hooks = false` to config.toml, which turns
+    every Codex hook off from the next tool call on (checked with codex-cli 0.162.0). `enable` turns hooks on and is not
+    counted. A one-run switch (`codex exec --disable hooks`, `-c features.hooks=false`) writes nothing and is not
+    counted either (docs/how-it-works.md, Limits)."""
+    if not argv or os.path.basename(str(argv[0])).lower() != "codex":
+        return False
+    words, i = [], 1
+    while i < len(argv):                      # the subcommand words, options and their values left out
+        a = str(argv[i])
+        if a in _VALUE_OPTS:
+            i += 2
+            continue
+        if not a.startswith("-"):
+            words.append(a)
+        i += 1
+    return words[:2] == ["features", "disable"] and any(w in _HOOK_FEATURES for w in words[2:])
+
+
+def command_disables_hooks(command: str) -> bool:
+    """argv_disables_hooks for each simple command of a shell command line (text only, nothing runs)."""
+    import shlex
+    if "codex" not in command or "features" not in command:
+        return False
+    for seg in re.split(r"&&|\|\||[;&|\n()`]", command):
+        try:
+            argv = shlex.split(seg)
+        except ValueError:
+            argv = seg.split()
+        while argv and (re.fullmatch(r"\w+=.*", argv[0]) or argv[0] in ("sudo", "env", "exec", "command", "nohup")):
+            argv = argv[1:]
+        if argv_disables_hooks(argv):
+            return True
+    return False
 
 
 def detect_surface(env=None) -> dict:
