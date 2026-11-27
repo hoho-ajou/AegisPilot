@@ -10,12 +10,15 @@ next statement boundary. An abstract evaluator then walks the program with the s
             a local function called with literal arguments is first run for real (js_exact: loops, branches, a
             custom XOR / shuffle decoder, obfuscator.io's string table and its rotation loop)
   names     require / import aliases, destructuring, global / globalThis / window, process.mainModule.require,
+            exports.f / module.exports.f, the module behind TypeScript / Babel / esbuild interop helpers (x_1.default),
             obj['ev' + 'al'], escaped identifiers and strings; a sensitive function reached through a computed or
             escaped name keeps a `hidden` mark
   flow      taint tags (NET, SECRET, SECRET_ENV, SYSINFO, DECODED, LOCAL, and CRED_PATH / AUTOSTART_PATH / SOCK for
-            path and socket values) follow assignments, calls, callbacks (.on('data'), .then, await) and destructuring
-  sinks     eval / Function / vm (a recovered string is analyzed again), child_process (a recovered command goes to
-            shell.py), network sends, file writes -> the findings of rules/behavior.json
+            path and socket values) follow assignments, calls, callbacks (.on('data'), .then, await) and destructuring;
+            the error a `catch` gets after a request carries the reply
+  sinks     eval / Function / vm / import() of a data: URL or decoded value (a recovered string is analyzed again),
+            child_process (a recovered command goes to shell.py), network sends, file writes -> the findings of
+            rules/behavior.json
 
 Phases: a file at "import" runs its top level, IIFEs, the functions the top level calls (transitively) and the
 callbacks it hands to calls at that phase; every function never reached that way is analyzed afterwards at "call". A
@@ -280,6 +283,9 @@ ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", 
 STMT_KEYWORDS = {"var", "let", "const", "if", "for", "while", "do", "return", "throw", "try", "switch", "break",
                  "continue", "function", "class", "import", "export", "debugger", "with"}
 MAX_PARSE_DEPTH = 150
+# module interop helpers of TypeScript / Babel / esbuild / swc output: what they return is still the module they got
+INTEROP = {"__importDefault", "__importStar", "__toESM", "__toCommonJS", "_interopRequireDefault",
+           "_interopRequireWildcard", "_interop_require_default", "_interop_require_wildcard"}
 
 
 class Parser:
@@ -1061,6 +1067,17 @@ class Parser:
         return ("obj", pos, props)
 
 
+def _callee_name(n) -> str | None:
+    """The plain name a call goes to: f(...), x.f(...), (0, x.f)(...)."""
+    while n[0] in ("paren", "seq"):
+        n = n[2] if n[0] == "paren" else n[2][-1]
+    if n[0] == "name":
+        return n[2]
+    if n[0] == "member" and not n[4]:
+        return n[3][2]
+    return None
+
+
 def _num_str(n) -> str:
     if isinstance(n, bool):
         return "true" if n else "false"
@@ -1206,6 +1223,10 @@ class Analyzer:
         self.fn_props: dict = {}
         self.var_names: dict = {}
         self.exact_fails: dict = {}
+        # what the file puts on exports / module.exports, so `exports.f(...)` and `(0, exports.f)(...)` reach f
+        self.exports: dict = {}
+        self.module_exports = None
+        self.net_calls = 0                         # requests made so far: a catch after one gets the failed response
 
     # ---------------------------------------------------------------- bookkeeping
     def step(self):
@@ -1336,9 +1357,12 @@ class Analyzer:
                 self.returns[-1].append(v)
         elif k == "try":
             self.hoist(s[2], scope)
+            before = self.net_calls
             self.exec_list(s[2], scope)
             if s[3] is not None:
-                self.bind(s[3], UNKNOWN, scope, declare=True)
+                # a request failed inside the try: the error holds the server's reply (axios' error.response.data)
+                err = Val(NOVAL, frozenset({NET}), None, {"obj": "res"}) if self.net_calls > before else UNKNOWN
+                self.bind(s[3], err, scope, declare=True)
             self.hoist(s[4], scope)
             self.exec_list(s[4], scope)
             self.hoist(s[5], scope)
@@ -1408,7 +1432,11 @@ class Analyzer:
         elif k == "member":
             obj = self.ev(target[2], scope)
             key = self.key_of(target, scope)[0]
-            if isinstance(obj.c, dict) and isinstance(key, str):
+            if obj.ref in ("exports", "module.exports") and isinstance(key, str):
+                self.exports[key] = v
+            elif obj.ref == "module" and key == "exports":
+                self.module_exports = v
+            elif isinstance(obj.c, dict) and isinstance(key, str):
                 if len(obj.c) < 10000:
                     obj.c[key] = v
             elif isinstance(obj.c, list) and isinstance(key, (int, float)) and 0 <= int(key) < len(obj.c) + 1 \
@@ -1754,6 +1782,12 @@ class Analyzer:
                 return Val("node")
             if not isinstance(key, str):
                 return Val(NOVAL, obj.tags)
+            if ref in ("exports", "module.exports") and key in self.exports:
+                return self.exports[key]
+            if ref == "module" and key == "exports" and self.module_exports is not None:
+                return self.module_exports
+            if key == "default":
+                return obj                         # require('axios').default, an ES module's default: the module
             if key == "constructor" and (ref in FUNC_GLOBALS or ref in EXEC_REFS):
                 return Val(NOVAL, (), "Function", {"hidden": True} if hidden else None)
             full = ALIASES.get(f"{ref}.{key}", f"{ref}.{key}")
@@ -1831,6 +1865,14 @@ class Analyzer:
             if callee_node[0] == "paren" and callee_node[2][0] == "seq" and fnv.ref == "eval":
                 fnv = _with_meta(fnv, indirect=True)
         args = self.eval_args(n[3], scope)
+        helper = _callee_name(callee_node)
+        if helper in INTEROP and args and (args[0].ref or _meta(args[0], "local")):
+            return args[0]                         # __importDefault(require('axios')): still the module
+        if helper == "__createBinding" and len(args) > 2 and args[0].ref in ("exports", "module.exports"):
+            key = args[3] if len(args) > 3 and args[3].known else args[2]
+            if isinstance(key.c, str):
+                self.exports[key.c] = self.member(args[1], key.c, False, n[1])
+            return Val(UNDEF)
         return self.apply(fnv, args, recv, n)
 
     def eval_args(self, nodes, scope) -> list:
@@ -1966,6 +2008,8 @@ class Analyzer:
         head, _, meth = ref.rpartition(".")
         if hidden and (ref in EXEC_REFS or (head == "child_process" and meth in PROC_METHODS)):
             self.emit("hidden_call", pos)
+        if ref == "import" and self.import_code(a0, pos):
+            return Val(NOVAL, _tags(a0))
         if ref in ("require", "import"):
             r = self.require(a0, pos)
             # a module name that is not written as a plain string literal counts as a hidden name
@@ -2010,6 +2054,28 @@ class Analyzer:
         if r is not None:
             return r
         return None
+
+    def import_code(self, a0: Val, pos) -> bool:
+        """import() of a data: URL or of a decoded / downloaded value loads code, like eval: True when handled."""
+        s = a0.s() if a0.known else None
+        if s is not None:
+            m = re.match(r"data:[^,]*?(;base64)?,", s, re.I)
+            if not m:
+                return False
+            body = s[m.end():]
+            try:
+                code = base64.b64decode(body + "===").decode("utf-8", "replace") if m.group(1) \
+                    else urllib.parse.unquote(body)
+            except (ValueError, TypeError):
+                code = None
+            self.exec_code(self.mk(code, a0.tags | {DECODED}) if code is not None else Val(NOVAL, a0.tags | {DECODED}),
+                           pos, scope_eval=False)
+            return True
+        hint = _meta(a0, "partial") or ""
+        if hint.lower().startswith(("data:", "blob:")) or a0.tags & {NET, DECODED}:
+            self.tag_exec(Val(NOVAL, _tags(a0)), pos)
+            return True
+        return False
 
     def require(self, a0: Val, pos) -> Val:
         name = a0.s() if a0.known else None
@@ -2481,6 +2547,7 @@ class Analyzer:
         a1 = args[1] if len(args) > 1 else Val(UNDEF)
         net_res = Val(NOVAL, frozenset({NET}), None, {"obj": "res"})
         if head in HTTP_MODS and meth in ("get", "request"):
+            self.net_calls += 1
             url = self.url_of(a0)
             opts = a1 if isinstance(a1.c, dict) else None
             payload = [a0] + ([opts] if opts is not None else [])
@@ -2490,6 +2557,7 @@ class Analyzer:
             return Val(NOVAL, frozenset({NET}), None, {"obj": "req", "url": url, "pay": payload, "sent": meth == "get"})
         mod = ref.split(".")[0]
         if ref in ("fetch", "undici.fetch") or mod in CLIENT_MODS and (ref == mod or meth in SEND_METHODS or ref == f"{mod}.default"):
+            self.net_calls += 1
             url = self.url_of(a0)
             payload = list(args)
             self.send(url, payload, pos)
