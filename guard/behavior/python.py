@@ -3151,6 +3151,9 @@ def analyze_source(ctx, source: str, file: str, phase: str, depth: int = 0, line
             if depth == 0:
                 ctx.not_analyzed.append((file, "syntax error"))
             return
+    keep = getattr(ctx, "gc_keep", None)
+    if keep is not None:
+        keep()                       # the new tree out of the cycle collector's walks (behavior._GcFrozen)
     interp = Interp(ctx, file, phase, depth, line_base, source)
     interp.loaded = loaded
     top = depth == 0 and line_base is None
