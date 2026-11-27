@@ -695,7 +695,9 @@ def _startup(rs: Ruleset, rule: dict, path: Path, features) -> float:
     ids, sets = rule["evidence_ids"], rule.get("sets", {})
     idxs = [i for i, _ in exec_lines]
     joined = resolve_aliases(rs, "\n".join(orig_lines[i] if i in idxs else "" for i in range(len(orig_lines))))
-    nlines = joined.splitlines()
+    # split("\n"), not splitlines(): the lines blanked above (and trailing empty ones) must keep their places, or an
+    # index from orig_lines runs past the end (a sitecustomize.py ending in a blank line crashed the whole scan)
+    nlines = joined.split("\n")
     chain = None
     for first, then in rule["chains"]:
         chain = find_chain(rs, nlines, rs.sig(first), rs.sig(then), int(rule["within_lines"]), joined)

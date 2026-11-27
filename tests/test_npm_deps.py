@@ -148,4 +148,40 @@ npm._publish_times = times
 recent, rnotes = npm.recent_releases(tree, 30, time.monotonic() + 10, skip={"app"}, now=now)
 assert [d["name"] for d in recent] == ["fresh"], recent
 assert sorted(dated) == ["changed-old-version", "fresh"], dated          # "stale" never fetched, "app" skipped
+
+# a dependency given as a tarball URL or a git repository off the big git hosts is installed by npm but never on the
+# registry: a REVIEW naming it (dependency-confusion stubs: "ltidisafe": "https://<bucket>/ltidisafe-3.6.5.tgz").
+# git dependencies on github / gitlab / bitbucket and local paths stay out of it
+assert npm.off_registry_source("https://bucket.example.net/stub-1.0.0.tgz") == "bucket.example.net"
+assert npm.off_registry_source("git+ssh://git@git.example.org:team/x.git") == "git.example.org"
+assert npm.off_registry_source("git@git.example.org:team/x.git") == "git.example.org"
+for spec in ("^1.2.0", "latest", "npm:other@1", "file:../x", "github:o/r", "o/r", "git+https://github.com/o/r.git",
+             "git+ssh://git@gitlab.com:o/r.git", "https://bitbucket.org/o/r/get/v1.tar.gz", "workspace:*"):
+    assert npm.off_registry_source(spec) is None, spec
+REG["stubapp"] = {"99.9.1": {"dependencies": {"stub": "https://bucket.example.net/stub-1.0.0.tgz",
+                                              "gh": "git+https://github.com/o/gh.git"},
+                             "optionalDependencies": {"gitdep": "git+https://git.example.org/team/gitdep.git"}},
+                  "99.9.2": {"dependencies": {"gh": "github:o/gh"}}}
+npm.metadata = fake_metadata
+npm.malicious_releases = lambda pairs: {}
+off: list = []
+npm.install_script_deps([("stubapp", "99.9.1")], time.monotonic() + 10, skip={"stubapp"}, off_registry=off)
+assert sorted((d["name"], d["host"], d["of"]) for d in off) == [
+    ("gitdep", "git.example.org", "stubapp"), ("stub", "bucket.example.net", "stubapp")], off
+from output import text_format  # noqa: E402
+d = tempfile.mkdtemp()                                   # not removed: a background record write may still run
+r = guard_core.check_command("npm install stubapp@99.9.1", d)
+doc = json.loads(Path(d, ".aegis", "last_review.json").read_text())
+urls = [p for p in doc["packages"] if (p.get("source") or {}).get("kind") == "vcs_or_url"]
+assert sorted(p["evidence"][0]["snippet"] for p in urls) == ["gitdep@git+https://git.example.org/team/gitdep.git",
+                                                             "stub@https://bucket.example.net/stub-1.0.0.tgz"], urls
+stub = [p for p in urls if p["source"]["name"] == "stub"][0]
+assert stub["verdict"] == "NEEDS_HUMAN_REVIEW" and stub["via"] == "stubapp → stub" and stub["ecosystem"] == "npm", stub
+assert "npm registry" in stub["other_reasons"][0] and "PyPI" not in json.dumps(stub), stub
+line = text_format.popup_line(stub)
+assert "source outside npm" in line and "dependency of: stubapp" in line, line
+assert doc["verdict"] == "NEEDS_HUMAN_REVIEW" and r.action != "allow", (r, doc["verdict"])
+assert not [p for p in doc["packages"] if "gh" == (p.get("source") or {}).get("name")]
+# the next release dropped them (a github shorthand is not one): nothing to review
+assert guard_core.check_command("npm install stubapp@99.9.2", tempfile.mkdtemp()).action == "allow"
 print("npm_deps: all cases passed")
