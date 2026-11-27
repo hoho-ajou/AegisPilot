@@ -2,7 +2,8 @@
 
 `require("pkg")` / `import "pkg"` runs the entry files package.json declares (main, module, browser, exports) and the
 files they load with a literal relative require / import, transitively. Other files (browser builds, CDN bundles, files
-only a deep `require("pkg/dist/x.js")` reaches) run only when someone asks for them by path. `bin` files run as commands.
+only a deep `require("pkg/dist/x.js")` reaches) run only when someone asks for them by path. `bin` files, and the files
+they load the same way, run as commands.
 
 When a loaded file asks for a module by a computed name (`require(name)`, `import(x)`) the files it can reach are not
 known; then every file is taken to run on load, as before (None).
@@ -101,8 +102,9 @@ def _requests(text: str) -> tuple[list[str], bool]:
 
 
 def loaded_files(files: dict[str, Path], name: str | None = None) -> tuple[set[str], set[str]] | None:
-    """({package-relative files that run on load}, {bin files}) or None when that cannot be told (no package.json, or a
-    loaded file asks for a module by a computed name). `files` maps package-relative paths to the extracted files."""
+    """({package-relative files that run on load}, {bin files and the files they load}) or None when the first cannot
+    be told (no package.json, or a loaded file asks for a module by a computed name). `files` maps package-relative
+    paths to the extracted files."""
     pj = files.get("package.json")
     if pj is None:
         return None
@@ -114,7 +116,19 @@ def loaded_files(files: dict[str, Path], name: str | None = None) -> tuple[set[s
         return None
     name = name or (pkg.get("name") if isinstance(pkg.get("name"), str) else None)
     load_specs, bin_specs = _entry_specs(pkg)
-    todo = [r for r in (_resolve(s, "", files) for s in load_specs) if r]
+    seen = _walk([r for r in (_resolve(s, "", files) for s in load_specs) if r], files, name, strict=True)
+    if seen is None:
+        return None
+    # a command runs its bin file and what that loads (a bin that loads modules by computed names still runs the
+    # ones it names literally); files loading the package runs anyway stay "import"
+    bins = {r for r in (_resolve(s, "", files) for s in bin_specs) if r}
+    cmd = _walk(sorted(bins), files, name, strict=False) or set()
+    return seen, (bins | cmd) - seen
+
+
+def _walk(todo: list[str], files: dict[str, Path], name: str | None, strict: bool) -> set[str] | None:
+    """The files these files load, transitively (themselves included). strict: None as soon as one loads a module by
+    a computed name or is too large to read."""
     seen: set[str] = set()
     while todo:
         rel = todo.pop()
@@ -123,12 +137,16 @@ def loaded_files(files: dict[str, Path], name: str | None = None) -> tuple[set[s
         seen.add(rel)
         try:
             if files[rel].stat().st_size > _READ_LIMIT:
-                return None
+                if strict:
+                    return None
+                continue
             text = files[rel].read_text(errors="replace")
         except OSError:
-            return None
+            if strict:
+                return None
+            continue
         specs, dynamic = _requests(text)
-        if dynamic:
+        if dynamic and strict:
             return None
         named = [m.group(1) for m in _FILE_LITERAL.finditer(text)]
         named += ["/".join(re.findall(r"""['"`]([^'"`]+)['"`]""", m.group(1))) for m in _DIRNAME_JOIN.finditer(text)]
@@ -148,5 +166,4 @@ def loaded_files(files: dict[str, Path], name: str | None = None) -> tuple[set[s
                 continue                          # another package: scanned as a dependency of its own
             if target and target not in seen:
                 todo.append(target)
-    bins = {r for r in (_resolve(s, "", files) for s in bin_specs) if r}
-    return seen, bins
+    return seen
