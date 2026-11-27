@@ -333,7 +333,12 @@ class Interp:
         self.funcs: list[Func] = []
         self.loaded = False                 # imported by other code being analyzed (load_module), not a planned file
         self.source = source
+        source = source or ""
         self.lines = source.splitlines() if source else []
+        # for _may_yield: a function without "yield" in its text is no generator. Its lines are lines[lineno-1:
+        # end_lineno] only when the text has no line break that str.splitlines knows and the parser does not
+        self.has_yield = "yield" in source
+        self.lines_exact = self.has_yield and _EXTRA_BREAKS.search(source) is None
         self._blines = None
         self.glob = Scope()
         self.pkg = ".".join(file.split("/")[:-1])          # the package a relative import starts from
@@ -1430,7 +1435,7 @@ class Interp:
                     ret = r if ret is None else merge(ret, r)
                 if ret is None:
                     ret = Val(None)
-                if _is_generator(node) and not (ret.known and isinstance(ret.c, list)):
+                if _may_yield(interp, node) and _is_generator(node) and not (ret.known and isinstance(ret.c, list)):
                     ret = V(NOVAL, ret.tags)
         finally:
             sh.call_depth -= 1
@@ -2199,6 +2204,19 @@ def _arg_tags(vals) -> frozenset:
 
 
 _GENERATORS: dict = {}
+# line breaks of str.splitlines that the Python tokenizer does not count (\n, \r and \r\n are the ones it does)
+_EXTRA_BREAKS = re.compile("[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _may_yield(interp, node) -> bool:
+    """False when the function's text cannot hold a yield (the keyword is in neither the file nor the function's
+    lines), so the tree walk of _is_generator is not needed: the tree was parsed from that text (or a part of it)."""
+    if not interp.has_yield:
+        return False
+    a, b = getattr(node, "lineno", None), getattr(node, "end_lineno", None)
+    if not interp.lines_exact or not a or not b:
+        return True
+    return any("yield" in ln for ln in interp.lines[a - 1:b])
 
 
 def _is_generator(node) -> bool:
