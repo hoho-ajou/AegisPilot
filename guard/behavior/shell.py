@@ -279,7 +279,7 @@ def analyze(text: str, ctx, phase: str, file: str, line: int, depth: int = 0, ta
                     and not {"-e", "--eval", "-c", "-m", "-p", "--print"} & set(argv[1:]):
                 script = next((a for a in argv[1:] if not a.startswith("-")), None)
                 if script and hasattr(ctx, "run_script"):
-                    ctx.run_script(script, prog, phase, file)
+                    ctx.run_script(script, prog, phase, file, line, depth)
             if prog in ("node", "bun", "deno") and ("-e" in argv or "--eval" in argv):
                 flag = "-e" if "-e" in argv else "--eval"
                 if argv.index(flag) + 1 < len(argv):

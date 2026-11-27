@@ -49,6 +49,8 @@ class Context:
         self.facts: dict[tuple, str] = {}          # (finding, phase, file, line) -> detail
         self.downloaded: set[str] = set()          # paths the code writes fetched data to (normalized)
         self.executable: set[str] = set()
+        self.written: dict[str, str] = {}          # path (normalized) -> the text the code writes there (a script it runs)
+        self.written_run: set[tuple] = set()       # (path, phase) of a written script already read
         self.modules: dict[str, tuple] = {}        # python: dotted module name -> (path, rel)  (local imports)
         self.module_phases: set[tuple] = set()     # (rel, phase) analyzed already
         self.py_scopes: dict[tuple, object] = {}   # python: (rel, phase) -> the module's interpreter (its globals)
@@ -105,6 +107,32 @@ class Context:
     def mark_executable(self, path) -> None:
         if isinstance(path, str):
             self.executable.add(self._norm(path))
+
+    # ---------------------------------------------------------------- scripts the code writes
+    def add_written(self, path, text) -> None:
+        if isinstance(path, str) and path.strip() and isinstance(text, str) and len(self.written) < 256:
+            self.written[self._norm(path)] = text[: int(self.limits["max_string"])]
+
+    def run_written(self, path, lang: str, phase: str, file: str, line, depth: int) -> bool:
+        """A file the code wrote a string to and then runs (`python3 /tmp/x.py`, exec(open(p).read())): that string is
+        read as code of `lang` at this phase. True if the path was such a file."""
+        if not self.written or not isinstance(path, str):
+            return False
+        self.impure = True
+        key = self._norm(path)
+        text = self.written.get(key)
+        if text is None:
+            return False
+        if (key, phase) in self.written_run or depth > self.limits["max_depth"]:
+            return True
+        self.written_run.add((key, phase))
+        if lang == "python":
+            self.nested_python(text, phase, file, line, depth + 1)
+        elif lang == "js":
+            self.nested_js(text, phase, file, line, depth + 1)
+        else:
+            self.shell(text, phase, file, line, depth + 1)
+        return True
 
     # ---------------------------------------------------------------- code inside code
     def nested_python(self, code, phase, file, line, depth, env=None) -> None:
@@ -197,16 +225,19 @@ class Context:
             self.emit("encoded_source", phase, rel, 1, f"source encoding declared as {codec}")
         return text
 
-    def run_script(self, target: str, prog: str, phase: str, file: str) -> None:
+    def run_script(self, target: str, prog: str, phase: str, file: str, line=0, depth: int = 0) -> None:
         """A command line that starts an interpreter on a file (`node src/main.js`, `python x.py`, `sh x.sh`), from an
         install script, a lifecycle command, JavaScript's child_process or Python's subprocess: when the file is the
         package's own and the command runs by itself (install, interpreter start, import), read it at that phase. A
-        relative path is taken from the package root (where install scripts run), then from the calling file's folder."""
-        if phase not in ("install", "interpreter_start", "import"):
-            return
+        relative path is taken from the package root (where install scripts run), then from the calling file's folder.
+        A file the code itself wrote a string to is read as that string, at any phase (run_written)."""
         lang = ("js" if prog in ("node", "nodejs", "bun", "deno") else "python" if prog.startswith("python")
                 else "shell" if prog in ("sh", "bash", "zsh", "dash") else None)
         t = (target or "").strip("'\"").replace("\\", "/")
+        if lang is not None and self.run_written(t, lang, phase, file, line, depth):
+            return
+        if phase not in ("install", "interpreter_start", "import"):
+            return
         if lang is None or not t or t.startswith(("-", "/", "~", "$")) or "://" in t:
             return
         here = file.rsplit("/", 1)[0] if "/" in file else ""

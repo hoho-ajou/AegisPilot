@@ -1658,6 +1658,13 @@ class Interp:
                     auto = True
         if auto:
             self.emit("persistence", ph, node)
+        code = text(data)
+        if isinstance(code, str):
+            # a script the code writes and may run next (python3 /tmp/x.py): the text written so far through this file
+            if fobj is not None:
+                code = fobj.meta["text"] = (fobj.meta.get("text") or "") + code
+            for t in tset[:4]:
+                self.ctx.add_written(t, code)
         if NET in data.tags or NET_FILE in data.tags:
             self.taint_path(pv, {NET})
             if fobj is not None:
@@ -1786,9 +1793,12 @@ class Interp:
         """Code run as Python: rebuilt -> analyzed again; else judged by where it came from."""
         if M(code, "codeobj") is not None:
             code = M(code, "codeobj")
-        if not code.known and M(code, "fromfile") is not None and \
-                self.run_package_file(M(code, "fromfile"), ph, node, "python"):
-            return V(NOVAL, code.tags)                   # the text of a package file: that file was read at this phase
+        if not code.known and M(code, "fromfile") is not None:
+            if self.run_package_file(M(code, "fromfile"), ph, node, "python"):
+                return V(NOVAL, code.tags)               # the text of a package file: that file was read at this phase
+            if any(self.ctx.run_written(t, "python", ph, self.file, self.line(node), self.depth)
+                   for t in texts(M(code, "fromfile"))[:4]):
+                return V(NOVAL, code.tags)               # a file this code wrote a string to: that string was read
         known = [c for c in cands(code) if isinstance(c.s(), str)]
         for c in known[:4]:
             src = c.s()
