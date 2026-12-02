@@ -25,9 +25,11 @@ that would run at install, interpreter start or import is a finding of its own (
 from __future__ import annotations
 
 import codecs
+import gc
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -81,6 +83,7 @@ class Context:
         self._aside: dict[str, Path] | None = None
         self._left: set[str] = set()
         self._heads: dict[str, str] = {}          # members left in the archive -> what their first bytes are
+        self.gc_keep = None                       # called after each Python file is parsed (_GcFrozen.keep)
         self.impure = False                       # the file being read asked about another file (facts_cache)
         # Each Python file's syntax tree is kept until every file's top level ran (python.finish), so a package with
         # tens of MB of source grew to several GB (tencentcloud-python-sdk: 67 MB of .py, ~6 GB). What the analysis
@@ -687,10 +690,48 @@ def _read(path: Path, limit: int) -> str | None:
         return None
 
 
+_gc_lock = threading.Lock()
+_gc_users = 0                     # analyses running (threads of one process scan packages side by side)
+
+
+class _GcFrozen:
+    """The syntax trees kept until python.finish (millions of objects for a large package) made every full run of
+    Python's cycle collector walk all of them again: a third of the analysis time of transformers. After each Python
+    file is parsed (also one an import reaches) the objects that exist are frozen (gc.freeze: out of the collector's
+    view, nothing is freed or changed) and given back to it (gc.unfreeze) when the last running analysis ends. Only
+    when memory is reclaimed changes: the youngest garbage is collected before each freeze, so what stays frozen until
+    the end is the little cyclic garbage that already got older (objects freed by reference counting go as before)."""
+
+    def __enter__(self):
+        global _gc_users
+        with _gc_lock:
+            _gc_users += 1
+        return self
+
+    def keep(self) -> None:
+        if gc.isenabled():
+            gc.collect(0)
+            gc.freeze()
+
+    def __exit__(self, *exc):
+        global _gc_users
+        with _gc_lock:
+            _gc_users -= 1
+            if _gc_users == 0:
+                gc.unfreeze()
+        return False
+
+
 def analyze_files(files: list[Path], features, deadline: float | None = None, stop=None) -> Context:
     """Run the front ends over the package files; returns the Context with the facts. Never raises."""
+    with _GcFrozen() as gcf:
+        return _analyze_files(files, features, deadline, stop, gcf)
+
+
+def _analyze_files(files: list[Path], features, deadline, stop, gcf: _GcFrozen) -> Context:
     from . import js, python
     ctx = Context(deadline)
+    ctx.gc_keep = gcf.keep
     lim = ctx.limits
     try:
         import rule_engine
