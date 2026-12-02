@@ -146,6 +146,7 @@ def run(ctx) -> Outcome:
         if getattr(parsed, "project_installs", None):
             rec["project_install"] = True          # the card then explains the project file formats and lock refresh
         out.add(rec, ctx.policy(rec, name, version, "ALLOW" if internal_package(rec, result, parsed) else result.verdict))
+        out.url_dependencies(name, result.features.resolved_version or version, result.features)
     _check_nearest(ctx, out, parsed, results, osv_ok)
     info = _finish_dependencies(early, parsed, results, osv_ok, out)
     if info:
@@ -281,6 +282,7 @@ def _deps_stage(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None
                     adv["pin_ecosystem"] = "pypi"
                     adv["pin_dependency"] = True        # not in the command: added to it, not changed in it
             out.add(rec, rec["verdict"], dependency=True)
+            out.url_dependencies(r["name"], r["version"], result.features, via=" → ".join(r["via"] + [r["name"]]))
         return {"found": len(found), "osv_checked": bool(osv_ok and found), "scanned": len(todo),
                 "malicious": len(malicious), "notes": [clean(n, 160) for n in notes]}
     except Exception as e:

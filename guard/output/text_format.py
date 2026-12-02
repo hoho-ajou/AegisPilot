@@ -248,6 +248,8 @@ def popup_line(rec: dict, extra_packages: int = 0) -> str:
         else:
             reg = _rr.REGISTRY_NAMES.get(rec.get("ecosystem") or "pypi", "PyPI")
             body = f"source outside {reg}, so the code was not scanned. If approved, it installs unscanned."
+        if rec.get("via"):                               # a package's own dependency from such a source
+            text += f" (dependency of: {_plain(rec['via'], 60)})"
         return _cap(f"{_rr.PREFIX} {text} — {body}{tail}")
     if case == "osv":
         n = adv.get("vuln_count") or len(adv.get("ids") or []) or 1

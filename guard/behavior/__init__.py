@@ -25,7 +25,9 @@ that would run at install, interpreter start or import is a finding of its own (
 from __future__ import annotations
 
 import codecs
+import os
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -37,6 +39,22 @@ SHELL_SUFFIXES = (".sh", ".bash")
 
 class LimitExceeded(Exception):
     """A file went over a limit of rules/behavior.json; what was found before stays, the rest of the file is skipped."""
+
+
+def rss_mb() -> float | None:
+    """Memory this process holds now (MB): /proc where there is one, else the peak so far (resource), else None (no
+    memory limit then; the time limit still applies)."""
+    try:
+        with open("/proc/self/statm", "rb") as fh:
+            return int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2 ** 20
+    except (OSError, ValueError, IndexError, AttributeError):
+        pass
+    try:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return peak / 2 ** 20 if sys.platform == "darwin" else peak / 1024      # bytes on macOS, KB elsewhere
+    except Exception:                                    # noqa: BLE001 - no resource module (Windows)
+        return None
 
 
 class Context:
@@ -60,6 +78,13 @@ class Context:
         self._aside: dict[str, Path] | None = None
         self._left: set[str] = set()
         self.impure = False                       # the file being read asked about another file (facts_cache)
+        # Each Python file's syntax tree is kept until every file's top level ran (python.finish), so a package with
+        # tens of MB of source grew to several GB (tencentcloud-python-sdk: 67 MB of .py, ~6 GB). What the analysis
+        # adds on top of what the process held when it started is capped; packages scanned on threads of one process
+        # count each other's share too (stopping early only means review, never a pass).
+        self._mem_base = rss_mb()
+        self._mem_next = 0.0
+        self.memory_hit = False
 
     def unread(self, rel: str, phase: str, why: str) -> None:
         """A file not (fully) analyzed; one that runs by itself (install, interpreter start, import) is a finding,
@@ -79,6 +104,20 @@ class Context:
     def check_time(self) -> None:
         if time.monotonic() > self.deadline:
             raise LimitExceeded("time limit")
+        if self.memory_over():
+            raise LimitExceeded("memory limit")
+
+    def memory_over(self) -> bool:
+        """The analysis went over limits["max_memory_mb"] (read at most every 0.2 s; stays true once hit)."""
+        if self.memory_hit:
+            return True
+        now = time.monotonic()
+        if self._mem_base is None or now < self._mem_next:
+            return False
+        self._mem_next = now + 0.2
+        cur = rss_mb()
+        self.memory_hit = cur is not None and cur - self._mem_base > float(self.limits.get("max_memory_mb") or "inf")
+        return self.memory_hit
 
     # ---------------------------------------------------------------- downloaded files
     @staticmethod
@@ -547,8 +586,9 @@ def analyze_files(files: list[Path], features, deadline: float | None = None, st
         if stop is not None and stop.is_set():          # OSV already lists the release as malicious: stop quietly
             break
         over = n >= int(lim["max_files"])
-        if over or time.monotonic() > ctx.deadline:
-            why = f"only the first {lim['max_files']} files analyzed" if over else f"time limit ({lim['seconds']}s)"
+        if over or time.monotonic() > ctx.deadline or ctx.memory_over():
+            why = (f"only the first {lim['max_files']} files analyzed" if over else
+                   f"memory limit ({lim['max_memory_mb']} MB)" if ctx.memory_hit else f"time limit ({lim['seconds']}s)")
             rest = [(r, ph) for _p, r, _l, ph in planned[n:] if (r, ph) not in ctx.module_phases]
             ctx.not_analyzed.append(("*", f"{why}: {len(rest)} files not analyzed"))
             for r, ph in rest:              # left over: every one that runs by itself is a finding

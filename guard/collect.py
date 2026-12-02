@@ -50,11 +50,12 @@ def parse_requires(requires_dist: list[str] | None, extras=None, own: str | None
             if Requirement is None:
                 raise ValueError
             req = Requirement(raw)
-            parsed.append((normalize_name(req.name), str(req.specifier), {normalize_extra(e) for e in req.extras}, req.marker, raw))
+            parsed.append((normalize_name(req.name), str(req.specifier), {normalize_extra(e) for e in req.extras}, req.marker,
+                           raw, req.url))
         except Exception:
             m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", raw)
             if m:
-                parsed.append((normalize_name(m.group(1)), "", set(), None, raw))
+                parsed.append((normalize_name(m.group(1)), "", set(), None, raw, None))
 
     def applies(marker, raw) -> bool:
         if marker is None:
@@ -72,21 +73,82 @@ def parse_requires(requires_dist: list[str] | None, extras=None, own: str | None
 
     while True:                                                  # own extras can name more own extras
         more = set()
-        for name, _spec, req_extras, marker, raw in parsed:
+        for name, _spec, req_extras, marker, raw, _url in parsed:
             if own_key and name == own_key and applies(marker, raw):
                 more |= req_extras - wanted
         if not more:
             break
         wanted |= more
     out: dict[str, dict] = {}
-    for name, spec, req_extras, marker, raw in parsed:
+    for name, spec, req_extras, marker, raw, url in parsed:
         if (own_key and name == own_key) or not applies(marker, raw):
             continue
         cur = out.setdefault(name, {"name": name, "spec": "", "extras": []})
+        if url and "url" not in cur:
+            cur["url"] = url                                     # `name @ https://...`: pip fetches that, not PyPI's name
         if spec and spec not in cur["spec"].split(","):
             cur["spec"] = ",".join(x for x in (cur["spec"], spec) if x)
         cur["extras"] = sorted(set(cur["extras"]) | req_extras)
     return [out[k] for k in sorted(out)]
+
+
+PYPI_FILE_HOSTS = ("pypi.org", "files.pythonhosted.org")
+
+
+def off_pypi(deps: list[dict], where: str) -> list[dict]:
+    """[{name, url, where}] for dependencies given as a direct reference (`name @ <url>`, PEP 508) to anywhere but PyPI's
+    own file hosts: pip installs what that address serves, and no PyPI check sees it (facewareretargeter 9.9.9:
+    `tracer-batch-stream-chain @ https://<attacker host>/...tar.gz` in setup.py)."""
+    import urllib.parse
+    out = []
+    for d in deps:
+        url = d.get("url")
+        if not url:
+            continue
+        try:
+            host = (urllib.parse.urlsplit(url.split("+", 1)[1] if url.lower().startswith(("git+", "hg+", "svn+", "bzr+"))
+                                          else url).hostname or "").lower()
+        except ValueError:
+            host = ""
+        if host not in PYPI_FILE_HOSTS:
+            out.append({"name": d["name"], "url": url, "where": where})
+    return out
+
+
+SETUP_PY_MAX_BYTES = 1024 * 1024
+
+
+def setup_py_requires(path) -> list[str]:
+    """The install_requires of an sdist's setup.py when written as literals - `setup(install_requires=[...])`, or a
+    top-level `reqs = [...]` passed by name - read with ast, never run. [] when they are computed or the file is unreadable."""
+    import ast
+    try:
+        if path.stat().st_size > SETUP_PY_MAX_BYTES:
+            return []
+        tree = ast.parse(path.read_text(errors="replace"))
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return []
+    names = {t.id: st.value for st in tree.body if isinstance(st, ast.Assign) for t in st.targets if isinstance(t, ast.Name)}
+
+    def strings(node, depth=0) -> list[str]:
+        if depth > 8:                                            # `reqs = reqs + [...]` names itself
+            return []
+        if isinstance(node, ast.Name) and node.id in names:
+            node = names[node.id]
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [ln.strip() for ln in node.value.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [e.value.strip() for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):        # base + ["extra"]
+            return strings(node.left, depth + 1) + strings(node.right, depth + 1)
+        return []
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None)) == "setup":
+            for kw in node.keywords:
+                if kw.arg == "install_requires":
+                    out += strings(kw.value)
+    return out
 
 
 def requirement_text(dep: dict) -> str:

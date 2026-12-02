@@ -611,9 +611,11 @@ def unscanned_record(item: dict) -> dict:
     """Review record for an install source the scanner cannot read (install_parse.unscanned item)."""
     info = RULES["unscanned_source"]
     text = clean(item["text"], 160)
+    reg = REGISTRY_NAMES.get(item.get("ecosystem") or "pypi", "PyPI")     # an npm source does not skip "the PyPI scan"
     return {
         "package": clean(item["text"], 40), "version": "", "verdict": "NEEDS_HUMAN_REVIEW", "score": None,
-        "location": clean(item["kind"], 30), "path": info["path"], "risk": info["risk"], "reason": info["reason"],
+        "location": clean(item["kind"], 30), "path": info["path"].replace("PyPI", reg), "risk": info["risk"],
+        "reason": info["reason"].replace("PyPI", reg),
         "benign_cases": info["benign"],
         "evidence": [{"rule": "unscanned_source", "label": info["label"], "location": clean(item["kind"], 30),
                       "snippet": text, "count": 1}],

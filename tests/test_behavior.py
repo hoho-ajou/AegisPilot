@@ -633,6 +633,23 @@ class JSNormal(unittest.TestCase):
 
 
 class LargePackages(unittest.TestCase):
+    def test_memory_limit_means_review_not_a_crash(self):
+        # past limits["max_memory_mb"] the analysis stops like at the time limit: the files left that run by themselves
+        # are not_analyzed (review), so a huge package never takes the machine's memory
+        self.assertTrue(behavior.rss_mb() is None or behavior.rss_mb() > 0)
+        lim = behavior.Context().limits
+        old = lim.get("max_memory_mb")
+        lim["max_memory_mb"] = -1e9                         # over from the first check
+        try:
+            feats = types.SimpleNamespace(ecosystem="pypi", install_time_files=[], evidence=[])
+            ctx = behavior.analyze_files(py_package({"pkg/__init__.py": "x = 1\n", "pkg/b.py": "y = 2\n"}), feats)
+        finally:
+            lim["max_memory_mb"] = old
+        if behavior.rss_mb() is None:
+            return                                          # no way to read memory here: only the time limit applies
+        self.assertIn(("not_analyzed", "import"), {(f, ph) for (f, ph, _file, _line) in ctx.facts})
+        self.assertTrue(any("memory limit" in why for _rel, why in ctx.not_analyzed), ctx.not_analyzed)
+
     def test_work_list_loop_ends(self):
         # webpack's WebAssemblyInInitialChunkError.js: a for-of over a queue that the body pushes onto. Walked as the
         # array grew, the message string doubled each turn until the 2 MB value cap (123 s for a 3 KB file)
