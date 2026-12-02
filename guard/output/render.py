@@ -164,7 +164,7 @@ def primary_package(report: dict) -> dict:
     return max(packages, key=lambda p: priority.get(str(p.get("verdict")), 0))
 
 
-def path_tree(path: str, width: int | None = None) -> list[str]:
+def path_tree(path: str, width: int | None = None, ecosystem: str | None = None) -> list[str]:
     parts = [
         x.strip()
         for x in re.split(r"\s*(?:→|->)\s*", str(path))
@@ -179,8 +179,12 @@ def path_tree(path: str, width: int | None = None) -> list[str]:
         rest = parts[0][len("during pip install: "):]
         parts[0] = "pip install"
         parts.insert(1, rest)
-    elif not parts[0].lower().startswith("pip install"):
+    if ecosystem == "npm" and parts[0] == "pip install":    # the path words are shared: name npm's own command
+        parts[0] = "npm install"
+    elif ecosystem != "npm" and not parts[0].lower().startswith("pip install"):
         parts.insert(0, "pip install")
+    elif ecosystem == "npm" and not parts[0].lower().startswith("npm install"):
+        parts.insert(0, "npm install")
 
     parts = [_plain(p, 160) for p in parts]
     out = wrap("  ", parts[0], "  ", width)
@@ -386,6 +390,21 @@ def fix_offers(records: list) -> list:
 
 _SAFE_NAME = re.compile(r"^(@[A-Za-z0-9._-]{1,40}/)?[A-Za-z0-9._-]{1,60}$")   # PyPI name, or npm @scope/name
 _BLOCK_CODE_RULES = {"decode_then_exec", "download_then_execute"}   # the rules that block by themselves
+_LOCAL_PATH = re.compile(r"^(?:\.{1,2}/|/|~/)[^\s;|&`$<>'\"\\]{0,300}$")
+_FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,79}$")
+
+
+def display_name(name: str) -> str:
+    """A package name as shown: a valid name, the file name of a local path (./dist/x-1.0.tar.gz -> x-1.0.tar.gz),
+    otherwise "(name omitted)" - package text never reaches the messages."""
+    name = str(name or "")
+    if _SAFE_NAME.match(name):
+        return name
+    if _LOCAL_PATH.match(name):
+        base = name.rstrip("/").rsplit("/", 1)[-1]
+        if _FILE_NAME.match(base):
+            return base
+    return "(name omitted)"
 
 
 def _advice_case(rec: dict) -> str:
@@ -460,8 +479,7 @@ def auto_summary_line(rec: dict) -> str:
 
 def _legacy_summary_line(rec: dict) -> str:
     adv = rec.get("advice") or {}
-    name = str(rec.get("package") or "")
-    name = name if _SAFE_NAME.match(name) else "(name omitted)"
+    name = display_name(rec.get("package"))
     ver = str(rec.get("version") or "")
     ver = f" {ver}" if re.match(r"^[0-9A-Za-z.!+_-]{1,30}$", ver) else ""
     case = _advice_case(rec)
@@ -490,7 +508,7 @@ def _held(records: list) -> tuple[list, list, list]:
         src_name = str((r.get("source") or {}).get("name") or "")
         if not _SAFE_NAME.match(name) and _SAFE_NAME.match(src_name):
             name = src_name                 # "requests @ git+https://..." -> the PyPI name it stands for
-        name = name if _SAFE_NAME.match(name) else "(name omitted)"
+        name = display_name(name)
         version = _plain(r.get("version") or "", 30)
         verdict = "BLOCK" if str(r.get("verdict")) == "BLOCK" else "REVIEW"
         names = verdict_rule_names(r)
@@ -510,8 +528,7 @@ def _change(rec: dict) -> tuple[str, str]:
     the guard picked from the records), add (a dependency pinned in the same install), leave_out (a BLOCK with no clean
     version), decide (a REVIEW with no version that answers it: code, ML, a name, an unscanned source)."""
     from review_report import suggested_version
-    name = str(rec.get("package") or "")
-    name = name if _SAFE_NAME.match(name) else "(name omitted)"
+    name = display_name(rec.get("package"))
     version = _plain(rec.get("version") or "", 30)
     who = f"{name} {version}".rstrip()
     adv = rec.get("advice") or {}
@@ -571,20 +588,21 @@ def file_install_hint() -> str:
 
 def user_question(held: list) -> str:
     """User mode: the one question the agent asks the person, built from the changes (validated values only)."""
+    from review_report import suggested_version
     parts = []
     for r in held[:6]:
         kind, _t = _change(r)
-        name = str(r.get("package") or "")
-        name = name if _SAFE_NAME.match(name) else "(name omitted)"
-        from review_report import suggested_version
+        name = display_name(r.get("package"))
         sugg = suggested_version(r)
-        if kind in ("replace", "add"):
-            parts.append(f"{sugg[0]}" + (" (added)" if kind == "add" else f" instead of {name} {_plain(r.get('version') or '', 30)}".rstrip()))
+        if kind == "add":
+            parts.append(f"add {sugg[0]}")
+        elif kind == "replace":
+            parts.append(f"use {sugg[0]} instead of {name} {_plain(r.get('version') or '', 30)}".rstrip())
         elif kind == "leave_out":
-            parts.append(f"without {name}")
+            parts.append(f"leave out {name}")
         else:
-            parts.append(f"{name} as it is or without it")
-    return "Run the install again with " + "; ".join(parts) + "?"
+            parts.append(f"keep {name} as it is or leave it out")
+    return "Run the install again and " + "; ".join(parts) + "?"
 
 
 def held_text(records: list) -> str:
@@ -781,7 +799,7 @@ def _package_block(pkg: dict, verdict: str, multi: bool) -> list[str]:
         *policy_lines(pkg, pkg_verdict),
         "",
         "Potential Attack Path",
-        *path_tree(pkg.get("path", "")),
+        *path_tree(pkg.get("path", ""), ecosystem=pkg.get("ecosystem")),
         "",
         "Evidence",
     ]
@@ -946,7 +964,7 @@ def markdown_report(report: dict) -> str:
         "",
     ]
 
-    for line in path_tree(pkg.get("path", ""), width=10 ** 6):
+    for line in path_tree(pkg.get("path", ""), width=10 ** 6, ecosystem=pkg.get("ecosystem")):
         lines.append("    " + line.strip())
 
     lines.extend([
@@ -986,7 +1004,7 @@ def markdown_report(report: dict) -> str:
                 f"- ML Score: **{_md_inline(ml_line(p))}**",
                 *([f"- ML Reasons: {_md_inline(ml_why_line(p))}"] if ml_why_line(p) else []),
                 *_md_policy(p, pv),
-                f"- Potential Attack Path: {_md_inline(' → '.join(x.strip(' └─') for x in path_tree(p.get('path', ''), width=10 ** 6)))}",
+                f"- Potential Attack Path: {_md_inline(' → '.join(x.strip(' └─') for x in path_tree(p.get('path', ''), width=10 ** 6, ecosystem=p.get('ecosystem'))))}",
                 "",
                 *_md_evidence(p),
             ])
