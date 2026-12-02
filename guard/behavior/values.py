@@ -90,6 +90,10 @@ class Policy:
         self.messenger = re.compile(v["messenger_url"], re.I)
         self.build = set(v["build_commands"])
         self.interpreters = set(v["interpreters"])
+        # setup.py commands pip runs (None: not given, every command counts as one pip runs) and the compilers / build
+        # tools whose runs with build arguments are not risky install-time process execution (python.py run_process)
+        self.pip_commands = set(v["pip_commands"]) if "pip_commands" in v else None
+        self.build_tools = set(v.get("build_tools", ()))
         self.limits = doc["limits"]
 
     def action(self, finding: str, phase: str) -> str | None:
