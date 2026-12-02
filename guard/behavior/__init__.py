@@ -581,6 +581,8 @@ def analyze_files(files: list[Path], features, deadline: float | None = None, st
         python.finish(ctx)
     except Exception as e:                                   # noqa: BLE001
         ctx.not_analyzed.append(("*", f"analysis failed: {type(e).__name__}"))
+    if cache:
+        facts_cache.flush()                                  # the files' facts, in one write
     return ctx
 
 

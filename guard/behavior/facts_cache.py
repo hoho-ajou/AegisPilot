@@ -1,4 +1,4 @@
-"""Facts of one source file, reused by its exact content (AEGIS_FACTS_CACHE=1; off by default).
+"""Facts of one source file, reused by its exact content (on by default; AEGIS_FACTS_CACHE=0 turns it off).
 
 A large package changes few files per release (next 16.4.2 -> 16.4.3: 73% of the JavaScript bytes are byte-identical),
 so what the analysis found in a file is kept under a key of everything the result depends on:
@@ -33,7 +33,7 @@ _code_hash = None
 
 def enabled() -> bool:
     import switches
-    return switches.get("AEGIS_FACTS_CACHE", "0") == "1"
+    return switches.get("AEGIS_FACTS_CACHE", "1") != "0"
 
 
 def _path() -> Path:
@@ -49,6 +49,7 @@ def _db():
         p.parent.mkdir(parents=True, exist_ok=True)
         _conn = sqlite3.connect(str(p), timeout=5, isolation_level=None, check_same_thread=False)
         _conn.execute("PRAGMA journal_mode=WAL")
+        _conn.execute("PRAGMA synchronous=NORMAL")      # a cache: a crash may lose the last writes, never corrupt
         _conn.execute("CREATE TABLE IF NOT EXISTS facts (k TEXT PRIMARY KEY, v TEXT NOT NULL, used REAL NOT NULL)")
     return _conn
 
@@ -74,12 +75,18 @@ def key(text: str, rel: str, lang: str, phase: str, ctx) -> str:
     return h.hexdigest()
 
 
+_pending_puts: list = []        # written in one transaction by flush() (one commit per file made a first scan slower)
+_pending_used: list = []
+_plock = __import__("threading").Lock()
+
+
 def get(k: str) -> dict | None:
     try:
         row = _db().execute("SELECT v FROM facts WHERE k=?", (k,)).fetchone()
         if row is None:
             return None
-        _db().execute("UPDATE facts SET used=? WHERE k=?", (time.time(), k))
+        with _plock:
+            _pending_used.append((time.time(), k))
         v = json.loads(row[0])
         return v if isinstance(v, dict) else None
     except (sqlite3.Error, ValueError, OSError):
@@ -87,13 +94,32 @@ def get(k: str) -> dict | None:
 
 
 def put(k: str, entry: dict) -> None:
+    with _plock:
+        _pending_puts.append((k, json.dumps(entry), time.time()))
+
+
+def flush() -> None:
+    """Write what get / put collected, in one transaction (behavior.analyze_files calls it when a package is done)."""
+    with _plock:
+        puts, used = list(_pending_puts), list(_pending_used)
+        _pending_puts.clear()
+        _pending_used.clear()
+    if not puts and not used:
+        return
     try:
         db = _db()
-        db.execute("INSERT OR REPLACE INTO facts (k, v, used) VALUES (?, ?, ?)", (k, json.dumps(entry), time.time()))
-        if hash(k) % 512 == 0:                               # now and then: keep the table bounded
-            n = db.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
-            if n > MAX_ROWS:
-                db.execute("DELETE FROM facts WHERE k IN (SELECT k FROM facts ORDER BY used LIMIT ?)", (n - MAX_ROWS,))
+        db.execute("BEGIN")
+        try:
+            db.executemany("INSERT OR REPLACE INTO facts (k, v, used) VALUES (?, ?, ?)", puts)
+            db.executemany("UPDATE facts SET used=? WHERE k=?", used)
+            if puts and hash(puts[0][0]) % 32 == 0:              # now and then: keep the table bounded
+                n = db.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+                if n > MAX_ROWS:
+                    db.execute("DELETE FROM facts WHERE k IN (SELECT k FROM facts ORDER BY used LIMIT ?)", (n - MAX_ROWS,))
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
     except (sqlite3.Error, OSError):
         pass
 

@@ -387,14 +387,21 @@ class BridgeAndDisplay(unittest.TestCase):
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=self.tmp.name)
         r = json.loads(p.stdout)
         self.assertEqual((r["model"], r["level"]), ("ml_full", "review"), p.stderr)
+        # checked on its first read, then kept as NPZ (the .json.gz removed); the next run reads the NPZ
+        self.assertTrue((d / "full.npz").is_file() and not (d / "full.json.gz").exists())
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=self.tmp.name)
+        self.assertEqual(json.loads(p.stdout)["level"], "review", p.stderr)
+        # a model file that differs from models.json is refused before it is ever kept
+        (d / "full.npz").unlink()
         (d / "full.json.gz").write_bytes(gz({**full, "thresholds": {"alert": 0.99, "review": 0.99}}))
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=self.tmp.name)
         self.assertEqual(p.returncode, 1)
         self.assertIn("SHA-256", json.loads(p.stdout)["error"])
+        self.assertFalse((d / "full.npz").exists())
 
     def test_no_third_party_imports(self):
         """The runtime modules import the standard library only."""
-        allowed = set(sys.stdlib_module_names) | {"forest", "features", "code_features", "scan", "npm_features",
+        allowed = set(sys.stdlib_module_names) | {"forest", "features", "code_features", "scan", "npm_features", "workers",
                                                    "js_code_features"}
         import ast
         for name in ("forest.py", "features.py", "code_features.py", "scan.py"):

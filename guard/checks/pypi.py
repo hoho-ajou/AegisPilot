@@ -9,6 +9,7 @@ named ones (transitive.py), recorded with `via`.
 from __future__ import annotations
 
 import threading
+import json
 import time
 
 from checks.base import POST_LABELS, Check, Outcome, _hours_text, check_replacements, internal_package, post_rules_into
@@ -36,10 +37,21 @@ def _look_back(packages) -> tuple[dict, dict, dict, list]:
             except Exception:
                 pass
             try:
+                import scan_engine
+                import verdict_cache
+                ck = scan_engine._cache_key_pypi(name, meta, version)
+                ck = "vdiff|" + ck if ck else None
+                found, kept = verdict_cache.aux_get(ck)          # the same release file compared before (6 h)
+                if found and isinstance(kept, dict):
+                    vdiff_box[(name, version)] = kept.get("diff")
+                    if kept.get("feats"):
+                        vfeat_box[(name, version)] = kept["feats"]
+                    return
                 feats: dict = {}
-                vdiff_box[(name, version)] = vdiff_check(name, version, meta, features_out=feats)
+                vdiff_box[(name, version)] = diff = vdiff_check(name, version, meta, features_out=feats)
                 if feats:
                     vfeat_box[(name, version)] = feats
+                    verdict_cache.aux_put(ck, {"diff": diff, "feats": feats})   # both releases were read
             except Exception:
                 vdiff_box[(name, version)] = None
         for name, version in packages[:VDIFF_MAX_PACKAGES]:
@@ -117,6 +129,7 @@ def run(ctx) -> Outcome:
     _pin_ranges(parsed)
     ctx.start_osv()                                     # beside the scan, waited for after it
     vdiff_box, late_box, vfeat_box, threads = _look_back(parsed.packages)
+    early = _start_dependencies(ctx, parsed)           # the dependency stage beside the scans, not after them
     results = ctx.scan_packages(parsed.packages)       # verdict_cache: inside the scan, for every package and dependency
     osv_ok = ctx.osv_ok()
     wait_until = time.monotonic() + VDIFF_WAIT_SECONDS     # after the scan; a slow look-back is skipped, never waited on
@@ -134,7 +147,7 @@ def run(ctx) -> Outcome:
             rec["project_install"] = True          # the card then explains the project file formats and lock refresh
         out.add(rec, ctx.policy(rec, name, version, "ALLOW" if internal_package(rec, result, parsed) else result.verdict))
     _check_nearest(ctx, out, parsed, results, osv_ok)
-    info = transitive(parsed, results, osv_ok, out)
+    info = _finish_dependencies(early, parsed, results, osv_ok, out)
     if info:
         out.report["transitive"] = info
     check_replacements(ctx, out, osv_ok)                # the version named instead of each held one, scanned now
@@ -148,30 +161,75 @@ def on_timeout(ctx) -> Outcome:
     return out
 
 
+def _direct_list(parsed, results) -> list:
+    """The packages the command names with their dependency lists, as the scans read them."""
+    import collect
+    from install_parse import _norm
+    direct = []
+    for (n, v), r in zip(parsed.packages, results):
+        extras = sorted((getattr(parsed, "extras", None) or {}).get(_norm(n)) or ())
+        deps = getattr(r.features, "dependencies", None) or []
+        if extras and getattr(r.features, "requires_dist", None):      # `pkg[a,b]`: what those extras add installs too
+            deps = collect.parse_requires(r.features.requires_dist, extras, own=n)
+        if deps:
+            direct.append({"name": n, "version": r.features.resolved_version or v, "extras": extras, "dependencies": deps})
+    return direct
+
+
+def _early_direct(parsed) -> list:
+    """The same list read from PyPI's release information alone (no download, no scan), so the dependency stage can
+    start beside the scans of the packages the command names instead of after them. run() uses what this stage found
+    only when this list matches the one the scans read (_direct_list)."""
+    import collect
+    from install_parse import _norm
+    from sources import pypi as _pypi
+    direct = []
+    for n, v in parsed.packages:
+        meta = _pypi.metadata(n)
+        version = v or (meta.get("info") or {}).get("version")
+        if not version or not (meta.get("releases") or {}).get(version):
+            continue                                 # not on PyPI as asked: the scan decides (nearest version)
+        rel = collect.fetch_release(n, version, meta)
+        extras = sorted((getattr(parsed, "extras", None) or {}).get(_norm(n)) or ())
+        deps = collect.fetch_requires(n, version, meta, rel=rel)
+        requires_dist = list((rel or {}).get("info", {}).get("requires_dist") or [])
+        if extras and requires_dist:
+            deps = collect.parse_requires(requires_dist, extras, own=n)
+        if deps:
+            direct.append({"name": n, "version": version, "extras": extras, "dependencies": deps})
+    return direct
+
+
+def _same_direct(a: list, b: list) -> bool:
+    def key(lst):
+        return sorted((d["name"], str(d["version"]), tuple(d["extras"]),
+                       tuple(sorted(json.dumps(x, sort_keys=True, default=str) for x in d["dependencies"]))) for d in lst)
+    return key(a) == key(b)
+
+
 def transitive(parsed, results, osv_ok: bool, out: Outcome) -> dict | None:
     """Dependencies of the packages this command installs (transitive.py): OSV-malicious releases and recent releases
     are scanned like direct packages; their records carry `via` (which direct package pulls them in). Never raises:
     a failure here is recorded and the direct packages' decision stands."""
+    import scan_engine
+    if scan_engine.COMMAND_STOP.is_set():
+        return {"notes": [scan_engine.COMMAND_STOP_NOTE]}   # refused already: the dependencies are checked next time
+    try:
+        direct = _direct_list(parsed, results)
+    except Exception as e:
+        return {"error": clean(f"{type(e).__name__}: {e}", 160)}
+    return _deps_stage(direct, parsed, osv_ok, out)
+
+
+def _deps_stage(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None:
     try:
         import time as _t
         import scan_engine
         import transitive
-        if scan_engine.COMMAND_STOP.is_set():
-            return {"notes": [scan_engine.COMMAND_STOP_NOTE]}   # refused already: the dependencies are checked next time
-        cfg = transitive.settings()
-        deadline = _t.monotonic() + cfg["budget_seconds"]
-        import collect
-        from install_parse import _norm
-        direct = []
-        for (n, v), r in zip(parsed.packages, results):
-            extras = sorted((getattr(parsed, "extras", None) or {}).get(_norm(n)) or ())
-            deps = getattr(r.features, "dependencies", None) or []
-            if extras and getattr(r.features, "requires_dist", None):      # `pkg[a,b]`: what those extras add installs too
-                deps = collect.parse_requires(r.features.requires_dist, extras, own=n)
-            if deps:
-                direct.append({"name": n, "version": r.features.resolved_version or v, "extras": extras, "dependencies": deps})
         if not direct:
             return None
+        cfg = transitive.settings()
+        deadline = _t.monotonic() + cfg["budget_seconds"]
         from sources import pypi
         found, notes = transitive.walk(direct, pypi.metadata, parsed.lock_pins, deadline=deadline)
         malicious = {}
@@ -227,6 +285,48 @@ def transitive(parsed, results, osv_ok: bool, out: Outcome) -> dict | None:
                 "malicious": len(malicious), "notes": [clean(n, 160) for n in notes]}
     except Exception as e:
         return {"error": clean(f"{type(e).__name__}: {e}", 160)}
+
+
+
+EARLY_DEPS_EXTRA_WAIT = 10.0     # seconds past the dependency budget the early stage is waited for
+
+
+def _start_dependencies(ctx, parsed) -> dict:
+    """Start the dependency stage now, on the dependency lists PyPI's release information gives (a fraction of a second),
+    while the packages the command names are still being scanned."""
+    import threading
+    box: dict = {"out": Outcome()}
+
+    def stage():
+        try:
+            box["direct"] = _early_direct(parsed)
+            box["info"] = _deps_stage(box["direct"], parsed, ctx.osv_ok(), box["out"])
+        except Exception as e:
+            box["error"] = f"{type(e).__name__}: {e}"
+    box["thread"] = th = threading.Thread(target=stage, daemon=True)
+    th.start()
+    return box
+
+
+def _finish_dependencies(early: dict, parsed, results, osv_ok: bool, out: Outcome) -> dict | None:
+    """The early stage's records when it looked at the same packages and dependency lists the scans read; otherwise
+    (a version resolved differently, a release information read that failed) the stage runs again on the scans' lists."""
+    import scan_engine
+    import transitive as _tr
+    th = early["thread"]
+    th.join(_tr.settings()["budget_seconds"] + EARLY_DEPS_EXTRA_WAIT)
+    try:
+        direct = _direct_list(parsed, results)
+    except Exception as e:
+        return {"error": clean(f"{type(e).__name__}: {e}", 160)}
+    if th.is_alive():
+        return {"notes": ["the dependency check did not finish in time"]}
+    if "direct" in early and "error" not in early and _same_direct(early["direct"], direct):
+        out.dependencies.extend(early["out"].dependencies)
+        return early.get("info")
+    if scan_engine.COMMAND_STOP.is_set():
+        return {"notes": [scan_engine.COMMAND_STOP_NOTE]}
+    return _deps_stage(direct, parsed, osv_ok, out)
 
 
 CHECK = Check("pypi", lambda p: bool(p.packages), run, on_timeout)

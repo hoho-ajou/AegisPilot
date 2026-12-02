@@ -24,6 +24,7 @@ import tarfile
 import zipfile
 import ast
 import tokenize
+import workers
 
 VERSION = 3
 MAX_MEMBER = 5 * 1024 * 1024    # largest single file read (compression bombs)
@@ -57,6 +58,26 @@ PAT = {
                             r"|['\"][^'\"\n]*(?:Login Data|Local State)[^'\"\n]*['\"]"),
 }
 LONG_BLOB = re.compile(r"[A-Za-z0-9+/=_\-]{200,}")
+# strings without which a PAT pattern cannot match: checked first, the regex runs only when one is there
+_NEEDS = {"exec": ("exec", "eval", "compile"),
+          "decode": ("b64decode", "b32decode", "a85decode", "zlib.decompress", "marshal.loads", "codecs.decode",
+                     "bytes.fromhex"),
+          "process": ("subprocess", "os.system", "os.popen", "Popen", "pty.spawn"),
+          "network": ("urllib", "requests", "socket.", "http.client", "urlopen", "httpx", "aiohttp"),
+          "sensitive": (".ssh/", "Login Data", "Local State")}
+_NEEDS_LOWER = ("discord", "api.telegram.org", "pastebin.com", "ngrok", "keylog")   # the case-insensitive part
+
+
+def _pat_counts(code):
+    low = None
+    out = {}
+    for k, p in PAT.items():
+        hit = any(s in code for s in _NEEDS[k])
+        if not hit and k == "sensitive":   # (?i) also matches a few non-ASCII letters (e.g. U+017F for s): no skip then
+            low = code.lower()
+            hit = not code.isascii() or any(s in low for s in _NEEDS_LOWER)
+        out[k] = len(p.findall(code)) if hit else 0
+    return out
 
 CODE_FEATURES = ["n_py", "code_lines", "max_line_len", "obfuscation_rate",
                  "exec_cnt", "decode_cnt", "long_blob_cnt", "process_cnt", "network_cnt",
@@ -190,12 +211,53 @@ _CHAIN_RE = re.compile(r"(?<![\w.])(?:exec|eval)\s*\([^\n]*?(?:b64decode|b32deco
                        r"|zlib\.decompress|marshal\.loads|codecs\.decode)")
 
 
+_FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_ITER_MAX_NESTING = 200     # deeper trees go through _AutoVisitor, so its RecursionError fallback stays the same
+
+
+def _auto_counts(tree, is_setup):
+    """_AutoVisitor's counts without its per-node method calls (the same rules: function bodies, decorators and
+    defaults one level down, the body of if __name__ == "__main__": one level down). None when the tree nests deeper
+    than _ITER_MAX_NESTING."""
+    c = {k: 0 for k in AUTO_FEATURES}
+    stack = [(tree, 0, 0)]                  # (node, function depth, nesting)
+    iter_children = ast.iter_child_nodes
+    while stack:
+        node, depth, nest = stack.pop()
+        if nest > _ITER_MAX_NESTING:
+            return None
+        n1 = nest + 1
+        if isinstance(node, _FUNCS):
+            stack.extend((ch, depth + 1, n1) for ch in iter_children(node))
+            continue
+        if isinstance(node, ast.If) and _is_main_guard(node):
+            stack.append((node.test, depth, n1))
+            stack.extend((ch, depth + 1, n1) for ch in node.body)
+            stack.extend((ch, depth, n1) for ch in node.orelse)
+            continue
+        if isinstance(node, ast.Call):
+            kind = _kind(_dotted(node.func))
+            if (is_setup or depth == 0) and kind in ("process", "network", "exec"):
+                c[f"auto_{kind}"] += 1
+            if kind == "exec":
+                for arg in node.args:
+                    if any(isinstance(n, ast.Call) and _kind(_dotted(n.func)) == "decode" for n in ast.walk(arg)):
+                        c["decode_exec_chain"] += 1
+                        break
+        stack.extend((ch, depth, n1) for ch in iter_children(node))
+    return c
+
+
 def auto_features(code, is_setup):
     """Counts of risky calls that run at import or install time. Code that does not parse: unindented lines instead."""
     if len(code) <= TOKENIZE_LIMIT:
         try:
+            tree = ast.parse(code)
+            got = _auto_counts(tree, is_setup)
+            if got is not None:
+                return got
             v = _AutoVisitor(is_setup)
-            v.visit(ast.parse(code))
+            v.visit(tree)
             return v.c
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             pass
@@ -306,30 +368,50 @@ def _iter_py(data, depth, budget):
             yield from _iter_py(content, depth + 1, budget)
 
 
+_MAX_KEYS = ("max_line_len", "setup_exec", "setup_decode", "setup_process", "setup_network", "setup_sensitive",
+             "install_hook")
+PARALLEL_MIN_FILES = 40      # below this, worker processes cost more than they save
+
+
+def _file_features(item) -> dict:
+    """The features of one .py file; code_features adds them up (maxima for _MAX_KEYS), so the result does not depend on
+    the order or the process the files are read in."""
+    name, text = item
+    f = {}
+    code = strip_comments_docstrings(text)            # the code without comments and docstrings
+    f["n_py"] = 1
+    f["code_lines"] = len(text.splitlines())
+    f["max_line_len"] = max((len(l.rstrip()) for l in code.splitlines()), default=0)
+    counts = _pat_counts(code)
+    f["exec_cnt"] = counts["exec"]
+    f["decode_cnt"] = counts["decode"]
+    f["process_cnt"] = counts["process"]
+    f["network_cnt"] = counts["network"]
+    f["sensitive_cnt"] = counts["sensitive"]
+    f["long_blob_cnt"] = len(LONG_BLOB.findall(code)) if len(code) >= 200 else 0
+    is_setup = name.replace("\\", "/").split("/")[-1] == "setup.py"
+    for k, v in auto_features(code, is_setup).items():
+        f[k] = f.get(k, 0) + v
+    if is_setup:
+        for k in ["exec", "decode", "process", "network", "sensitive"]:
+            f[f"setup_{k}"] = int(counts[k] > 0)
+        f["install_hook"] = int("cmdclass" in code)
+    return f
+
+
 def code_features(data, debug=False):
     f = {k: 0 for k in CODE_FEATURES}
-    for name, text in _iter_py(data, 0, [0, 0]):
+    files = []
+    for name, text in _iter_py(data, 0, [0, 0]):       # the archive limits apply here, before any file is read
         if debug:
             print("   read:", name)
-        code = strip_comments_docstrings(text)            # the code without comments and docstrings
-        f["n_py"] += 1
-        f["code_lines"] += len(text.splitlines())
-        f["max_line_len"] = max(f["max_line_len"],
-                                max((len(l.rstrip()) for l in code.splitlines()), default=0))
-        counts = {k: len(p.findall(code)) for k, p in PAT.items()}
-        f["exec_cnt"] += counts["exec"]
-        f["decode_cnt"] += counts["decode"]
-        f["process_cnt"] += counts["process"]
-        f["network_cnt"] += counts["network"]
-        f["sensitive_cnt"] += counts["sensitive"]
-        f["long_blob_cnt"] += len(LONG_BLOB.findall(code))
-        is_setup = name.replace("\\", "/").split("/")[-1] == "setup.py"
-        for k, v in auto_features(code, is_setup).items():
-            f[k] += v
-        if is_setup:
-            for k in ["exec", "decode", "process", "network", "sensitive"]:
-                f[f"setup_{k}"] = max(f[f"setup_{k}"], int(counts[k] > 0))
-            f["install_hook"] = max(f["install_hook"], int("cmdclass" in code))
+        files.append((name, text))
+    parts = workers.run_parallel(_file_features, files) if len(files) >= PARALLEL_MIN_FILES and not debug else None
+    if parts is None:
+        parts = map(_file_features, files)
+    for part in parts:
+        for k, v in part.items():
+            f[k] = max(f[k], v) if k in _MAX_KEYS else f[k] + v
     hits = f["exec_cnt"] + f["decode_cnt"] + f["long_blob_cnt"]
     f["obfuscation_rate"] = hits / max(f["code_lines"], 1) * 1000
     return f

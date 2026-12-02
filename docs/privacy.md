@@ -38,7 +38,7 @@ Downloaded files are unpacked into a temporary folder, read as text and deleted.
 | `.aegis/attack_paths.json`, `.aegis/attack_paths/<decision id>.json` | install decisions; `guard_cli.py paths` | attack paths for the decision |
 | `.aegis/osv/` | `guard_cli.py paths --judge` | OSV advisory texts for the agent to quote |
 | `.aegis/reports/*.md` | every BLOCK; `guard_cli.py report --format md` | a Markdown report of the decision |
-| `.aegis/cache/verdicts.json` | only when the verdict cache is on | cached verdicts per package version |
+| `.aegis/cache/verdicts.json` | auto mode, when an install is held | the held packages the agent was shown in the last 30 minutes (so the same install sent again goes ahead once) |
 | `.aegis/policy.json` | only when you create it | mode, allow and deny lists |
 
 `.aegis-ai/cve_judgments.json` is written by the agent during `paths --judge`, not by the guard.
@@ -49,13 +49,15 @@ AegisPilot writes `.aegis/.gitignore` (ignore everything) the first time it crea
 
 | Path | Written when | Contents |
 | --- | --- | --- |
+| `~/.aegis/cache/facts.sqlite` | when the analysis cache is on (default) | what the behavior check found per file (finding, line, a short detail), keyed by a hash of the file's content |
+| `~/.aegis/cache/verdicts.json` | when the verdict cache is on (default) | verdicts per release file (name, version, file hash), kept 6 hours, and npm publish times |
 | `~/.aegis/acks.json` | auto mode, when an ack id is issued | ack ids, a fingerprint of the refused action, a one-line summary. Entries are dropped after 24 hours. |
 | `~/.aegis/indexes.json` | when an install uses a package index other than the defaults | the indexes seen, and whether the agent added them |
 | `~/.aegis/mcp_snapshot.json` | when an MCP config file is edited | the MCP servers already seen per config file, so only new ones are flagged |
 | `~/.aegis/quarantine/<time>/` | `guard_cli.py repair` | the files repair replaced or removed, and `REPAIR.json` |
 | `~/.aegis/config.json` | only when you create it | switches (see [configuration.md](configuration.md#environment-switches)) |
 | `~/.aegis/rules/` | only when you create it | your rule modules |
-| `~/.aegis/ml/` | on the first PyPI check, or when you run `guard_cli.py ml-install` | the [ML model](ml.md) files; `~/.aegis/ml.off` after `ml-uninstall` |
+| `~/.aegis/ml/` | on the first PyPI check, or when you run `guard_cli.py ml-install` | the [ML model](ml.md) files: downloaded as `.json.gz`, checked against the SHA-256 in `models.json`, then kept as `.npz` (NumPy's array format, compressed; it records that SHA-256) and the `.json.gz` removed, so later checks load it without parsing; `~/.aegis/ml.off` after `ml-uninstall` |
 
 ### Elsewhere
 
