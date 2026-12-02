@@ -35,6 +35,7 @@ from .values import norm_path, policy
 
 ACTION_ORDER = {"block": 0, "review": 1, None: 2}
 SHELL_SUFFIXES = (".sh", ".bash")
+PH_PY, PH_JS = "XUNKX", "\x00"           # the front ends' placeholder for an unknown part of a string (python.py, js.py)
 
 
 class LimitExceeded(Exception):
@@ -67,6 +68,8 @@ class Context:
         self.facts: dict[tuple, str] = {}          # (finding, phase, file, line) -> detail
         self.downloaded: set[str] = set()          # paths the code writes fetched data to (normalized)
         self.executable: set[str] = set()
+        self.written: dict[str, str] = {}          # path (normalized) -> the text the code writes there (a script it runs)
+        self.written_run: set[tuple] = set()       # (path, phase) of a written script already read
         self.modules: dict[str, tuple] = {}        # python: dotted module name -> (path, rel)  (local imports)
         self.module_phases: set[tuple] = set()     # (rel, phase) analyzed already
         self.py_scopes: dict[tuple, object] = {}   # python: (rel, phase) -> the module's interpreter (its globals)
@@ -77,6 +80,7 @@ class Context:
         self.pkg_root: Path | None = None         # the package root folder of the files given
         self._aside: dict[str, Path] | None = None
         self._left: set[str] = set()
+        self._heads: dict[str, str] = {}          # members left in the archive -> what their first bytes are
         self.impure = False                       # the file being read asked about another file (facts_cache)
         # Each Python file's syntax tree is kept until every file's top level ran (python.finish), so a package with
         # tens of MB of source grew to several GB (tencentcloud-python-sdk: 67 MB of .py, ~6 GB). What the analysis
@@ -141,15 +145,108 @@ class Context:
         if self.downloaded:
             self.impure = True
         n = self._norm(path)
+        if len(re.sub(r"xunkx|\x00|[/.\\]", "", n)) < 3:    # (almost) only unknown parts (python.PH / js.PH): no name
+            return False
         known = {self._norm(d) for d in self.downloaded}
         if n in known:
             return True
         base = n.rsplit("/", 1)[-1]
+        if "xunkx" in base or "\x00" in base:             # an unknown part (python.PH / js.PH) is no name to match on
+            return False
         return len(base) > 2 and any(d.rsplit("/", 1)[-1] == base for d in known)
 
     def mark_executable(self, path) -> None:
         if isinstance(path, str):
             self.executable.add(self._norm(path))
+
+    # ---------------------------------------------------------------- scripts the code writes
+    def add_written(self, path, text) -> None:
+        if isinstance(path, str) and path.strip() and isinstance(text, str) and len(self.written) < 256:
+            self.written[self._norm(path)] = text[: int(self.limits["max_string"])]
+
+    def run_written(self, path, lang: str, phase: str, file: str, line, depth: int) -> bool:
+        """A file the code wrote a string to and then runs (`python3 /tmp/x.py`, exec(open(p).read())): that string is
+        read as code of `lang` at this phase. True if the path was such a file."""
+        if not self.written or not isinstance(path, str):
+            return False
+        self.impure = True
+        key = self._norm(path)
+        text = self.written.get(key)
+        if text is None:
+            return False
+        if (key, phase) in self.written_run or depth > self.limits["max_depth"]:
+            return True
+        self.written_run.add((key, phase))
+        if lang == "python":
+            self.nested_python(text, phase, file, line, depth + 1)
+        elif lang == "js":
+            self.nested_js(text, phase, file, line, depth + 1)
+        else:
+            self.shell(text, phase, file, line, depth + 1)
+        return True
+
+    def _made_executable(self, *paths) -> bool:
+        if self.executable:
+            self.impure = True
+        known = {self._norm(e) for e in self.executable}
+        for p in paths:
+            n = self._norm(p or "")
+            if not n:
+                continue
+            if n in known:
+                return True
+            base = n.rsplit("/", 1)[-1]
+            if len(base) > 2 and any(e.rsplit("/", 1)[-1] == base for e in known):
+                return True
+        return False
+
+    def shipped_binary(self, prog: str, file: str) -> str | None:
+        """Why `prog`, the program a command line starts (argv[0]), is an executable the package ships, or None: a file
+        of the package whose first bytes are an ELF / Mach-O / PE header, or one the code made executable (chmod +x)
+        whose content is not text. Files the extraction left in the archive are known by their first bytes
+        (safe_extract.native_list). Only a path with a folder counts (`bin/x`, `./x`, `<package dir>/x`): a bare name
+        is looked up on PATH, not in the package. Native extension modules that are imported (.so / .pyd / .node)
+        never reach here: they are not started as a process."""
+        import safe_extract
+        t = (prog or "").strip().strip("'\"").replace("\\", "/")
+        if not t or t.startswith(("-", "~", "$")) or "://" in t:
+            return None
+        ph = next((p for p in (PH_PY, PH_JS) if p in t), None)
+        if ph is None and ("/" not in t or t.startswith("/") or re.match(r"^[A-Za-z]:/", t)):
+            return None
+        self.impure = True                                  # the answer depends on the package's other files
+        self._side()
+        heads = self._heads
+        if ph is not None:                                  # leading folders unknown: one shipped file must end so
+            tail = norm_rel(t.split(ph)[-1])
+            if not tail:
+                return None
+            names = [r for r, _p in self.bundled_tail(tail)] + [r for r in heads if r == tail or r.endswith("/" + tail)]
+            if len(set(names)) != 1:
+                return None
+            cands = names[:1]
+        else:
+            here = file.rsplit("/", 1)[0] if "/" in file else ""
+            cands = [norm_rel(f"{base}/{t}" if base else t) for base in (("", here) if here else ("",))]
+        for rel in cands:
+            status, path = self.bundled(rel)
+            kind = None
+            if path is not None:
+                try:
+                    with open(path, "rb") as fh:
+                        kind = safe_extract.head_kind(fh.read(safe_extract.HEAD_BYTES))
+                except OSError:
+                    continue
+            elif rel in heads:
+                kind = heads[rel]
+            elif status == "absent":
+                continue
+            if kind and kind != "data":
+                return f"{rel}: {kind} executable shipped in the package"
+            if (kind == "data" or status == "left") and self._made_executable(t, rel):
+                return f"{rel}: made executable, not a text script"
+            return None
+        return None
 
     # ---------------------------------------------------------------- code inside code
     def nested_python(self, code, phase, file, line, depth, env=None) -> None:
@@ -212,6 +309,12 @@ class Context:
                         parts = ln.strip().split("/")
                         if len(parts) > above:
                             self._left.add("/".join(parts[above:]))
+                    heads = safe_extract.native_list(Path(*root.parts[:i + 1]))
+                    for ln in (heads.read_text(errors="replace").splitlines() if heads.is_file() else ()):
+                        kind, _, name = ln.partition("\t")
+                        parts = name.strip().split("/")
+                        if len(parts) > above:
+                            self._heads.setdefault("/".join(parts[above:]), kind)
                 except OSError:
                     pass
                 break
@@ -256,16 +359,19 @@ class Context:
             self.emit("encoded_source", phase, rel, 1, f"source encoding declared as {codec}")
         return text
 
-    def run_script(self, target: str, prog: str, phase: str, file: str) -> None:
+    def run_script(self, target: str, prog: str, phase: str, file: str, line=0, depth: int = 0) -> None:
         """A command line that starts an interpreter on a file (`node src/main.js`, `python x.py`, `sh x.sh`), from an
         install script, a lifecycle command, JavaScript's child_process or Python's subprocess: when the file is the
         package's own and the command runs by itself (install, interpreter start, import), read it at that phase. A
-        relative path is taken from the package root (where install scripts run), then from the calling file's folder."""
-        if phase not in ("install", "interpreter_start", "import"):
-            return
+        relative path is taken from the package root (where install scripts run), then from the calling file's folder.
+        A file the code itself wrote a string to is read as that string, at any phase (run_written)."""
         lang = ("js" if prog in ("node", "nodejs", "bun", "deno") else "python" if prog.startswith("python")
                 else "shell" if prog in ("sh", "bash", "zsh", "dash") else None)
         t = (target or "").strip("'\"").replace("\\", "/")
+        if lang is not None and self.run_written(t, lang, phase, file, line, depth):
+            return
+        if phase not in ("install", "interpreter_start", "import"):
+            return
         if lang is None or not t or t.startswith(("-", "/", "~", "$")) or "://" in t:
             return
         here = file.rsplit("/", 1)[0] if "/" in file else ""
