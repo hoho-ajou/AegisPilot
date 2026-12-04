@@ -84,7 +84,11 @@ _PUNC = re.compile("|".join(re.escape(p) for p in PUNCS))
 _STR = {q: re.compile(q + r"(?:[^" + q + r"\\\n]|\\[\s\S])*(" + q + ")?") for q in "'\""}
 _FLAGS = re.compile(r"[a-zA-Z]*")
 _ESC = re.compile(r"\\(u\{[0-9a-fA-F]{1,6}\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[0-7]{1,3}|\r\n|[\s\S])")
-_SIMPLE_ESC = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "\n": "", "\r\n": "", "\r": "",
+# the first characters _WS and _IDENT accept, tested without a regex call per token (same answers)
+_WS_FIRST = frozenset(" \t\r\f\v\u00a0\ufeff\u2028\u2029")
+_IDENT_FIRST_ASCII = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$")
+_TMPL_RUN = re.compile(r"[^`\\$]+")              # template text up to the next backtick, backslash or $
+_SIMPLE_ESC = {"n":"\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "\n": "", "\r\n": "", "\r": "",
                "\u2028": "", "\u2029": ""}
 
 
@@ -144,9 +148,8 @@ def lex(src: str, pos: int = 0, in_tmpl: bool = False, deadline_check=None) -> t
             nl = True
             pos += 1
             continue
-        m = _WS.match(src, pos)
-        if m:
-            pos = m.end()
+        if ch in _WS_FIRST:
+            pos = _WS.match(src, pos).end()
             continue
         if ch == "/" and src.startswith("//", pos):
             e = src.find("\n", pos)
@@ -167,7 +170,7 @@ def lex(src: str, pos: int = 0, in_tmpl: bool = False, deadline_check=None) -> t
             return toks, pos + 1
         start = pos
         prev = toks[-1] if toks else None
-        if ch == "\\" or _IDENT.match(ch):
+        if ch == "\\" or ch in _IDENT_FIRST_ASCII or "\u0080" <= ch <= "\uffff":
             name, esc = [], False
             while pos < n:
                 m = _IDENT.match(src, pos) if not name else _IDENT_REST.match(src, pos)
@@ -214,8 +217,13 @@ def lex(src: str, pos: int = 0, in_tmpl: bool = False, deadline_check=None) -> t
                     inner.append(Tok("eof", None, i))
                     exprs.append(inner)
                 else:
-                    buf.append(src[i])
-                    i += 1
+                    m = _TMPL_RUN.match(src, i)
+                    if m:
+                        buf.append(m.group(0))
+                        i = m.end()
+                    else:                                  # a $ that does not start ${
+                        buf.append(src[i])
+                        i += 1
             parts.append(unescape("".join(buf))[0])
             pos = i + 1
             toks.append(Tok("tmpl", (parts, exprs), start, nl))
