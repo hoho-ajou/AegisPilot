@@ -253,7 +253,8 @@ def _deps_stage(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None
             recent = recent[:cfg["max_scans"]]
         todo += recent
         budget = max(5.0, deadline - _t.monotonic())
-        scanned = scan_engine.scan_packages([(r["name"], r["version"]) for r in todo], budget=budget) if todo else []
+        import scan_parallel                         # processes: dependency scans are CPU work (scan_parallel.py)
+        scanned = scan_parallel.scan_packages([(r["name"], r["version"]) for r in todo], budget=budget) if todo else []
         from post_rules import apply as post_apply
         for r, result in zip(todo, scanned):
             rec = package_record(r["name"], r["version"], result)
