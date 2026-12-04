@@ -1204,6 +1204,10 @@ def _func_val(f: Func) -> Val:
     return Val(NOVAL, (), None, {"fn": f})
 
 
+_EV_TABLE: dict = {}          # node kind -> Analyzer.e_<kind> (None: no such method), filled as kinds are met
+_EV_MISSING = object()
+
+
 class Analyzer:
     def __init__(self, ctx, text: str, file: str, phase: str, depth: int = 0, line_base=None, scope=None):
         self.ctx, self.text, self.file, self.depth, self.line_base = ctx, text, file, depth, line_base
@@ -1464,13 +1468,18 @@ class Analyzer:
     def ev(self, n, scope) -> Val:
         if n is None:
             return Val(UNDEF)
-        self.step()
+        self.steps += 1                            # self.step(), inline: ev is the hottest call of the analysis
+        if self.steps > self.max_steps:
+            raise LimitExceeded("step limit")
+        if self.steps % 2000 == 0:
+            self.ctx.check_time()
         k = n[0]
-        try:
-            fn = getattr(self, "e_" + k)
-        except AttributeError:
+        fn = _EV_TABLE.get(k, _EV_MISSING)
+        if fn is _EV_MISSING:
+            fn = _EV_TABLE[k] = getattr(Analyzer, "e_" + k, None)
+        if fn is None:
             return UNKNOWN
-        return fn(n, scope)
+        return fn(self, n, scope)
 
     def e_lit(self, n, scope):
         return Val(n[2])
