@@ -561,7 +561,8 @@ def find_chain(rs: Ruleset, lines: list[str], group_a: list[re.Pattern], group_b
     it still may not sit in a multi-line docstring, and the second side must be code.
     b_in_strings: the second side must sit in a one-line string and the first side be code - a call that runs a command
     written as a string (`os.system("curl … | sh")`); a message that only mentions the command is not a call."""
-    if text is not None and not (any(p.search(text) for p in group_a) and any(p.search(text) for p in group_b)):
+    if text is not None and not (any(could_match(p, text) and p.search(text) for p in group_a)
+                                 and any(could_match(p, text) and p.search(text) for p in group_b)):
         return None
     if text is None:
         a_lines = line_numbers_matching(lines, group_a)
@@ -575,6 +576,8 @@ def find_chain(rs: Ruleset, lines: list[str], group_a: list[re.Pattern], group_b
     def hits(group):
         out = []
         for p in group:
+            if not could_match(p, text):
+                continue
             for m in p.finditer(text):
                 out.append((bisect.bisect_right(starts, m.start()) - 1, m.start()))
         return sorted(out)
@@ -885,9 +888,94 @@ def required_literals(p: re.Pattern) -> tuple[str, ...]:
     return lits
 
 
+_BRANCHES: dict = {}
+_LOWERED: tuple = ("", "", False)      # (text, text.lower(), has a fold) of the last text: tested against many patterns
+# the only non-ASCII characters re.IGNORECASE matches to ASCII ones (İ ı ſ K: i, i, s, k); tests/test_rule_gates.py
+# checks the list against every code point
+_ASCII_FOLDS = re.compile(r"[\u0130\u0131\u017f\u212a]")
+
+
+def branch_literals(p: re.Pattern) -> tuple[tuple[str, ...], ...] | None:
+    """For each top-level alternative of `p` (a|b|c), the plain-text pieces every match of that alternative contains,
+    lowercased for a case-insensitive pattern. None when some alternative has none (then nothing can be skipped).
+    A case-insensitive piece with a non-ASCII letter makes it None too: such letters also match some ASCII ones."""
+    if p in _BRANCHES:
+        return _BRANCHES[p]
+    out = None
+    try:
+        try:
+            from re import _parser as sre                        # Python 3.11+
+        except ImportError:                                      # pragma: no cover - older Pythons
+            import sre_parse as sre                              # type: ignore
+        if isinstance(p.pattern, str):
+            data = list(sre.parse(p.pattern, p.flags).data)
+            alts = [data]
+            if len(data) == 1 and str(data[0][0]) == "BRANCH":
+                alts = [list(a) for a in data[0][1][1]]
+            icase = bool(p.flags & re.IGNORECASE)
+            got = []
+            for items in alts:
+                runs: list[str] = []
+
+                def walk(items) -> None:
+                    cur: list[str] = []
+                    for op, av in items:
+                        name = str(op)
+                        if name == "LITERAL":
+                            cur.append(chr(av))
+                            continue
+                        if cur:
+                            runs.append("".join(cur))
+                            cur = []
+                        if name == "SUBPATTERN" and not av[1] & re.IGNORECASE:
+                            walk(av[-1])
+                        elif name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT") and av[0] >= 1:
+                            walk(av[2])
+                    if cur:
+                        runs.append("".join(cur))
+                walk(items)
+                if icase:
+                    if not all(r.isascii() for r in runs):
+                        runs = []
+                    runs = [r.lower() for r in runs]
+                runs = sorted(set(r for r in runs if r), key=len, reverse=True)
+                if not runs:
+                    got = None
+                    break
+                got.append(tuple(runs))
+            out = tuple(got) if got else None
+    except Exception:                                            # noqa: BLE001 - no filter then, never a wrong one
+        out = None
+    _BRANCHES[p] = out
+    return out
+
+
+def _lowered(text: str) -> tuple[str, bool]:
+    """text.lower(), and whether the text holds a letter that re.IGNORECASE matches to a different ASCII letter."""
+    global _LOWERED
+    last = _LOWERED                    # one tuple, replaced whole: safe with the scan threads
+    if last[0] is text:
+        return last[1], last[2]
+    low, fold = text.lower(), not text.isascii() and _ASCII_FOLDS.search(text) is not None
+    _LOWERED = (text, low, fold)
+    return low, fold
+
+
 def could_match(p: re.Pattern, text: str) -> bool:
-    """False only when `p` cannot match anywhere in `text` (a required literal is missing): then p.search is None."""
-    return all(lit in text for lit in required_literals(p))
+    """False only when `p` cannot match anywhere in `text`: then p.search is None. A required literal is missing, or
+    every alternative a|b|c misses one of its own. Case-insensitive patterns: their ASCII pieces are looked for in the
+    lowercased text. A match of an ASCII piece is ASCII text unless it holds one of _ASCII_FOLDS (then no skip), and
+    there IGNORECASE matches exactly the letters lower() maps together."""
+    if not all(lit in text for lit in required_literals(p)):
+        return False
+    alts = branch_literals(p)
+    if alts is None:
+        return True
+    if p.flags & re.IGNORECASE:
+        text, fold = _lowered(text)
+        if fold:
+            return True
+    return any(all(lit in text for lit in alt) for alt in alts)
 
 
 def _first_line(st: _Scan, rule: dict, path: Path, text: str, norm_text: str, lines: list[str],
