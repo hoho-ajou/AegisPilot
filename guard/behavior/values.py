@@ -88,6 +88,7 @@ class Policy:
         self.secret_env = re.compile(v["secret_env"], re.I)
         self.collector = re.compile(v["collector_host"], re.I)
         self.messenger = re.compile(v["messenger_url"], re.I)
+        self.ip_lookup = re.compile(v["ip_lookup_host"], re.I) if v.get("ip_lookup_host") else None
         self.build = set(v["build_commands"])
         self.interpreters = set(v["interpreters"])
         # setup.py commands pip runs (None: not given, every command counts as one pip runs) and the compilers / build
@@ -175,7 +176,9 @@ def host_of(url: str) -> str:
 
 
 def endpoint_class(target) -> str | None:
-    """'messenger' (bot API / webhook), 'collector' (OAST / request bin / tunnel / IP lookup), 'raw_ip' or None."""
+    """'messenger' (bot API / webhook), 'collector' (OAST / request bin / tunnel), 'ip_lookup' (public IP lookup
+    service), 'raw_ip' or None. Contacting a messenger or collector at install / import is itself a finding; an IP lookup
+    only when user or host information is sent to it (honest telemetry asks for the public IP too)."""
     if not isinstance(target, str) or not target:
         return None
     pol = policy()
@@ -184,6 +187,8 @@ def endpoint_class(target) -> str | None:
     host = host_of(target)
     if host and pol.collector.search(host):
         return "collector"
+    if host and pol.ip_lookup is not None and pol.ip_lookup.search(host):
+        return "ip_lookup"
     try:
         ip = ipaddress.ip_address(host.strip("[]"))
         if not ip.is_loopback and not ip.is_unspecified and not ip.is_link_local:   # 169.254.169.254: cloud metadata

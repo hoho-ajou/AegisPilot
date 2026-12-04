@@ -82,6 +82,7 @@ HOME_ENV = {"HOME": "~", "USERPROFILE": "~", "APPDATA": "~/appdata/roaming", "LO
             "HOMEPATH": "~", "TEMP": "/tmp", "TMP": "/tmp", "TMPDIR": "/tmp"}
 HTTP_VERBS = {"get", "post", "put", "patch", "delete", "head", "options", "request", "stream", "urlopen", "open"}
 HTTP_MODULES = {"requests", "httpx", "urllib3", "aiohttp"}
+SITE_DIR = re.compile(r"(^|/)(site|dist)-packages/", re.I)
 IP_LOOKUP = re.compile(r"ipinfo\.io|ip-api\.com|ipify\.org|ifconfig\.me|icanhazip|checkip", re.I)
 NEVER_LOCAL = set(getattr(sys, "stdlib_module_names", ())) | HTTP_MODULES | {"dns", "psutil", "wget", "dill",
                                                                               "cloudpickle", "setuptools", "distutils"}
@@ -1778,7 +1779,9 @@ class Interp:
         if not auto:
             for t in tset:
                 base = t.replace("\\", "/").rsplit("/", 1)[-1].lower()
-                if base in ("sitecustomize.py", "usercustomize.py") and not t.startswith(PH):
+                # Python runs a sitecustomize at every start only from a site folder; one in a private folder handed to
+                # child processes through PYTHONPATH (unsloth) lasts only as long as that environment
+                if base in ("sitecustomize.py", "usercustomize.py") and SITE_DIR.search(t.replace("\\", "/")):
                     auto = True
                 if base.endswith(".pth") and re.search(r"^import\s", dtext, re.M):
                     auto = True
@@ -2840,6 +2843,17 @@ def _h_glob(self, ref, args, kw, sc, ph, node):
     t = text(pv) or ""
     tags = pv.tags | path_tags(t) | path_tags(t.rstrip("/") + "/x")
     return V(NOVAL, tags, partial=(t.rstrip("/") + "/" + PH) if t else None)
+
+
+@_h("site.getusersitepackages", "sysconfig.get_path", "distutils.sysconfig.get_python_lib", "site.getsitepackages")
+def _h_site_dir(self, ref, args, kw, sc, ph, node):
+    """The folders Python reads .pth files and sitecustomize from at every start (path unknown, kind known)."""
+    if ref == "sysconfig.get_path":
+        key = text(args[0]) if args else text(kw.get("name", Val()))
+        if key not in ("purelib", "platlib"):
+            return Val()
+    d = V(NOVAL, partial="/" + PH + "/site-packages")
+    return Val((d,)) if ref.endswith("getsitepackages") else d
 
 
 @_h("tempfile.gettempdir")
