@@ -451,6 +451,11 @@ mod jsrun;
 mod pyrun;
 mod jsparse;
 mod tables;
+mod pyast;
+mod pylex;
+mod pyparse;
+mod pynames;
+mod pydump;
 
 #[pymodule]
 fn aegis_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -463,6 +468,8 @@ fn aegis_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<pyrun::PyMeth>()?;
     m.add_class::<pyrun::PyBoundMeth>()?;
     m.add_function(wrap_pyfunction!(jsrun::js_hidden, m)?)?;
+    m.add_function(wrap_pyfunction!(pydump::py_parse_dump, m)?)?;
+    m.add_function(wrap_pyfunction!(pydump::py_parse_ok, m)?)?;
     m.add("UNIDATA", tables::UNIDATA)?;
     Ok(())
 }

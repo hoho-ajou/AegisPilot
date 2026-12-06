@@ -238,5 +238,75 @@ class CompiledPython(unittest.TestCase):
             sys.setrecursionlimit(limit)
 
 
+def _ast_dicts(n, pos=True):
+    """an ast tree in the shape aegis_native.py_parse_dump gives (positions of f-strings' literal parts left out)"""
+    import ast
+    if isinstance(n, list):
+        return [_ast_dicts(x, pos) for x in n]
+    if not isinstance(n, ast.AST):
+        return n
+    name = type(n).__name__
+    if isinstance(n, (ast.expr_context, ast.operator, ast.unaryop, ast.cmpop, ast.boolop)):
+        return name
+    d = {"_": name}
+    for f in n._fields:
+        v = getattr(n, f, None)
+        if f in ("type_comment", "kind", "type_ignores") or (f == "default_value" and v is None):
+            continue
+        if name == "JoinedStr" and f == "values":
+            d[f] = [_ast_dicts(x, False) for x in v]
+        elif name == "FormattedValue" and f == "format_spec":
+            d[f] = _ast_dicts(v, False)
+            if d[f]:  # CPython 3.12 ends a spec that ends with a field with an empty Constant
+                d[f]["values"] = [x for x in d[f]["values"] if x != {"_": "Constant", "value": ""}]
+        else:
+            d[f] = _ast_dicts(v)
+    if pos:
+        for a in ("lineno", "col_offset", "end_lineno", "end_col_offset"):
+            if hasattr(n, a):
+                d[a] = getattr(n, a)
+    return d
+
+
+class CompiledParser(unittest.TestCase):
+    """The Rust parser of Python source (native/src/pyparse.rs) against ast.parse."""
+    SOURCES = [
+        "x = 1\ny: int = 2\n(z): str\na.b += 3\ndel a[1], (b, c)\n",
+        "def f(a, /, b=1, *c, d, e=2, **f) -> int:\n    return (yield from g())\n",
+        "async def f[T: int, *Ts, **P](x: T, *a: *Ts):\n    async with a as (b, c), d:\n        await x\n"
+        "    async for i in y: pass\n",
+        "@dec\nclass C(B, metaclass=M):\n    '''doc'''\n    x = lambda a, *b, c=1: (a, *b)\n",
+        "import a.b as c, d\nfrom ..x import (y as z, w,)\nfrom . import *\n",
+        "try:\n    pass\nexcept (A, B) as e:\n    raise X from e\nelse:\n    pass\nfinally:\n    pass\n",
+        "try:\n    pass\nexcept* E:\n    pass\n",
+        "with (open(a) as f, open(b) as g):\n    pass\nwith (a, b):\n    pass\nwith (a, b) as c:\n    pass\n",
+        "x = [i for i in y if i if not i] + {k: v for k, v in z} + {*a, *b} + {**a, 'b': 1}\n",
+        "y = (x := 5) and f(*a, k=1, **b) or g(i for i in j)\nz = a[1:2, ::3, *b]\n",
+        "s = f'{a!r:>{w}} {b=} {c:{d}.{e}f} {\"q\"} {x!s}' 'tail' f\"{'nested' + f'{y}'}\"\n",
+        "b = b'\\x00\\n' rb'\\d' B'''x'''\nu = u'\\N{SNOWMAN}\\u00e9\\U0001F600\\101\\N{BYTE ORDER MARK}'\n",
+        "n = 0x_ff + 0o17 + 0b1 + 1_000 + 1.5e-3 + 2j + .5 + 5. + 123456789012345678901234567890\n",
+        "match p:\n    case [1, *rest] if rest:\n        pass\n    case {'k': v, **kw}:\n        pass\n"
+        "    case Point(x=0, y=_) | None:\n        pass\n    case -1 | 1+2j | 'a' 'b' | a.b as c:\n        pass\n",
+        "match = 1\nmatch(x)\ntype = 2\ntype X[T] = list[T]\n",
+        "if a:\n\tpass\nelif b:\n    pass\nelse:\n  x = 1; y = 2;\n",
+        "x = 1 if y else 2\nnot a < b <= c is not d not in e\n-x ** -y\n~a | b ^ c & d << e >> f\n",
+        "global g\nnonlocal n\nassert x, 'msg'\nfor i, *j in k:\n    continue\nelse:\n    break\n",
+        "ｅｘｅｃ('x')\nπ = 3\n",
+        "x = (\n  1,  # comment\n  2\n)\ny = 1 + \\\n    2\n",
+    ]
+
+    def test_trees_match_ast(self):
+        import ast
+        for src in self.SOURCES:
+            with self.subTest(src=src[:40]):
+                self.assertEqual(native_rx.NATIVE.py_parse_dump(src), _ast_dicts(ast.parse(src)))
+
+    def test_refuses_what_ast_refuses(self):
+        for src in ["x = (1,\n", "def f(:\n", "1 = x\n", "f(x for x in y, 1)\n", "f(a=1, b)\n", "if x:\npass\n",
+                    "  x = 1\n", "x = 'abc\n", "f'{'\n", "a + = 1\n", "def f(a=1, b): pass\n", "x = 1 +\n"]:
+            with self.subTest(src=src):
+                self.assertIsInstance(native_rx.NATIVE.py_parse_dump(src), tuple)
+
+
 if __name__ == "__main__":
     unittest.main()
