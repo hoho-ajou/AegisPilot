@@ -19,6 +19,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -199,6 +200,9 @@ class Ruleset:
             if h.get("window_from") and h["window_from"] not in self.windows:
                 raise RulesetError(f"scoring.json: hard rule '{h['id']}' window_from refers to unknown rule")
         self._load_post(post)
+        self._view_commands = {lang: list(spec.get("message_commands", []))
+                               for lang, spec in (signals.get("languages") or {}).items() if lang in self.lang_code_view}
+        self.native, self.native_runs = _native_rules(self, signals)
 
     def _load_post(self, post: dict) -> None:
         """post.json: the rules applied after the scan (post_rules.py) and the release comparison (version_diff.py)."""
@@ -286,6 +290,64 @@ class Ruleset:
 
     def window_of(self, rule_id: str) -> int:
         return self.windows[rule_id]
+
+
+def _native_rules(rs: Ruleset, signals: dict):
+    """The compiled rule set (native/src/rules.rs) that runs the text rules of a file in one call, and which rules it
+    runs (by index; the others - startup, a pattern the compiled engine declined - stay Python's). (None, []) when it
+    cannot be built: then every rule runs in Python."""
+    try:
+        names = list(rs.signals)
+        pos = {n: i for i, n in enumerate(names)}
+        sigs = []
+        for n in names:
+            pats = []
+            for p in rs.signals[n]:
+                raw = p._p if isinstance(p, native_rx.Pattern) else p
+                rx = p._rx if isinstance(p, native_rx.Pattern) else None
+                pats.append((rx, raw.pattern if _line_safe(raw) else None, bool(raw.flags & re.IGNORECASE),
+                             bool(raw.flags & re.DOTALL)))
+            spec = signals.get("signals", {}).get(n, {})
+            sigs.append((pats, list(spec["quick"]) if spec.get("quick") else None, n in rs.lowercase,
+                         list(rs.keyword_literals.get(n, []))))
+        rules = []
+        for r in rs.rules:
+            d = {"detector": r.get("detector"), "within_lines": int(r.get("within_lines", 0) or 0),
+                 "max_line_chars": int(r.get("max_line_chars") or 0), "text": r.get("text"),
+                 "min_entropy": float(r.get("min_entropy", 0) or 0)}
+            for key in ("first_in_strings", "then_in_strings", "skip_docstrings", "skip_url_tokens"):
+                d[key] = bool(r.get(key))
+            for key in ("signal", "first", "then"):
+                if isinstance(r.get(key), str) and r[key] in pos:
+                    d[key] = pos[r[key]]
+            near = r.get("unless_near")
+            if near:
+                d["unless_near"] = (pos[near["signal"]], int(near.get("lines", 2)))
+            rules.append(d)
+        sl = signals.get("string_literals", {})
+        views = [(lang, list(prefixes), rs._view_commands.get(lang, [])) for lang, (prefixes, _) in rs.lang_code_view.items()]
+        aliases = (sorted(rs.alias_modules), sorted(rs.alias_call_targets), sorted(rs.alias_all_functions_of),
+                   sorted(rs.alias_builtins))
+        native = native_rx.NATIVE.RuleSet(sigs, rules, [pos[n] for n in sl.get("payload_signals", [])],
+                                          rs.max_literal_scan_bytes, rs.snippet_max, views, aliases,
+                                          (sys.version_info >= (3, 11)) + (sys.version_info >= (3, 13)),
+                                          sys.version_info >= (3, 12))
+        return native, native.runs()
+    except Exception:                                    # noqa: BLE001 - the Python detectors then
+        return None, []
+
+
+def _reads_utf8() -> bool:
+    """Path.read_text() decodes UTF-8 here (the compiled part reads files only then)."""
+    import codecs
+    import io
+    try:
+        return codecs.lookup(io.TextIOWrapper(io.BytesIO()).encoding).name == "utf-8"
+    except Exception:                                    # noqa: BLE001
+        return False
+
+
+_NATIVE_READS = _reads_utf8()
 
 
 def _build(parts: dict, d: Path) -> Ruleset:
@@ -853,6 +915,18 @@ def _docstring_spans(rs: Ruleset, text: str) -> list[tuple[int, int]]:
 # quantifier, \A / \Z, a conditional group; verbose patterns are not checked. Such a signal gets no filter.
 _LINE_FILTER_UNSAFE = ("(?!", "(?<!", "(?>", "*+", "++", "?+", "}+", "\\A", "\\Z", "(?(")
 _LINE_FILTERS: dict = {}
+# a negative lookbehind of one class that cannot match a line break, (?<![\w.]): at a line start it sees no character in
+# the line and "\n" in the joined lines, and fails on both, so it does not make the filter inexact
+_SAFE_BEHIND = re.compile(r"\(\?<!\[(?:[\w.$\-]|\\w)+\]\)")
+
+
+def _line_safe(p: re.Pattern) -> bool:
+    """Whether a match of `p` in a line is also one, at the same place, in the lines joined by "\n" when `p` is searched
+    there with re.MULTILINE (what _line_filter needs; the compiled rules skip to the lines that can match with it)."""
+    if not isinstance(p.pattern, str) or p.flags & re.VERBOSE or re.search(r"\(\?[a-zA-Z-]*x", p.pattern):
+        return False
+    pat = _SAFE_BEHIND.sub("", p.pattern)
+    return not any(u in pat for u in _LINE_FILTER_UNSAFE)
 
 
 def _line_filter(pats: list[re.Pattern]) -> list[re.Pattern] | None:
@@ -1079,7 +1153,7 @@ def _setup_local_imports(st: _Scan, rule: dict, features) -> None:
             add_evidence(rs, features, evidence_id(rule), hit[0], lines_of, idx)
 
 
-def _placement(rs: Ruleset, rule: dict, files: list[Path], features) -> None:
+def _placement(rs: Ruleset, rule: dict, files: list[Path], features, places: dict | None = None) -> None:
     """Checks on where files land when installed (installed_place), not on what they contain:
       command_shadowing    a command the package installs (entry_points.txt console/gui scripts, <dist>.data/scripts)
                            named like a common command (signals.json "commands"), unless named after the package itself
@@ -1088,7 +1162,7 @@ def _placement(rs: Ruleset, rule: dict, files: list[Path], features) -> None:
     check = rule["check"]
     dist = _dist_of(files) if check == "command_shadowing" else ""
     for path in files:
-        place = installed_place(path)
+        place = places[path] if places is not None else installed_place(path)
         if place is None:
             continue
         kind, rel = place
@@ -1173,6 +1247,109 @@ def _text_file_rules(rs: Ruleset, st: _Scan, rules: list[dict], path: Path, feat
         _PER_FILE[rule["detector"]](st, rule, path, text, text, lines, lines, features)
 
 
+class _FileRun:
+    """One file's rule work: the compiled call (native) and the Python detectors (python), recording what they find."""
+    __slots__ = ("rs", "st", "path", "lang", "features", "counted", "_loaded", "_rel")
+
+    def __init__(self, rs: Ruleset, st: _Scan, path: Path, lang: str | None, features):
+        self.rs, self.st, self.path, self.lang, self.features = rs, st, path, lang, features
+        self.counted = False
+        self._loaded = None                              # (text, norm_text, lines, orig_lines, real lines or None)
+        self._rel = None
+
+    def rel(self) -> str:
+        if self._rel is None:
+            self._rel = package_relative(self.path)
+        return self._rel
+
+    def load(self):
+        """The file as the Python detectors read it, or None when it cannot be read."""
+        if self._loaded is None:
+            rs, path, lang = self.rs, self.path, self.lang
+            try:
+                text = path.read_text(errors="ignore")
+            except Exception:                            # noqa: BLE001
+                return None
+            orig_lines = text.splitlines()
+            real = None
+            view = code_view(rs, lang, orig_lines)
+            if view is not None:                         # comments and printed messages blanked (js, shell)
+                real = orig_lines
+                text = "\n".join(view)
+                orig_lines = view
+            norm_text = resolve_aliases(rs, text) if lang == "python" else text
+            self._loaded = (text, norm_text, norm_text.splitlines(), orig_lines, real)
+        return self._loaded
+
+    def python(self, rule: dict | None) -> int | None:
+        """Run one rule with its Python detector: the file's line count, or None when it cannot be read."""
+        got = self.load()
+        if got is None:
+            return None
+        text, norm_text, lines, orig_lines, real = got
+        if rule is not None:
+            ev = self.features.evidence
+            before = len(ev)
+            _PER_FILE[rule["detector"]](self.st, rule, self.path, text, norm_text, lines, orig_lines, self.features)
+            if real is not None:                         # evidence snippets show the real line, not the blanked view
+                for e in ev[before:]:
+                    for key, ln in (("snippet", e.get("line")), ("pair_snippet", e.get("pair_line"))):
+                        if key in e and ln and 0 < ln <= len(real):
+                            e[key] = real[ln - 1].strip()[:self.rs.snippet_max]
+        return len(orig_lines)
+
+    def native(self, rules: list[int], count: bool = True) -> int | None:
+        """Run rules (indexes) in one compiled call and record what it found: the line count, or None (unreadable).
+        No rules and count False: only whether the file can be read."""
+        rs, st, path, features = self.rs, self.st, self.path, self.features
+        is_setup = path in st.install_setups
+        if _NATIVE_READS:
+            got = rs.native.scan(self.lang or "", rules, is_setup, path=path, count=count)
+        else:
+            try:
+                text = path.read_text(errors="ignore")
+            except Exception:                            # noqa: BLE001
+                return None
+            got = rs.native.scan(self.lang or "", rules, is_setup, text=text)
+        if got is None:
+            return None
+        n_lines, acts = got
+        for a in acts:
+            kind = a[0]
+            if kind == "k":                              # keyword_count: (rule, keyword, hits in the file)
+                kw, n = a[2], a[3]
+                st.keyword_hits[kw] = st.keyword_hits.get(kw, 0) + n
+                st.per_file_keywords[path] = st.per_file_keywords.get(path, 0) + n
+                if is_setup:
+                    features.setup_keyword_total += n
+            elif kind == "s":                            # (line, keyword, hits) in an install-time setup.py
+                features.setup_keyword_lines.append((self.rel().replace("\\", "/"), a[1], a[2], a[3]))
+            elif kind == "e":                            # evidence: (rule, line index, snippet, extra)
+                rule = rs.rules[a[1]]
+                if rule["detector"] in ("chain", "first_line"):
+                    for f in rule.get("sets", []):
+                        setattr(features, f, True)
+                rid = evidence_id(rule)
+                if sum(1 for e in features.evidence if e["rule"] == rid) >= rs.max_evidence:
+                    continue
+                item = {"rule": rid, "file": self.rel(), "line": a[2] + 1, "snippet": a[3]}
+                ex = a[4]
+                if ex is not None:
+                    if ex[0] == "pattern":
+                        item["pattern"] = ex[1]
+                    elif ex[0] == "pair":
+                        item["pair_line"], item["pair_snippet"] = ex[1], ex[2]
+                    else:
+                        item["entropy"] = round(ex[1], 3)
+                features.evidence.append(item)
+            elif kind == "m":                            # the largest entropy a rule measured
+                st.max_entropy = max(st.max_entropy, a[2])
+            else:                                        # "p": a rule the compiled part handed back
+                if self.python(rs.rules[a[1]]) is None:
+                    return None
+        return n_lines
+
+
 def run_static(rs: Ruleset, files: list[Path], features, ecosystem: str | None = None, stop=None) -> None:
     """Apply rules.json to the unpacked files, filling `features` (scan_engine.ScanFeatures) as static_analysis did.
     ecosystem: which kind of thing is scanned (signals.json "ecosystems"; default the features' own, else pypi) - it
@@ -1191,65 +1368,85 @@ def run_static(rs: Ruleset, files: list[Path], features, ecosystem: str | None =
     file_rules = [r for r in rules_here if r["detector"] not in ("setup_local_imports", "placement") and r.get("files") != "text"]
     text_rules = [r for r in rules_here if r.get("files") == "text"]
 
-    real_lines: dict = {}                                # path -> its real lines, for files read through code_view
+    native = rs.native
+    runs = rs.native_runs
+    rule_ix = {id(r): i for i, r in enumerate(rs.rules)}
+    plans: dict = {}                                     # language (None: not code) -> (rules that apply, any reads it)
+
+    def plan(lang):
+        out, reads = [], False
+        for rule in file_rules:
+            if rule["detector"] == "startup":
+                out.append(("startup", rule, -1, False))
+            elif lang is not None and lang in rs.rule_langs[rule["id"]]:
+                reads = True
+                i = rule_ix[id(rule)]
+                out.append(("native" if native is not None and runs[i] else "py", rule, i,
+                            rule.get("files", "code") == "install_setup"))
+        return out, reads
+
     for path in files:
         if stop is not None and stop.is_set():          # OSV already lists the release as malicious: the verdict is set
             break
         if not path.is_file():
             continue
         total_count += 1
-        ev_before = len(features.evidence)
         is_py = path.suffix == ".py"
         lang = lang_of(rs, path)
         # a file installed outside the package (a command in bin, a file in the environment root) is code in any language
         is_code = lang in code_langs or (lang is not None and placed_outside(path))
-        loaded = None                                    # (text, norm_text, lines, orig_lines, is_test) once read
+        # the rules this file gets, in order: ("startup", rule), ("native", [rule index, ...]) run in one compiled call,
+        # ("py", rule) run by the Python detector. The file is read once if any rule reads its language (read_failed:
+        # the later rules, the text rules and the README check are skipped, as before)
+        key = lang if is_code else None
+        if key not in plans:
+            plans[key] = plan(key)
+        entries, reads = plans[key]
+        is_test = reads and skip_td and (is_test_path(rs, path) or is_dev_path(rs, path, dev_names))
+        is_setup = path in st.install_setups
+        steps: list = []
+        for kind, rule, i, setup_only in entries:
+            if kind == "startup":
+                steps.append(("startup", rule))
+            elif is_test or (setup_only and not is_setup):
+                continue
+            elif kind == "native":
+                if steps and steps[-1][0] == "native":
+                    steps[-1][1].append(i)
+                else:
+                    steps.append(("native", [i]))
+            else:
+                steps.append(("py", rule))
+        fs = _FileRun(rs, st, path, lang, features)
         read_failed = False
-        for rule in file_rules:
-            det = rule["detector"]
-            if det == "startup":
-                site_root = archive_depth(path) == 1 or at_site_root(path)    # incl. <dist>.data/purelib|platlib/
+        for kind, x in steps:
+            if kind == "startup":
+                rule = x
                 if rule["select"] == "pth":
-                    selected = path.suffix == ".pth" and site_root
+                    selected = path.suffix == ".pth"
                 else:                                     # startup_py: sitecustomize/usercustomize at the wheel root
-                    selected = is_py and path.name in rs.startup_py and site_root
-                if selected:
+                    selected = is_py and path.name in rs.startup_py
+                # at the root of site-packages, incl. <dist>.data/purelib|platlib/
+                if selected and (archive_depth(path) == 1 or at_site_root(path)):
                     e = _startup(rs, rule, path, features)
                     if rule.get("counts_to_max_entropy"):
                         st.max_entropy = max(st.max_entropy, e)
                 continue
-            if not is_code or read_failed or lang not in rs.rule_langs[rule["id"]]:
+            if read_failed:
                 continue
-            if loaded is None:
-                is_test = skip_td and (is_test_path(rs, path) or is_dev_path(rs, path, dev_names))
-                try:
-                    text = path.read_text(errors="ignore")
-                except Exception:
-                    read_failed = True
-                    continue
-                orig_lines = text.splitlines()
-                view = code_view(rs, lang, orig_lines)
-                if view is not None:                      # comments and printed messages blanked (js, shell)
-                    text = "\n".join(view)
-                    orig_lines = view
-                    real_lines[path] = text_lines_of(path)
-                norm_text = resolve_aliases(rs, text) if lang == "python" else text
-                loaded = (text, norm_text, norm_text.splitlines(), orig_lines, is_test)
-                if not is_test and is_py:
-                    py_loc += len(orig_lines)
-            text, norm_text, lines, orig_lines, is_test = loaded
-            scope = rule.get("files", "code")
-            if is_test:
-                continue
-            if scope == "install_setup" and path not in st.install_setups:
-                continue
-            _PER_FILE[det](st, rule, path, text, norm_text, lines, orig_lines, features)
-        if path in real_lines:                           # evidence snippets show the real line, not the blanked view
-            real = real_lines.pop(path)
-            for e in features.evidence[ev_before:]:
-                for key, ln in (("snippet", e.get("line")), ("pair_snippet", e.get("pair_line"))):
-                    if key in e and ln and 0 < ln <= len(real):
-                        e[key] = real[ln - 1].strip()[:rs.snippet_max]
+            n_lines = fs.native(x) if kind == "native" else fs.python(x)
+            if n_lines is None:
+                read_failed = True
+            elif not fs.counted:
+                fs.counted = True
+                if is_py:
+                    py_loc += n_lines
+        if reads and not read_failed and not fs.counted:   # every rule skipped it (a test file): read as before
+            n_lines = fs.native([], count=not is_test and is_py) if native is not None else fs.python(None)
+            if n_lines is None:
+                read_failed = True
+            elif not is_test and is_py:
+                py_loc += n_lines
         if text_rules and not read_failed:
             _text_file_rules(rs, st, text_rules, path, features, skip_td, dev_names)
         if is_py:
@@ -1259,11 +1456,15 @@ def run_static(rs: Ruleset, files: list[Path], features, ecosystem: str | None =
         if path.name.lower() == "readme" or path.name.lower().startswith("readme."):
             features.has_readme = True
 
+    existing = places = None                             # the files, and where each is installed: once for every check
     for rule in rules_here:
         if rule["detector"] == "setup_local_imports":
             _setup_local_imports(st, rule, features)
         elif rule["detector"] == "placement":
-            _placement(rs, rule, [p for p in files if p.is_file()], features)
+            if existing is None:
+                existing = [p for p in files if p.is_file()]
+                places = {p: installed_place(p) for p in existing}
+            _placement(rs, rule, existing, features, places)
 
     features.file_count = total_count
     features.py_file_count = py_count
