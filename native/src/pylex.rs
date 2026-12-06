@@ -67,7 +67,8 @@ pub fn is_prefix(p: &[u8]) -> bool {
 /// One part of an f-string: literal text (source bytes, escapes not yet decoded) or a replacement field.
 #[derive(Debug)]
 pub enum FPart {
-    Lit(u32, u32),
+    /// text src[a..z] (escapes not decoded), and where it ends in the source (a doubled brace is one character of text)
+    Lit(u32, u32, u32),
     Field {
         /// the expression's source (s..xe); with `=`, the debug text runs to `de`
         s: u32,
@@ -86,7 +87,7 @@ pub fn fscan(b: &[u8], mut i: usize, q: u8, triple: bool, raw: bool, parts: &mut
         if i >= b.len() { return err(i, "unterminated f-string"); }
         let c = b[i];
         if c == q && (!triple || (i + 2 < b.len() && b[i + 1] == q && b[i + 2] == q)) {
-            if i > lit { parts.push(FPart::Lit(lit as u32, i as u32)); }
+            if i > lit { parts.push(FPart::Lit(lit as u32, i as u32, i as u32)); }
             return Ok(i + if triple { 3 } else { 1 });
         }
         match c {
@@ -102,19 +103,19 @@ pub fn fscan(b: &[u8], mut i: usize, q: u8, triple: bool, raw: bool, parts: &mut
             }
             b'\n' | b'\r' if !triple => return err(i, "unterminated f-string"),
             b'{' if i + 1 < b.len() && b[i + 1] == b'{' => {
-                parts.push(FPart::Lit(lit as u32, i as u32 + 1));
+                parts.push(FPart::Lit(lit as u32, i as u32 + 1, i as u32 + 2));
                 i += 2;
                 lit = i;
             }
             b'{' => {
-                if i > lit { parts.push(FPart::Lit(lit as u32, i as u32)); }
+                if i > lit { parts.push(FPart::Lit(lit as u32, i as u32, i as u32)); }
                 let (e, f) = field(b, i + 1, q, triple)?;
                 parts.push(f);
                 i = e;
                 lit = i;
             }
             b'}' if i + 1 < b.len() && b[i + 1] == b'}' => {
-                parts.push(FPart::Lit(lit as u32, i as u32 + 1));
+                parts.push(FPart::Lit(lit as u32, i as u32 + 1, i as u32 + 2));
                 i += 2;
                 lit = i;
             }
@@ -204,7 +205,7 @@ fn field(b: &[u8], start: usize, q: u8, triple: bool) -> R<(usize, FPart)> {
                             x if x == q && (!triple || (j + 2 < b.len() && b[j + 1] == q && b[j + 2] == q)) =>
                                 return err(j, "f-string: expecting '}'"),
                             b'{' => {
-                                if j > lit { sp.push(FPart::Lit(lit as u32, j as u32)); }
+                                if j > lit { sp.push(FPart::Lit(lit as u32, j as u32, j as u32)); }
                                 let (e, f) = field(b, j + 1, q, triple)?;
                                 sp.push(f);
                                 j = e;
@@ -216,7 +217,7 @@ fn field(b: &[u8], start: usize, q: u8, triple: bool) -> R<(usize, FPart)> {
                             _ => j += 1,
                         }
                     }
-                    if j > lit { sp.push(FPart::Lit(lit as u32, j as u32)); }
+                    if j > lit { sp.push(FPart::Lit(lit as u32, j as u32, j as u32)); }
                     spec = Some((ss as u32, sp));
                     i = j;
                 }

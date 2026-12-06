@@ -27,6 +27,8 @@ pub enum Const {
     Complex(f64),
     /// a lone surrogate (\ud800) cannot be in a Rust string: it is U+FFFD here
     Str(String),
+    /// a string written with the u prefix (ast records kind='u')
+    UStr(String),
     Bytes(Vec<u8>),
 }
 

@@ -54,7 +54,7 @@ impl<'py> D<'py> {
             Const::BigInt(t) => self.int.call1((t, 0))?,
             Const::Float(v) => v.into_pyobject(py)?.into_any(),
             Const::Complex(v) => py.eval(&std::ffi::CString::new(format!("complex(0, {v:?})")).unwrap(), None, None)?,
-            Const::Str(s) => self.s(s),
+            Const::Str(s) | Const::UStr(s) => self.s(s),
             Const::Bytes(b) => PyBytes::new(py, b).into_any(),
         })
     }

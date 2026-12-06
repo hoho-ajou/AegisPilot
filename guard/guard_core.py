@@ -339,30 +339,35 @@ def _check_command(command: str, project_dir: str, agent=None, actor: dict | Non
 
 def check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dict | None = None) -> Decision:
     """One command's decision (_check_parsed), inside its own scope for the command-wide stop signal: a BLOCK stops the
-    command's other scans (scan_engine.COMMAND_STOP), and the next command starts clean."""
+    command's other scans (scan_engine.COMMAND_STOP), and the next command starts clean; the verdict cache is open for
+    the same scope. The scope opens once the command has something to scan (_check_parsed): scan_engine and the
+    cache's fingerprint load every rule file, which a command that installs nothing (most of what the hook sees)
+    does not need."""
+    scope: list = []
     try:
-        import scan_engine
-        scan_engine.command_begin()
-    except Exception:
-        scan_engine = None
+        return _check_parsed(parsed, command, project_dir, agent, actor, scope)
+    finally:
+        for close in reversed(scope):
+            close()
+
+
+def _open_scope(scope: list, scan_engine, project_dir: str) -> None:
+    """The command's scope (check_parsed): the stop signal, then the verdict cache; `scope` gets their closings."""
+    scan_engine.command_begin()
+    scope.append(scan_engine.command_end)
     try:
         import verdict_cache
         verdict_cache.begin(project_dir)               # ALLOW verdicts of the same files within 6 hours (verdict_cache.py)
+        scope.append(verdict_cache.end)
     except Exception:
-        verdict_cache = None
-    try:
-        return _check_parsed(parsed, command, project_dir, agent, actor)
-    finally:
-        if verdict_cache is not None:
-            verdict_cache.end()
-        if scan_engine is not None:
-            scan_engine.command_end()
+        pass
 
 
-def _check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dict | None = None) -> Decision:
+def _check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dict | None = None,
+                  scope: list | None = None) -> Decision:
     """The install decision for what a command (or anything that fetches and runs code - an MCP server's launch
     command, a plugin, a hook script) would bring in, already parsed (install_parse.Parsed). `command` is what the
-    records and messages show."""
+    records and messages show. scope: check_parsed's list, given scan_engine once its command scope is open."""
     _index_provenance(parsed)
     if parsed.unscanned and not (parsed.installs or parsed.project_installs) and _auto(project_dir):
         # auto mode: changing where packages come from (`pip config set global.index-url ...`) installs nothing; the
@@ -377,13 +382,15 @@ def _check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dic
     # a silent pass. Loading here, before the scan threads start, also keeps two threads from importing a failing
     # module at once (that surfaced as a misleading AttributeError instead of the rule-file message).
     try:
-        import scan_engine  # noqa: F401
+        import scan_engine
     except Exception as e:
         return _ask(project_dir, {"kind": "rules_error", "verdict": "NEEDS_HUMAN_REVIEW", "command": clean(command, 300),
                                   "reason": "the guard could not check the install because of a rule file error", "error": clean(str(e), 200),
                                   "commands": _repair_commands()},
                     cap_line(f"{PREFIX} Could not check the install because of a rule file error: {clean(str(e), 160)} "
                              "→ check it yourself before allowing. Details: /aegis"))
+    if scope is not None:
+        _open_scope(scope, scan_engine, project_dir)     # closed by check_parsed
 
     # The environment Profile (for attack paths) is collected while the packages are scanned; it never decides anything
     # and a slow or failing Profile is simply skipped.

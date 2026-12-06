@@ -3260,7 +3260,16 @@ def _h_dll(self, ref, args, kw, sc, ph, node):
 # --- whole module names that are values, not calls
 def _parse(source: str):
     """ast.parse; a statement nested too deep for the parser (a 20,000-part string concatenation) is replaced by
-    `name = None` / `pass` so the rest of the file is still read."""
+    `name = None` / `pass` so the rest of the file is still read. The tree is built by the compiled parser
+    (aegis_native.py_parse, the same ast objects); what it does not take (a syntax error, a lone surrogate, a node
+    type this Python lacks, nesting past its limit) goes to ast.parse, which gives the error or the tree."""
+    from native_rx import NATIVE
+    try:
+        tree = NATIVE.py_parse(source)
+    except Exception:
+        tree = None
+    if tree is not None:
+        return tree
     try:
         return ast.parse(source)
     except (RecursionError, MemoryError):

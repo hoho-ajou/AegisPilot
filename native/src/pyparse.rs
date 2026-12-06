@@ -1322,14 +1322,16 @@ impl<'a> Parser<'a> {
         }
         if !any_f {
             let mut out = String::new();
+            let u = { let (t, q) = toks[0]; b[t.s as usize..q].iter().any(|c| *c == b'u' || *c == b'U') };
             for (t, q) in toks {
                 let (raw, body) = self.body(t, q);
                 decode_str(&self.src[body.0..body.1], raw, &mut out);
             }
-            return Ok(Expr { k: E::Constant(Const::Str(out)), s, e });
+            return Ok(Expr { k: E::Constant(if u { Const::UStr(out) } else { Const::Str(out) }), s, e });
         }
+        // an f-string: its literal text (with the plain strings next to it) in `buf`, the source it spans in `bs`
         let mut values = Vec::new();
-        let mut buf = String::new();
+        let mut buf = Buf { text: String::new(), s: 0, e: 0 };
         for (t, q) in toks {
             let (raw, body) = self.body(t, q);
             let pre = &b[t.s as usize..q];
@@ -1339,10 +1341,12 @@ impl<'a> Parser<'a> {
                 fscan(b, body.0, b[q], triple, raw, &mut parts)?;
                 self.fparts(parts, raw, &mut buf, &mut values)?;
             } else {
-                decode_str(&self.src[body.0..body.1], raw, &mut buf);
+                let mut out = String::new();
+                decode_str(&self.src[body.0..body.1], raw, &mut out);
+                buf.add(&out, t.s, t.e);
             }
         }
-        if !buf.is_empty() { values.push(Expr { k: E::Constant(Const::Str(buf)), s, e }); }
+        buf.flush(&mut values);
         Ok(Expr { k: E::JoinedStr(values), s, e })
     }
 
@@ -1355,26 +1359,32 @@ impl<'a> Parser<'a> {
         (raw, (q + n, t.e as usize - n))
     }
 
-    fn fparts(&mut self, parts: Vec<FPart>, raw: bool, buf: &mut String, values: &mut Vec<Expr>) -> R<()> {
+    /// An f-string's parts as JoinedStr values. Positions as CPython 3.12 gives them: literal text spans its source,
+    /// a replacement field spans `{`..`}`, its format spec `:`..`}`.
+    fn fparts(&mut self, parts: Vec<FPart>, raw: bool, buf: &mut Buf, values: &mut Vec<Expr>) -> R<()> {
         for p in parts {
             match p {
-                FPart::Lit(a, z) => decode_str(&self.src[a as usize..z as usize], raw, buf),
+                FPart::Lit(a, z, end) => {
+                    let mut out = String::new();
+                    decode_str(&self.src[a as usize..z as usize], raw, &mut out);
+                    buf.add(&out, a, end);
+                }
                 FPart::Field { s, xe, de, mut conv, spec, e } => {
-                    if let Some(de) = de { buf.push_str(&self.src[s as usize..de as usize]); }
-                    if !buf.is_empty() { values.push(Expr { k: E::Constant(Const::Str(std::mem::take(buf))), s, e }); }
+                    if let Some(de) = de { buf.add(&self.src[s as usize..de as usize], s, de); }
+                    buf.flush(values);
                     let x = self.sub_expr(s, xe)?;
                     let spec = match spec {
                         Some((ss, sp)) => {
-                            let mut sb = String::new();
+                            let mut sb = Buf { text: String::new(), s: 0, e: 0 };
                             let mut sv = Vec::new();
                             self.fparts(sp, raw, &mut sb, &mut sv)?;
-                            if !sb.is_empty() { sv.push(Expr { k: E::Constant(Const::Str(sb)), s: ss, e }); }
-                            Some(bx(Expr { k: E::JoinedStr(sv), s: ss, e }))
+                            sb.flush(&mut sv);
+                            Some(bx(Expr { k: E::JoinedStr(sv), s: ss - 1, e: e - 1 }))
                         }
                         None => None,
                     };
                     if de.is_some() && conv == -1 && spec.is_none() { conv = b'r' as i32; }
-                    values.push(Expr { k: E::FormattedValue(bx(x), conv, spec), s, e });
+                    values.push(Expr { k: E::FormattedValue(bx(x), conv, spec), s: s - 1, e });
                 }
             }
         }
@@ -1389,6 +1399,28 @@ impl<'a> Parser<'a> {
         let x = if p.is_kw("yield") { p.yield_expr()? } else { p.star_expressions()? };
         if p.tok().k != K::End { return p.err("f-string: expecting '}'"); }
         Ok(x)
+    }
+}
+
+/// literal text of an f-string waiting to become a Constant, and the source it came from
+struct Buf {
+    text: String,
+    s: u32,
+    e: u32,
+}
+
+impl Buf {
+    fn add(&mut self, t: &str, s: u32, e: u32) {
+        if self.text.is_empty() && self.e == 0 { self.s = s; }
+        self.text.push_str(t);
+        self.e = e;
+    }
+
+    fn flush(&mut self, values: &mut Vec<Expr>) {
+        if !self.text.is_empty() {
+            values.push(Expr { k: E::Constant(Const::Str(std::mem::take(&mut self.text))), s: self.s, e: self.e });
+        }
+        self.e = 0;
     }
 }
 
@@ -1434,6 +1466,17 @@ fn hexval(s: &[u8]) -> Option<u32> {
     Some(v)
 }
 
+thread_local! {
+    /// set when a string held what a Rust string cannot (a lone surrogate) or an unknown \N{} name: py_parse then
+    /// leaves the file to ast.parse, which gives the surrogate or the error
+    pub static NOT_EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn bad_char() -> char {
+    NOT_EXACT.with(|f| f.set(true));
+    '\u{fffd}'
+}
+
 /// a string literal's body with its escapes decoded (raw: as written); newlines in it are \n, as CPython reads them
 pub fn decode_str(body: &str, raw: bool, out: &mut String) {
     let b = body.as_bytes();
@@ -1472,18 +1515,18 @@ pub fn decode_str(body: &str, raw: bool, out: &mut String) {
                 for _ in 0..2 {
                     if i < b.len() && (b'0'..=b'7').contains(&b[i]) { v = v * 8 + (b[i] - b'0') as u32; i += 1; } else { break; }
                 }
-                out.push(char::from_u32(v).unwrap_or('\u{fffd}'));
+                out.push(char::from_u32(v).unwrap_or_else(bad_char));
             }
             b'x' | b'u' | b'U' => {
                 let n = match c { b'x' => 2, b'u' => 4, _ => 8 };
                 match b.get(i..i + n).and_then(hexval) {
-                    Some(v) => { out.push(char::from_u32(v).unwrap_or('\u{fffd}')); i += n; }
+                    Some(v) => { out.push(char::from_u32(v).unwrap_or_else(bad_char)); i += n; }
                     None => { out.push('\\'); out.push(c as char); }
                 }
             }
             b'N' if i < b.len() && b[i] == b'{' => {
                 let z = body[i..].find('}').map(|k| i + k).unwrap_or(b.len());
-                out.push(pynames::lookup(&body[i + 1..z]).unwrap_or('\u{fffd}'));
+                out.push(pynames::lookup(&body[i + 1..z]).unwrap_or_else(bad_char));
                 i = (z + 1).min(b.len());
             }
             _ => {
