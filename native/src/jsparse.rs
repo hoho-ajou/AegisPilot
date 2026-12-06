@@ -1176,6 +1176,26 @@ fn convert_ref(toks: &[Tok]) -> Option<Vec<PT>> {
     Some(out)
 }
 
+/// Python's cycle collector held off while it lives, then put back as it was. The parser makes a tree (tuples, lists,
+/// strings, numbers: no reference cycles, so nothing for the collector to free), and each collection it set off on the
+/// way walked every object made so far again: half the parse time. What is collected and when memory comes back is
+/// unchanged; the next collection simply runs after the parse.
+struct GcPause(bool);
+
+impl GcPause {
+    fn new() -> Self {
+        GcPause(unsafe { pyo3::ffi::PyGC_Disable() } == 1)
+    }
+}
+
+impl Drop for GcPause {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { pyo3::ffi::PyGC_Enable() };
+        }
+    }
+}
+
 /// js_parse(src, num, num_str, undef, frames_left) -> the statement list js.parse(src) gives, or None (declined: the
 /// caller parses with js.py). num / num_str: js._num / js._num_str; undef: js.UNDEF; frames_left: how many Python
 /// frames the caller has left before its recursion limit.
@@ -1183,6 +1203,7 @@ fn convert_ref(toks: &[Tok]) -> Option<Vec<PT>> {
 pub fn js_parse<'py>(py: Python<'py>, src: &Bound<'py, PyString>, num: Bound<'py, PyAny>, num_str: Bound<'py, PyAny>,
                      undef: Bound<'py, PyAny>, frames_left: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
     let s = match src.to_str() { Ok(s) => s, Err(_) => return Ok(None) };
+    let _gc = GcPause::new();
     let (toks, _) = lex_tokens(py, s);
     let mut toks = match convert(toks) { Some(t) => t, None => return Ok(None) };
     if toks.last().map(|t| t.t != "eof").unwrap_or(true) {
