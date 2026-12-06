@@ -101,11 +101,11 @@ fn arg_of<'py>(a: &A<'_, 'py>, args: &[B<'py>], kw: &Bound<'py, PyDict>, i: usiz
 /// Interp.method(obj, name, fv, args, kw, sc, ph, node)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn method<'py>(a: &A<'_, 'py>, obj: &B<'py>, name: &B<'py>, fv: &B<'py>, args: &B<'py>, kw: &B<'py>,
-                          sc: &B<'py>, ph: &B<'py>, node: &B<'py>) -> R<B<'py>> {
+                          sc: &B<'py>, ph: &B<'py>, node: &PN<'py>) -> R<B<'py>> {
     let py = a.py;
     if a.deep() {
         return a.hand_or_pym(intern!(py, "method"), vec![obj.clone(), name.clone(), fv.clone(), args.clone(), kw.clone(),
-                                                         sc.clone(), ph.clone(), node.clone()]);
+                                                         sc.clone(), ph.clone(), a.pn(node)?]);
     }
     let _f = a.fr();
     if obj.is_none() {
@@ -115,7 +115,7 @@ pub(crate) fn method<'py>(a: &A<'_, 'py>, obj: &B<'py>, name: &B<'py>, fv: &B<'p
     let nm = match nm {
         Some(n) => n,
         None => return a.pym(intern!(py, "method"), vec![obj.clone(), name.clone(), fv.clone(), args.clone(), kw.clone(),
-                                                         sc.clone(), ph.clone(), node.clone()]),
+                                                         sc.clone(), ph.clone(), a.pn(node)?]),
     };
     let n = nm.as_str();
     let argv = items_of(args)?;
@@ -139,21 +139,21 @@ pub(crate) fn method<'py>(a: &A<'_, 'py>, obj: &B<'py>, name: &B<'py>, fv: &B<'p
             return a.unknown();
         }
         Some("#file") => {
-            return pymeth(intern!(py, "file_method"), vec![obj.clone(), name.clone(), args.clone(), kw.clone(), ph.clone(), node.clone()]);
+            return pymeth(intern!(py, "file_method"), vec![obj.clone(), name.clone(), args.clone(), kw.clone(), ph.clone(), a.pn(node)?]);
         }
         Some("#loader") => {
             let pv = a.m(obj, intern!(py, "path"))?;
             let pv = if pv.is_truthy()? { pv } else { a.unknown()? };
-            let f = pymeth(intern!(py, "open_file"), vec![pv.clone(), a.pstr("r"), ph.clone(), node.clone()])?;
+            let f = pymeth(intern!(py, "open_file"), vec![pv.clone(), a.pstr("r"), ph.clone(), a.pn(node)?])?;
             let code = a.vm(g!(a, noval), &a.tags(&f)?, &a.none(), &[(intern!(py, "fromfile"), pv)])?;
             if matches!(n, "load_module" | "exec_module") {
-                pymeth(intern!(py, "exec_code"), vec![code, ph.clone(), node.clone(), sc.clone()])?;
+                pymeth(intern!(py, "exec_code"), vec![code, ph.clone(), a.pn(node)?, sc.clone()])?;
                 return a.unknown();
             }
             return if matches!(n, "get_code" | "get_source" | "get_data") { Ok(code) } else { a.unknown() };
         }
         Some("#sock") => {
-            return pymeth(intern!(py, "sock_method"), vec![obj.clone(), name.clone(), args.clone(), kw.clone(), ph.clone(), node.clone()]);
+            return pymeth(intern!(py, "sock_method"), vec![obj.clone(), name.clone(), args.clone(), kw.clone(), ph.clone(), a.pn(node)?]);
         }
         Some("#http") => {
             if g!(a, http_verbs).contains(name)? {
@@ -162,7 +162,7 @@ pub(crate) fn method<'py>(a: &A<'_, 'py>, obj: &B<'py>, name: &B<'py>, fv: &B<'p
                 let refn = PyString::new(py, &format!("{}.{}", m.str()?, n)).into_any();
                 let kwa = PyDict::new(py);
                 kwa.set_item("base", a.m(obj, intern!(py, "base"))?)?;
-                let all = PyTuple::new(py, [refn, args.clone(), kw.clone(), sc.clone(), ph.clone(), node.clone()])?;
+                let all = PyTuple::new(py, [refn, args.clone(), kw.clone(), sc.clone(), ph.clone(), a.pn(node)?])?;
                 return a.callout(|| a.it.getattr(intern!(py, "h_http"))?.call(all, Some(&kwa)));
             }
             return a.nov(&otags);
@@ -181,7 +181,7 @@ pub(crate) fn method<'py>(a: &A<'_, 'py>, obj: &B<'py>, name: &B<'py>, fv: &B<'p
                 let target = (if th.is_truthy()? { th } else { a.pstr("XUNKX") }).add(if tp.is_truthy()? { tp } else { a.pstr("") })?;
                 let tv = if !target.contains("XUNKX")? { a.v1(&target)? } else { a.partial_v(g!(a, fs_empty), target)? };
                 let payload = PyList::new(py, argv.iter().cloned().chain(kwd.values().iter()).collect::<Vec<_>>())?.into_any();
-                pymeth(intern!(py, "send"), vec![tv, payload, ph.clone(), node.clone()])?;
+                pymeth(intern!(py, "send"), vec![tv, payload, ph.clone(), a.pn(node)?])?;
                 return a.unknown();
             }
             if n == "getresponse" {
@@ -194,7 +194,7 @@ pub(crate) fn method<'py>(a: &A<'_, 'py>, obj: &B<'py>, name: &B<'py>, fv: &B<'p
                 let host = a.m(obj, intern!(py, "host"))?;
                 let host = if host.is_truthy()? { host } else { a.unknown()? };
                 let payload = PyList::new(py, argv.iter().cloned().chain(kwd.values().iter()).collect::<Vec<_>>())?.into_any();
-                pymeth(intern!(py, "send"), vec![host, payload, ph.clone(), node.clone()])?;
+                pymeth(intern!(py, "send"), vec![host, payload, ph.clone(), a.pn(node)?])?;
             }
             return a.unknown();
         }
@@ -209,7 +209,7 @@ pub(crate) fn method<'py>(a: &A<'_, 'py>, obj: &B<'py>, name: &B<'py>, fv: &B<'p
             return a.unknown();
         }
         Some("#path") => {
-            return pymeth(intern!(py, "path_method"), vec![obj.clone(), name.clone(), args.clone(), kw.clone(), sc.clone(), ph.clone(), node.clone()]);
+            return pymeth(intern!(py, "path_method"), vec![obj.clone(), name.clone(), args.clone(), kw.clone(), sc.clone(), ph.clone(), a.pn(node)?]);
         }
         Some("#fernet") => {
             if matches!(n, "decrypt" | "decrypt_at_time") && !argv.is_empty() {
@@ -223,7 +223,7 @@ pub(crate) fn method<'py>(a: &A<'_, 'py>, obj: &B<'py>, name: &B<'py>, fv: &B<'p
             return a.nov(&otags);
         }
         Some("#opener") if n == "open" => {
-            let all = vec![a.pstr("urllib.request.urlopen"), args.clone(), kw.clone(), sc.clone(), ph.clone(), node.clone()];
+            let all = vec![a.pstr("urllib.request.urlopen"), args.clone(), kw.clone(), sc.clone(), ph.clone(), a.pn(node)?];
             return pymeth(intern!(py, "h_urlopen"), all);
         }
         Some("#zip") => {

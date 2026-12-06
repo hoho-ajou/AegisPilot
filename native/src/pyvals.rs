@@ -234,25 +234,17 @@ impl<'a, 'py> A<'a, 'py> {
         self.t_of(keep.iter())
     }
 
-    /// _may_yield(interp, node)
-    pub(crate) fn may_yield(&self, interp: &B<'py>, node: &B<'py>) -> R<bool> {
+    /// _may_yield(interp, node) of a function on lines a0..=b0
+    pub(crate) fn may_yield(&self, interp: &B<'py>, a0: i64, b0: i64) -> R<bool> {
         let py = self.py;
         if !interp.getattr(intern!(py, "has_yield"))?.is_truthy()? {
             return Ok(false);
         }
-        let ga = |n: &Bound<'py, PyString>| -> R<B<'py>> {
-            match node.getattr(n) {
-                Ok(v) => Ok(v),
-                Err(e) if e.is_instance_of::<PyAttributeError>(py) => Ok(self.none()),
-                Err(e) => Err(e),
-            }
-        };
-        let (a0, b0) = (ga(intern!(py, "lineno"))?, ga(intern!(py, "end_lineno"))?);
-        if !interp.getattr(intern!(py, "lines_exact"))?.is_truthy()? || !a0.is_truthy()? || !b0.is_truthy()? {
+        if !interp.getattr(intern!(py, "lines_exact"))?.is_truthy()? || a0 == 0 || b0 == 0 {
             return Ok(true);
         }
         let lines = interp.getattr(intern!(py, "lines"))?;
-        let part = lines.get_item(g!(self, slice_type).call1((a0.sub(1)?, b0))?)?;
+        let part = lines.get_item(PySlice::new(py, (a0 - 1) as isize, b0 as isize, 1))?;
         for ln in part.try_iter()? {
             if ln?.contains("yield")? {
                 return Ok(true);
@@ -393,14 +385,21 @@ pub(crate) fn env_get<'py>(a: &A<'_, 'py>, key: &B<'py>, default: Option<&B<'py>
     a.nov(&a.fs_of(&["ENV"])?)
 }
 
+/// the key of a subscript: a node of a tree, or a constant python.py makes a node of (ast.Constant(c))
+pub(crate) enum Key<'py> {
+    N(Ex<'py>),
+    C(B<'py>),
+}
+
 /// Interp.subscript(base, sl, sc, ph)
-pub(crate) fn subscript<'py>(a: &A<'_, 'py>, base: &B<'py>, sl: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
+pub(crate) fn subscript<'py>(a: &A<'_, 'py>, base: &B<'py>, sl: &Key<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
     if a.deep() {
-        return a.hand_or_pym(intern!(a.py, "subscript"), vec![base.clone(), sl.clone(), sc.clone(), ph.clone()]);
+        let sln = match sl { Key::N(x) => a.obe(*x)?, Key::C(c) => g!(a, ast_constant).call1((c,))? };
+        return a.hand_or_pym(intern!(a.py, "subscript"), vec![base.clone(), sln, sc.clone(), ph.clone()]);
     }
     let _f = a.fr();
     let py = a.py;
-    let key = ev(a, sl, sc, ph)?;
+    let key = match sl { Key::N(x) => ev(a, *x, sc, ph)?, Key::C(c) => ev_const(a, c, sc, ph)? };
     let kc = a.conc(&key)?;
     let r = a.rf(base)?;
     let rs = as_str(&r).map(|s| s.to_string());
@@ -484,8 +483,7 @@ pub(crate) fn subscript<'py>(a: &A<'_, 'py>, base: &B<'py>, sl: &B<'py>, sc: &B<
     if alts.is_truthy()? && !a.is_noval(&kc) {
         let mut out: Option<B> = None;
         for x in alts.try_iter()? {
-            let node = g!(a, ast_constant).call1((&kc,))?;
-            let r = subscript(a, &x?, &node, sc, ph)?;
+            let r = subscript(a, &x?, &Key::C(kc.clone()), sc, ph)?;
             out = Some(match out { None => r, Some(o) => a.merge_v(&o, &r)? });
         }
         if let Some(o) = out {
@@ -514,15 +512,16 @@ pub(crate) fn mkpath<'py>(a: &A<'_, 'py>, p: &B<'py>, srcs: &[&B<'py>]) -> R<B<'
 }
 
 /// Interp.binop(op, a, b)
-pub(crate) fn binop<'py>(a: &A<'_, 'py>, op: &B<'py>, x: &B<'py>, y: &B<'py>) -> R<B<'py>> {
+pub(crate) fn binop<'py>(a: &A<'_, 'py>, op: Op, x: &B<'py>, y: &B<'py>) -> R<B<'py>> {
     if a.deep() {
-        return a.hand_or_pym(intern!(a.py, "binop"), vec![op.clone(), x.clone(), y.clone()]);
+        let o = crate::pyobj::cache(a.py)?.singles[crate::pyobj::Mk::op(op)].bind(a.py).clone();
+        return a.hand_or_pym(intern!(a.py, "binop"), vec![o, x.clone(), y.clone()]);
     }
     let _f = a.fr();
     let py = a.py;
-    let ok = a.kind(op);
+    let ok = Some(op);
     let tags = a.tags(x)?.bitor(a.tags(y)?)?;
-    if eqs(&a.rf(x)?, "#path") && ok == Some(K::Div) {
+    if eqs(&a.rf(x)?, "#path") && ok == Some(Op::Div) {
         let ph_ = a.pstr("XUNKX");
         let ta = a.text(x)?;
         let tb = a.text(y)?;
@@ -535,13 +534,13 @@ pub(crate) fn binop<'py>(a: &A<'_, 'py>, op: &B<'py>, x: &B<'py>, y: &B<'py>) ->
     let (ca, cb) = (a.conc(x)?, a.conc(y)?);
     let (xk, yk) = (a.known(x)?, a.known(y)?);
     if !a.is_noval(&ca) && !a.is_noval(&cb) {
-        if ok == Some(K::Mod) && (ca.is_instance_of::<PyString>() || ca.is_instance_of::<PyBytes>()) {
+        if ok == Some(Op::Mod) && (ca.is_instance_of::<PyString>() || ca.is_instance_of::<PyBytes>()) {
             if ca.is_instance_of::<PyString>() && !a.fmt_ok(&ca)? {
                 return a.nov(&tags);
             }
             return a.wrap(&ca.rem(&cb)?, &tags, true);
         }
-        if ok == Some(K::Mult) {
+        if ok == Some(Op::Mult) {
             let n = if cb.is_instance_of::<PyInt>() { Some(&cb) } else if ca.is_instance_of::<PyInt>() { Some(&ca) } else { None };
             let seq = if !ca.is_instance_of::<PyInt>() { &ca } else { &cb };
             if let Some(n) = n {
@@ -555,10 +554,10 @@ pub(crate) fn binop<'py>(a: &A<'_, 'py>, op: &B<'py>, x: &B<'py>, y: &B<'py>) ->
             }
         }
         let (ai, bi) = (ca.is_instance_of::<PyInt>(), cb.is_instance_of::<PyInt>());
-        if matches!(ok, Some(K::LShift | K::Pow)) && bi && (cb.gt(4096)? || cb.lt(0)?) && ai && ca.abs()?.gt(1)? {
+        if matches!(ok, Some(Op::LShift | Op::Pow)) && bi && (cb.gt(4096)? || cb.lt(0)?) && ai && ca.abs()?.gt(1)? {
             return a.nov(&tags);
         }
-        if ok == Some(K::Pow) && ai && bi {
+        if ok == Some(Op::Pow) && ai && bi {
             let bits = ca.abs()?.call_method0(intern!(py, "bit_length"))?;
             let m = if cb.lt(0)? { 0i64.into_pyobject(py)?.into_any() } else { cb.clone() };
             if bits.mul(m)?.gt(65536)? {
@@ -566,7 +565,7 @@ pub(crate) fn binop<'py>(a: &A<'_, 'py>, op: &B<'py>, x: &B<'py>, y: &B<'py>) ->
             }
         }
         let r = match ok {
-            Some(K::Add) => {
+            Some(Op::Add) => {
                 if (ca.is_instance_of::<PyList>() || ca.is_instance_of::<PyTuple>()) && xk && yk {
                     let (xc, yc) = (a.c(x)?, a.c(y)?);
                     let mut items: Vec<B> = xc.try_iter()?.collect::<R<_>>()?;
@@ -578,23 +577,23 @@ pub(crate) fn binop<'py>(a: &A<'_, 'py>, op: &B<'py>, x: &B<'py>, y: &B<'py>) ->
                 }
                 ca.add(&cb)?
             }
-            Some(K::Sub) => ca.sub(&cb)?,
-            Some(K::Mult) => ca.mul(&cb)?,
-            Some(K::FloorDiv) => ca.floor_div(&cb)?,
-            Some(K::Div) => ca.div(&cb)?,
-            Some(K::Mod) => ca.rem(&cb)?,
-            Some(K::Pow) => ca.pow(&cb, py.None())?,
-            Some(K::LShift) => ca.lshift(&cb)?,
-            Some(K::RShift) => ca.rshift(&cb)?,
-            Some(K::BitXor) => ca.bitxor(&cb)?,
-            Some(K::BitAnd) => ca.bitand(&cb)?,
-            Some(K::BitOr) => ca.bitor(&cb)?,
+            Some(Op::Sub) => ca.sub(&cb)?,
+            Some(Op::Mult) => ca.mul(&cb)?,
+            Some(Op::FloorDiv) => ca.floor_div(&cb)?,
+            Some(Op::Div) => ca.div(&cb)?,
+            Some(Op::Mod) => ca.rem(&cb)?,
+            Some(Op::Pow) => ca.pow(&cb, py.None())?,
+            Some(Op::LShift) => ca.lshift(&cb)?,
+            Some(Op::RShift) => ca.rshift(&cb)?,
+            Some(Op::BitXor) => ca.bitxor(&cb)?,
+            Some(Op::BitAnd) => ca.bitand(&cb)?,
+            Some(Op::BitOr) => ca.bitor(&cb)?,
             _ => return a.nov(&tags.bitor(a.fs_of(&["OPAQUE"])?)?),
         };
         return a.wrap(&r, &tags, true);
     }
     let (xc, yc) = (a.c(x)?, a.c(y)?);
-    if ok == Some(K::Add) && xk && yk && (xc.is_instance_of::<PyList>() || xc.is_instance_of::<PyTuple>()) && same_type(&xc, &yc) {
+    if ok == Some(Op::Add) && xk && yk && (xc.is_instance_of::<PyList>() || xc.is_instance_of::<PyTuple>()) && same_type(&xc, &yc) {
         let mut items: Vec<B> = xc.try_iter()?.collect::<R<_>>()?;
         for i in yc.try_iter()? {
             items.push(i?);
@@ -602,7 +601,7 @@ pub(crate) fn binop<'py>(a: &A<'_, 'py>, op: &B<'py>, x: &B<'py>, y: &B<'py>) ->
         let out = if xc.is_instance_of::<PyTuple>() { PyTuple::new(py, items)?.into_any() } else { PyList::new(py, items)?.into_any() };
         return a.vt(&out, &tags);
     }
-    if ok == Some(K::Add) {
+    if ok == Some(Op::Add) {
         let (ta, tb) = (a.text(x)?, a.text(y)?);
         if (!ta.is_none() || !tb.is_none()) && !(is_num(&ca) || is_num(&cb)) {
             let ph_ = a.pstr("XUNKX");
@@ -618,7 +617,7 @@ pub(crate) fn binop<'py>(a: &A<'_, 'py>, op: &B<'py>, x: &B<'py>, y: &B<'py>) ->
             return a.nov(&tags);
         }
     }
-    if ok == Some(K::Mod) && xk && xc.is_instance_of::<PyString>() {
+    if ok == Some(Op::Mod) && xk && xc.is_instance_of::<PyString>() {
         return format_partial(a, &xc, y, "%");
     }
     a.nov(&tags)
@@ -662,10 +661,10 @@ pub(crate) fn format_partial<'py>(a: &A<'_, 'py>, fmt: &B<'py>, args: &B<'py>, h
     a.vm(g!(a, noval), &t, &a.none(), &[(intern!(py, "partial"), p)])
 }
 
-/// Interp.fstring(node, sc, ph)
-pub(crate) fn fstring<'py>(a: &A<'_, 'py>, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
+/// Interp.fstring(node, sc, ph) of a JoinedStr
+pub(crate) fn fstring<'py>(a: &A<'_, 'py>, x: Ex<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
     if a.deep() {
-        return a.hand_or_pym(intern!(a.py, "fstring"), vec![node.clone(), sc.clone(), ph.clone()]);
+        return a.hand_or_pym(intern!(a.py, "fstring"), vec![a.obe(x)?, sc.clone(), ph.clone()]);
     }
     let _f = a.fr();
     let py = a.py;
@@ -673,32 +672,32 @@ pub(crate) fn fstring<'py>(a: &A<'_, 'py>, node: &B<'py>, sc: &B<'py>, ph: &B<'p
     let tags = PySet::empty(py)?;
     let mut known = true;
     let ph_ = a.pstr("XUNKX");
-    for v in items_of(&node.getattr(intern!(py, "values"))?)? {
-        match a.kind(&v) {
-            Some(K::Constant) => {
-                parts.append(v.getattr(intern!(py, "value"))?.str()?)?;
+    let values: &'py [Expr] = match &x.n.k { E::JoinedStr(v) => v, _ => &[] };
+    for v in values {
+        match &v.k {
+            E::Constant(c) => {
+                parts.append(x.t.get().konst(py, c)?.str()?)?;
             }
-            Some(K::FormattedValue) => {
-                let x = ev(a, &v.getattr(intern!(py, "value"))?, sc, ph)?;
-                for t in a.tags(&x)?.try_iter()? {
+            E::FormattedValue(fv, conv, fs) => {
+                let xv = ev(a, x.at(fv), sc, ph)?;
+                for t in a.tags(&xv)?.try_iter()? {
                     tags.add(t?)?;
                 }
-                let mut c = a.conc(&x)?;
-                let fs = v.getattr(intern!(py, "format_spec"))?;
-                let spec = if !fs.is_none() {
-                    let sv = fstring(a, &fs, sc, ph)?;
+                let mut c = a.conc(&xv)?;
+                let spec = if let Some(fs) = fs {
+                    let sv = fstring(a, x.at(fs), sc, ph)?;
                     if a.known(&sv)? { a.c(&sv)? } else { a.pstr("") }
                 } else {
                     a.pstr("")
                 };
-                if a.is_noval(&c) || a.rf(&x)?.is_truthy()? || !a.fmt_ok(&spec)? {
+                if a.is_noval(&c) || a.rf(&xv)?.is_truthy()? || !a.fmt_ok(&spec)? {
                     known = false;
-                    let t = a.text(&x)?;
+                    let t = a.text(&xv)?;
                     parts.append(if t.is_truthy()? { t } else { ph_.clone() })?;
                     continue;
                 }
                 let r = (|| -> R<B<'py>> {
-                    let conv: i64 = v.getattr(intern!(py, "conversion"))?.extract()?;
+                    let conv = *conv as i64;
                     if conv == 'r' as i64 {
                         c = c.repr()?.into_any();
                     } else if conv == 's' as i64 {
@@ -745,29 +744,27 @@ pub(crate) fn fstring<'py>(a: &A<'_, 'py>, node: &B<'py>, sc: &B<'py>, ph: &B<'p
 }
 
 /// Interp.assign for an attribute or an item target (the other targets are pyrun's assign)
-pub(crate) fn assign_more<'py>(a: &A<'_, 'py>, k: Option<K>, t: &B<'py>, v: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
+pub(crate) fn assign_more<'py>(a: &A<'_, 'py>, t: Ex<'py>, v: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
     let py = a.py;
-    match k {
-        Some(K::Attribute) => {
-            let tv = t.getattr(intern!(py, "value"))?;
-            let at = t.getattr(intern!(py, "attr"))?;
-            let base = ev(a, &tv, sc, ph)?;
+    match &t.n.k {
+        E::Attribute(tv, at, _) => {
+            let at = a.nm(t.t, at)?;
+            let base = ev(a, t.at(tv), sc, ph)?;
             let ci = a.m(&base, intern!(py, "cls"))?;
             if ci.is_instance(g!(a, classinfo_type))? {
                 ci.getattr(intern!(py, "attrs"))?.set_item(&at, v)?;
             } else if !a.m(&base, intern!(py, "file"))?.is_none() && eqs(&at, "name") {
             } else if let Ok(obj) = a.m(&base, intern!(py, "obj"))?.downcast_into::<PyDict>() {
                 obj.set_item(&at, v)?;
-            } else if a.kind(&tv) == Some(K::Name) && a.rf(&base)?.is_none() {
-                let key = PyString::new(py, &format!("{}.{}", tv.getattr(intern!(py, "id"))?.str()?, at.str()?)).into_any();
+            } else if let (E::Name(id, _), true) = (&tv.k, a.rf(&base)?.is_none()) {
+                let key = PyString::new(py, &format!("{}.{}", id, at.str()?)).into_any();
                 a.sc_set(sc, &key, v)?;
             }
             Ok(())
         }
-        Some(K::Subscript) => {
-            let tv = t.getattr(intern!(py, "value"))?;
-            let base = ev(a, &tv, sc, ph)?;
-            let key = ev(a, &t.getattr(intern!(py, "slice"))?, sc, ph)?;
+        E::Subscript(tv, sl, _) => {
+            let base = ev(a, t.at(tv), sc, ph)?;
+            let key = ev(a, t.at(sl), sc, ph)?;
             let bc = a.c(&base)?;
             let kc = a.c(&key)?;
             let (bk, kk) = (!a.is_noval(&bc), !a.is_noval(&kc));
@@ -786,8 +783,8 @@ pub(crate) fn assign_more<'py>(a: &A<'_, 'py>, k: Option<K>, t: &B<'py>, v: &B<'
                     Err(e) => return Err(e),
                 }
             } else if eqs(&a.rf(&base)?, "os.environ") {
-            } else if a.tags(v)?.sub(a.fs_of(&["LOCAL"])?)?.is_truthy()? && a.kind(&tv) == Some(K::Name) {
-                if let Some(cur) = a.sc_get(sc, &tv.getattr(intern!(py, "id"))?)? {
+            } else if let (true, E::Name(id, _)) = (a.tags(v)?.sub(a.fs_of(&["LOCAL"])?)?.is_truthy()?, &tv.k) {
+                if let Some(cur) = a.sc_get(sc, &a.nm(t.t, id)?)? {
                     if a.rf(&cur)?.is_none() {
                         let r = (|| -> R<()> { cur.setattr(k_tags, cur.getattr(k_tags)?.bitor(a.tags(v)?)?) })();
                         match r {
