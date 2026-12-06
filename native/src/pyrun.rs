@@ -1,5 +1,7 @@
 //! behavior/python.py Interp, the Python front end's walk, in Rust. It works on the same Python objects as python.py
-//! (Val, Scope, Func, ClassInfo, the standard library's ast nodes), follows python.py's methods line by line, and calls
+//! (Val, Scope, Func, ClassInfo) and reads a file's tree from the Rust parser (pytree: the nodes python.py sees are
+//! made from it only when a Python method is handed one, once per node); a tree that did not come from there (ast.parse's,
+//! eval'd code's, nodes made in Python) goes to python.py's own methods. It follows python.py's methods line by line, and calls
 //! python.py itself for what is not walked here (decoders, files, network, processes, eval'd code, most built-in
 //! handlers; reading and parsing a file). Child modules: pyvals (values, subscripts, operators, f-strings, assignment),
 //! pymeth (methods of values and objects), pyimp (imports, a module's run, unreached functions), pyhand (built-ins).
@@ -19,11 +21,48 @@ use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyFrozenSet, PyList, PySet, PySlice, PyString, PyTuple};
-use std::cell::Cell;
+use crate::pyast::{Arg, Args, Cmp, Comp, Const, Expr, FuncDef, Handler, Keyword, Op, Pattern, Stmt, TypeParam, UOp, E, P, S, TPK};
+use crate::pytree::{PyTree, NP};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 type B<'py> = Bound<'py, PyAny>;
 type R<T> = PyResult<T>;
+
+/// a tree the walk reads (kept alive by the walk's A)
+pub(crate) type Tp<'py> = &'py Py<PyTree>;
+
+/// a node of a tree
+pub(crate) struct N<'py, X> {
+    pub(crate) t: Tp<'py>,
+    pub(crate) n: &'py X,
+}
+
+impl<X> Clone for N<'_, X> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<X> Copy for N<'_, X> {}
+
+impl<'py, X> N<'py, X> {
+    /// another node of the same tree
+    fn at<Y>(&self, y: &'py Y) -> N<'py, Y> {
+        N { t: self.t, n: y }
+    }
+}
+
+pub(crate) type Ex<'py> = N<'py, Expr>;
+pub(crate) type St<'py> = N<'py, Stmt>;
+
+/// the node handed to python.py's methods and handlers (made as a Python object only when one is called)
+#[derive(Clone)]
+pub(crate) enum PN<'py> {
+    Py(B<'py>),
+    E(Ex<'py>),
+    S(St<'py>),
+}
 
 thread_local! {
     static HAND_AT: Cell<i64> = const { Cell::new(0) };
@@ -33,37 +72,6 @@ thread_local! {
     /// only the frames back to it)
     static FRM: std::cell::RefCell<Vec<(usize, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum K {
-    Constant, Name, Attribute, Call, BinOp, JoinedStr, List, Tuple, Set, Dict, Subscript, Slice, Compare, BoolOp,
-    UnaryOp, IfExp, Lambda, ListComp, SetComp, GeneratorExp, DictComp, Await, YieldFrom, Yield, NamedExpr, Starred,
-    Expr, Assign, AnnAssign, AugAssign, Import, ImportFrom, FunctionDef, AsyncFunctionDef, ClassDef, Return, If, For,
-    AsyncFor, While, With, AsyncWith, Try, TryStar, Global, Nonlocal, Raise, Break, Continue, Delete, Assert, Match,
-    Pass, FormattedValue,
-    Add, Sub, Mult, Div, FloorDiv, Mod, Pow, LShift, RShift, BitXor, BitAnd, BitOr, MatMult, Or, And, Not, USub, UAdd, Invert, Eq, NotEq, Lt, LtE, Gt, GtE, Is, IsNot, In, NotIn,
-}
-
-const KINDS: &[(&str, K)] = &[
-    ("Constant", K::Constant), ("Name", K::Name), ("Attribute", K::Attribute), ("Call", K::Call), ("BinOp", K::BinOp),
-    ("JoinedStr", K::JoinedStr), ("List", K::List), ("Tuple", K::Tuple), ("Set", K::Set), ("Dict", K::Dict),
-    ("Subscript", K::Subscript), ("Slice", K::Slice), ("Compare", K::Compare), ("BoolOp", K::BoolOp),
-    ("UnaryOp", K::UnaryOp), ("IfExp", K::IfExp), ("Lambda", K::Lambda), ("ListComp", K::ListComp),
-    ("SetComp", K::SetComp), ("GeneratorExp", K::GeneratorExp), ("DictComp", K::DictComp), ("Await", K::Await),
-    ("YieldFrom", K::YieldFrom), ("Yield", K::Yield), ("NamedExpr", K::NamedExpr), ("Starred", K::Starred),
-    ("Expr", K::Expr), ("Assign", K::Assign), ("AnnAssign", K::AnnAssign), ("AugAssign", K::AugAssign),
-    ("Import", K::Import), ("ImportFrom", K::ImportFrom), ("FunctionDef", K::FunctionDef),
-    ("AsyncFunctionDef", K::AsyncFunctionDef), ("ClassDef", K::ClassDef), ("Return", K::Return), ("If", K::If),
-    ("For", K::For), ("AsyncFor", K::AsyncFor), ("While", K::While), ("With", K::With), ("AsyncWith", K::AsyncWith),
-    ("Try", K::Try), ("TryStar", K::TryStar), ("Global", K::Global), ("Nonlocal", K::Nonlocal), ("Raise", K::Raise),
-    ("Break", K::Break), ("Continue", K::Continue), ("Delete", K::Delete), ("Assert", K::Assert), ("Match", K::Match),
-    ("Pass", K::Pass), ("FormattedValue", K::FormattedValue),
-    ("Add", K::Add), ("Sub", K::Sub), ("Mult", K::Mult), ("Div", K::Div), ("FloorDiv", K::FloorDiv), ("Mod", K::Mod),
-    ("Pow", K::Pow), ("LShift", K::LShift), ("RShift", K::RShift), ("BitXor", K::BitXor), ("BitAnd", K::BitAnd),
-    ("BitOr", K::BitOr), ("MatMult", K::MatMult), ("Or", K::Or), ("And", K::And), ("Not", K::Not), ("USub", K::USub), ("UAdd", K::UAdd),
-    ("Invert", K::Invert), ("Eq", K::Eq), ("NotEq", K::NotEq), ("Lt", K::Lt), ("LtE", K::LtE), ("Gt", K::Gt),
-    ("GtE", K::GtE), ("Is", K::Is), ("IsNot", K::IsNot), ("In", K::In), ("NotIn", K::NotIn),
-];
 
 /// the methods of Interp the walk stands for (RsInterp's descriptors)
 #[derive(Clone, Copy)]
@@ -82,7 +90,6 @@ const MTH_NAMES: &[(&str, Mth)] = &[
 
 #[pyclass(frozen)]
 pub struct PyEngine {
-    kinds: HashMap<usize, K>,
     interp: Py<PyAny>,          // python.Interp: its methods, for what is not walked here
     val_type: Py<PyAny>,
     noval: Py<PyAny>,
@@ -98,13 +105,11 @@ pub struct PyEngine {
     ast_name: Py<PyAny>,
     ast_store: Py<PyAny>,
     ast_constant: Py<PyAny>,
-    add_op: Py<PyAny>,
     slice_type: Py<PyAny>,
     // python.py helpers and tables
     merge: Py<PyAny>,
     canon_py: Py<PyAny>,
     canon_cache: Py<PyAny>,
-    is_generator: Py<PyAny>,
     stdlib_ref: Py<PyAny>,
     handlers: Py<PyAny>,
     h_http: Py<PyAny>,
@@ -157,19 +162,12 @@ impl PyEngine {
         let py = pym.py();
         let builtins = py.import("builtins")?;
         let re = py.import("re")?;
-        let mut kinds = HashMap::new();
-        for (n, k) in KINDS {
-            if let Ok(t) = ast.getattr(*n) {
-                kinds.insert(t.as_ptr() as usize, *k);
-            }
-        }
         let fs = |names: &[&str]| -> R<Py<PyAny>> {
             let v: Vec<B> = names.iter().map(|n| pym.getattr(*n)).collect::<R<_>>()?;
             Ok(PyFrozenSet::new(py, v.iter())?.into_any().unbind())
         };
         let interp = pym.getattr("Interp")?;
         Ok(PyEngine {
-            kinds,
             interp: interp.clone().unbind(),
             val_type: attr(values, "Val")?,
             noval: attr(values, "NOVAL")?,
@@ -185,12 +183,10 @@ impl PyEngine {
             ast_name: attr(ast, "Name")?,
             ast_store: attr(ast, "Store")?,
             ast_constant: attr(ast, "Constant")?,
-            add_op: ast.getattr("Add")?.call0()?.unbind(),
             slice_type: attr(builtins.as_any(), "slice")?,
             merge: attr(pym, "merge")?,
             canon_py: attr(pym, "canon")?,
             canon_cache: attr(pym, "_CANON")?,
-            is_generator: attr(pym, "_is_generator")?,
             stdlib_ref: attr(pym, "_stdlib_ref")?,
             handlers: attr(pym, "HANDLERS")?,
             h_http: attr(&interp, "h_http")?,
@@ -299,14 +295,14 @@ impl PyBoundMeth {
         let p = |i: usize, n: &str| -> R<B<'py>> { need(arg(&args, kw, i, n)?, n) };
         let o = |i: usize, n: &str| -> R<Option<B<'py>>> { arg(&args, kw, i, n) };
         match self.m {
-            Mth::Ev => ev(&a, &p(0, "node")?, &p(1, "sc")?, &p(2, "ph")?),
+            Mth::Ev => ev_obj(&a, &p(0, "node")?, &p(1, "sc")?, &p(2, "ph")?),
             Mth::Block => {
                 let definite = match o(3, "definite")? { Some(d) => d.is_truthy()?, None => true };
-                block(&a, &p(0, "stmts")?, &p(1, "sc")?, &p(2, "ph")?, definite).map(|_| a.none())
+                block(&a, &Bd::Py(p(0, "stmts")?), &p(1, "sc")?, &p(2, "ph")?, definite).map(|_| a.none())
             }
-            Mth::Stmt => stmt(&a, &p(0, "st")?, &p(1, "sc")?, &p(2, "ph")?).map(|_| a.none()),
+            Mth::Stmt => stmt_obj(&a, &p(0, "st")?, &p(1, "sc")?, &p(2, "ph")?).map(|_| a.none()),
             Mth::Branch => {
-                let bodies: Vec<B> = p(0, "bodies")?.try_iter()?.collect::<R<_>>()?;
+                let bodies: Vec<Bd> = p(0, "bodies")?.try_iter()?.map(|b| b.map(Bd::Py)).collect::<R<_>>()?;
                 branch(&a, &bodies, &p(1, "sc")?, &p(2, "ph")?).map(|_| a.none())
             }
             Mth::Invoke => {
@@ -314,15 +310,15 @@ impl PyBoundMeth {
                 let force = match o(5, "force")? { Some(f) => f.is_truthy()?, None => false };
                 invoke(&a, &p(0, "fn")?, &p(1, "args")?, &p(2, "kw")?, &p(3, "ph")?, sv.as_ref(), force)
             }
-            Mth::Apply => apply(&a, &p(0, "fv")?, &p(1, "args")?, &p(2, "kw")?, &p(3, "sc")?, &p(4, "ph")?, &p(5, "node")?),
+            Mth::Apply => apply(&a, &p(0, "fv")?, &p(1, "args")?, &p(2, "kw")?, &p(3, "sc")?, &p(4, "ph")?, &PN::Py(p(5, "node")?)),
             Mth::Generic => generic(&a, &p(0, "fv")?, &p(1, "args")?, &p(2, "kw")?, &p(3, "ph")?),
-            Mth::Assign => assign(&a, &p(0, "t")?, &p(1, "v")?, &p(2, "sc")?, &p(3, "ph")?).map(|_| a.none()),
+            Mth::Assign => assign_obj(&a, &p(0, "t")?, &p(1, "v")?, &p(2, "sc")?, &p(3, "ph")?).map(|_| a.none()),
             Mth::Name => name(&a, &p(0, "n")?, &p(1, "sc")?),
-            Mth::Attr => attr_(&a, &p(0, "base")?, &p(1, "a")?, &p(2, "node")?, &p(3, "sc")?),
+            Mth::Attr => attr_(&a, &p(0, "base")?, &p(1, "a")?, &PN::Py(p(2, "node")?), &p(3, "sc")?),
             Mth::IterItems => Ok(iter_items(&a, &p(0, "v")?)?.map(|l| l.into_any()).unwrap_or_else(|| a.none())),
             Mth::LocalModule => Ok(pyimp::local_module(&a, &p(0, "name")?)?.unwrap_or_else(|| a.none())),
             Mth::LoadModule => pyimp::load_module(&a, &p(0, "name")?, &p(1, "ph")?),
-            Mth::Imp => pyimp::imp(&a, &p(0, "st")?, &p(1, "sc")?, &p(2, "ph")?).map(|_| a.none()),
+            Mth::Imp => pyimp::imp_obj(&a, &p(0, "st")?, &p(1, "sc")?, &p(2, "ph")?).map(|_| a.none()),
             Mth::RunModule => {
                 let env = o(1, "env")?.unwrap_or_else(|| a.none());
                 let defer = match o(2, "defer")? { Some(d) => d.is_truthy()?, None => false };
@@ -330,7 +326,7 @@ impl PyBoundMeth {
             }
             Mth::Leftovers => pyimp::leftovers(&a).map(|_| a.none()),
             Mth::RunHanded => pyimp::run_handed(&a, &p(0, "fv")?, &p(1, "ph")?).map(|_| a.none()),
-            Mth::ArgvOther => Ok(pyo3::types::PyBool::new(py, pyimp::argv_other(&a, &p(0, "t")?, &p(1, "sc")?)?).to_owned().into_any()),
+            Mth::ArgvOther => Ok(pyo3::types::PyBool::new(py, pyimp::argv_obj(&a, &p(0, "t")?, &p(1, "sc")?)?).to_owned().into_any()),
         }
     }
 }
@@ -350,6 +346,8 @@ struct A<'a, 'py> {
     // Interp.steps / .iters, kept here during the walk and written back before Python code that can read them
     steps: Cell<i64>,
     iters: Cell<i64>,
+    /// the trees whose nodes the walk holds, alive until it returns (by the tree's address)
+    keep: RefCell<HashMap<usize, Box<Py<PyTree>>>>,
 }
 
 impl Drop for A<'_, '_> {
@@ -474,6 +472,7 @@ impl<'a, 'py> A<'a, 'py> {
             d,
             ctx,
             sh,
+            keep: RefCell::new(HashMap::new()),
         };
         Ok((a, guard))
     }
@@ -584,10 +583,6 @@ impl<'a, 'py> A<'a, 'py> {
         PyString::new(self.py, s).into_any()
     }
 
-    fn kind(&self, n: &B<'py>) -> Option<K> {
-        let t = unsafe { ffi::Py_TYPE(n.as_ptr()) as usize };
-        self.e.kinds.get(&t).copied()
-    }
 
     // ------------------------------------------------------------------------------------------------ values
     /// Val(c, tags, ref, meta) with tags a frozenset
@@ -604,18 +599,58 @@ impl<'a, 'py> A<'a, 'py> {
         g!(self, val_type).call1((c, t, r, meta))
     }
 
-    /// Func(node, scope, interp, cls)
-    fn func(&self, node: &B<'py>, sc: &B<'py>, cls: &B<'py>) -> R<B<'py>> {
+    /// Func(node, scope, interp, cls): the name is the def's (None: a lambda)
+    fn func(&self, node: &B<'py>, name: Option<B<'py>>, sc: &B<'py>, cls: &B<'py>) -> R<B<'py>> {
         let py = self.py;
         if let Some(s) = self.e.fslots {
-            let name = match node.getattr(intern!(py, "name")) {
-                Ok(n) => n,
-                Err(e) if e.is_instance_of::<PyAttributeError>(py) => self.pstr("<lambda>"),
-                Err(e) => return Err(e),
-            };
+            let name = match name { Some(n) => n, None => self.pstr("<lambda>") };
             return alloc_slots(py, &self.e.func_type, &s, [node, sc, &self.it, cls, &name]);
         }
         g!(self, func_type).call1((node, sc, &self.it, cls))
+    }
+
+    // ------------------------------------------------------------------------------------------------ trees
+    /// a tree held until the walk returns
+    fn hold(&self, t: Bound<'py, PyTree>) -> Tp<'py> {
+        let key = t.as_ptr() as usize;
+        let mut k = self.keep.borrow_mut();
+        let b = k.entry(key).or_insert_with(|| Box::new(t.unbind()));
+        // SAFETY: the box is neither dropped nor moved while self lives, and self lives shorter than 'py
+        unsafe { &*(b.as_ref() as *const Py<PyTree>) }
+    }
+
+    /// the tree and node of a node object made from a tree (None: any other object)
+    fn res(&self, o: &B<'py>) -> R<Option<(Tp<'py>, NP<'py>)>> {
+        Ok(match crate::pytree::resolve(o)? {
+            None => None,
+            Some((t, addr, tag)) => {
+                let t = self.hold(t);
+                // SAFETY: the tree is held
+                unsafe { crate::pytree::np_of(addr, tag) }.map(|np| (t, np))
+            }
+        })
+    }
+
+    /// a node's Python object
+    fn ob(&self, t: Tp<'py>, np: NP<'py>) -> R<B<'py>> {
+        t.get().obj(t.bind(self.py), np)
+    }
+    fn obe(&self, x: Ex<'py>) -> R<B<'py>> {
+        self.ob(x.t, NP::E(x.n))
+    }
+    fn obs(&self, x: St<'py>) -> R<B<'py>> {
+        self.ob(x.t, NP::S(x.n))
+    }
+    fn pn(&self, p: &PN<'py>) -> R<B<'py>> {
+        match p {
+            PN::Py(o) => Ok(o.clone()),
+            PN::E(x) => self.obe(*x),
+            PN::S(x) => self.obs(*x),
+        }
+    }
+    /// an identifier of a tree as a str
+    fn nm(&self, t: Tp<'py>, s: &String) -> R<B<'py>> {
+        Ok(t.get().name(self.py, s)?.into_any())
     }
 
     /// Val(c)
@@ -859,8 +894,8 @@ impl<'a, 'py> A<'a, 'py> {
         g!(self, canon_py).call1((r,))
     }
 
-    fn emit(&self, finding: &str, ph: &B<'py>, node: &B<'py>) -> R<()> {
-        self.pym(intern!(self.py, "emit"), vec![self.pstr(finding), ph.clone(), node.clone()]).map(|_| ())
+    fn emit(&self, finding: &str, ph: &B<'py>, node: &PN<'py>) -> R<()> {
+        self.pym(intern!(self.py, "emit"), vec![self.pstr(finding), ph.clone(), self.pn(node)?]).map(|_| ())
     }
 
     fn element(&self, v: &B<'py>) -> R<B<'py>> {
@@ -899,23 +934,101 @@ fn items_of<'py>(x: &B<'py>) -> R<Vec<B<'py>>> {
 
 // ==================================================================================================== statements
 
+/// a body of statements the walk runs: a slice of the tree, two slices one after the other (a loop's body and its
+/// else), an except clause that binds a name (python.py puts `name = None` before its body), or a list from Python
+#[derive(Clone)]
+enum Bd<'py> {
+    S(Tp<'py>, &'py [Stmt]),
+    Cat(Tp<'py>, &'py [Stmt], &'py [Stmt]),
+    H(N<'py, Handler>),
+    Py(B<'py>),
+}
+
+impl<'a, 'py> A<'a, 'py> {
+    /// a body as the Python list python.py's method takes
+    fn bd_obj(&self, b: &Bd<'py>) -> R<B<'py>> {
+        let py = self.py;
+        let out = PyList::empty(py);
+        match b {
+            Bd::S(t, v) => {
+                for s in v.iter() {
+                    out.append(self.ob(t, NP::S(s))?)?;
+                }
+            }
+            Bd::Cat(t, x, y) => {
+                for s in x.iter().chain(y.iter()) {
+                    out.append(self.ob(t, NP::S(s))?)?;
+                }
+            }
+            Bd::H(h) => {
+                out.append(synth_assign_obj(self, *h)?)?;
+                for s in h.n.body.iter() {
+                    out.append(self.ob(h.t, NP::S(s))?)?;
+                }
+            }
+            Bd::Py(l) => return Ok(l.clone()),
+        }
+        Ok(out.into_any())
+    }
+}
+
+/// `name = None` of an except clause as the ast.Assign python.py makes
+fn synth_assign_obj<'py>(a: &A<'_, 'py>, h: N<'py, Handler>) -> R<B<'py>> {
+    let py = a.py;
+    let hname = a.nm(h.t, h.n.name.as_ref().ok_or_else(|| PyAttributeError::new_err("name"))?)?;
+    let target = g!(a, ast_name).call1((&hname, g!(a, ast_store).call0()?))?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("targets", PyList::new(py, [target])?)?;
+    kwargs.set_item("value", g!(a, ast_constant).call1((py.None(),))?)?;
+    kwargs.set_item("lineno", h.t.get().pos((h.n.s, h.n.e)).0)?;
+    kwargs.set_item("col_offset", 0)?;
+    g!(a, ast_assign).call((), Some(&kwargs))
+}
+
 /// Interp.block
-fn block<'py>(a: &A<'_, 'py>, stmts: &B<'py>, sc: &B<'py>, ph: &B<'py>, definite: bool) -> R<()> {
+fn block<'py>(a: &A<'_, 'py>, bd: &Bd<'py>, sc: &B<'py>, ph: &B<'py>, definite: bool) -> R<()> {
     if a.deep() {
-        return a.hand(intern!(a.py, "block"), vec![stmts.clone(), sc.clone(), ph.clone(), definite.into_pyobject(a.py)?.to_owned().into_any()]).map(|_| ());
+        return a.hand(intern!(a.py, "block"), vec![a.bd_obj(bd)?, sc.clone(), ph.clone(), definite.into_pyobject(a.py)?.to_owned().into_any()]).map(|_| ());
     }
     let _f = a.fr();
-    for st in items_of(stmts)? {
-        if definite {
-            stmt(a, &st, sc, ph)?;
-        } else {
-            match stmt(a, &st, sc, ph) {
-                Ok(()) => {}
-                Err(e) => {
-                    if e.is_instance(a.py, g!(a, ret_exc)) || e.is_instance(a.py, g!(a, brk_exc)) || e.is_instance(a.py, g!(a, cont_exc)) {
-                        return Ok(());
-                    }
-                    return Err(e);
+    // a statement's result: Ok(true) when the rest of an indefinite body is not run
+    let step = |r: R<()>| -> R<bool> {
+        match r {
+            Ok(()) => Ok(false),
+            Err(e) if !definite && (e.is_instance(a.py, g!(a, ret_exc)) || e.is_instance(a.py, g!(a, brk_exc))
+                || e.is_instance(a.py, g!(a, cont_exc))) => Ok(true),
+            Err(e) => Err(e),
+        }
+    };
+    match bd {
+        Bd::S(t, v) => {
+            for s in v.iter() {
+                if step(stmt(a, N { t, n: s }, sc, ph))? {
+                    return Ok(());
+                }
+            }
+        }
+        Bd::Cat(t, x, y) => {
+            for s in x.iter().chain(y.iter()) {
+                if step(stmt(a, N { t, n: s }, sc, ph))? {
+                    return Ok(());
+                }
+            }
+        }
+        Bd::H(h) => {
+            if step(synth_stmt(a, *h, sc, ph))? {
+                return Ok(());
+            }
+            for s in h.n.body.iter() {
+                if step(stmt(a, h.at(s), sc, ph))? {
+                    return Ok(());
+                }
+            }
+        }
+        Bd::Py(l) => {
+            for st in items_of(l)? {
+                if step(stmt_obj(a, &st, sc, ph))? {
+                    return Ok(());
                 }
             }
         }
@@ -924,9 +1037,13 @@ fn block<'py>(a: &A<'_, 'py>, stmts: &B<'py>, sc: &B<'py>, ph: &B<'py>, definite
 }
 
 /// Interp.branch: alternative bodies run on copies of the scope, what they bind merged
-fn branch<'py>(a: &A<'_, 'py>, bodies: &[B<'py>], sc: &B<'py>, ph: &B<'py>) -> R<()> {
+fn branch<'py>(a: &A<'_, 'py>, bodies: &[Bd<'py>], sc: &B<'py>, ph: &B<'py>) -> R<()> {
     if a.deep() {
-        let l = PyList::new(a.py, bodies)?.into_any();
+        let mut l = Vec::new();
+        for b in bodies {
+            l.push(a.bd_obj(b)?);
+        }
+        let l = PyList::new(a.py, l)?.into_any();
         return a.hand(intern!(a.py, "branch"), vec![l, sc.clone(), ph.clone()]).map(|_| ());
     }
     let _f = a.fr();
@@ -1003,17 +1120,17 @@ fn err_in(py: Python<'_>, e: &PyErr, stmt_level: bool) -> bool {
     }
 }
 
-/// Interp.stmt: a statement whose values cannot be combined is skipped
-fn stmt<'py>(a: &A<'_, 'py>, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
-    if a.deep() {
-        return a.hand(intern!(a.py, "stmt"), vec![st.clone(), sc.clone(), ph.clone()]).map(|_| ());
+/// a statement handed over from Python: one of a tree's is walked here, any other one (a node Python code made, a
+/// tree ast.parse made) is python.py's
+fn stmt_obj<'py>(a: &A<'_, 'py>, o: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
+    match a.res(o)? {
+        Some((t, NP::S(s))) => stmt(a, N { t, n: s }, sc, ph),
+        _ => a.hand_or_pym(intern!(a.py, "stmt"), vec![o.clone(), sc.clone(), ph.clone()]).map(|_| ()),
     }
-    let _f = a.fr();
-    a.tick()?;
-    let r = match a.kind(st) {
-        Some(k) => stmt_(a, k, st, sc, ph),
-        None => a.pym(intern!(a.py, "_stmt"), vec![st.clone(), sc.clone(), ph.clone()]).map(|_| ()),
-    };
+}
+
+/// the errors Interp.stmt skips a statement for
+fn stmt_err<'py>(a: &A<'_, 'py>, r: R<()>) -> R<()> {
     match r {
         Ok(()) => Ok(()),
         Err(e) if a.is_ctrl(&e) => Err(e),
@@ -1022,57 +1139,90 @@ fn stmt<'py>(a: &A<'_, 'py>, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
     }
 }
 
-/// Interp._stmt
-fn stmt_<'py>(a: &A<'_, 'py>, k: K, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
+/// Interp.stmt: a statement whose values cannot be combined is skipped
+fn stmt<'py>(a: &A<'_, 'py>, st: St<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
     if a.deep() {
-        return a.hand(intern!(a.py, "_stmt"), vec![st.clone(), sc.clone(), ph.clone()]).map(|_| ());
+        return a.hand(intern!(a.py, "stmt"), vec![a.obs(st)?, sc.clone(), ph.clone()]).map(|_| ());
+    }
+    let _f = a.fr();
+    a.tick()?;
+    let r = match &st.n.k {
+        // not walked here (python.py's _stmt)
+        S::TypeAlias(..) => a.pym(intern!(a.py, "_stmt"), vec![a.obs(st)?, sc.clone(), ph.clone()]).map(|_| ()),
+        _ => stmt_(a, st, sc, ph),
+    };
+    stmt_err(a, r)
+}
+
+/// stmt(`name = None`) for the name an except clause binds (the walk of python.py's ast.Assign)
+fn synth_stmt<'py>(a: &A<'_, 'py>, h: N<'py, Handler>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
+    let py = a.py;
+    if a.deep() {
+        return a.hand(intern!(py, "stmt"), vec![synth_assign_obj(a, h)?, sc.clone(), ph.clone()]).map(|_| ());
+    }
+    let _f = a.fr();
+    a.tick()?;
+    let r = (|| -> R<()> {
+        if a.deep() {
+            return a.hand(intern!(py, "_stmt"), vec![synth_assign_obj(a, h)?, sc.clone(), ph.clone()]).map(|_| ());
+        }
+        let _f = a.fr();
+        let v = ev_const(a, &a.none(), sc, ph)?;
+        let hname = a.nm(h.t, h.n.name.as_ref().ok_or_else(|| PyAttributeError::new_err("name"))?)?;
+        if a.deep() {
+            let target = g!(a, ast_name).call1((&hname, g!(a, ast_store).call0()?))?;
+            return a.hand(intern!(py, "assign"), vec![target, v, sc.clone(), ph.clone()]).map(|_| ());
+        }
+        let _f = a.fr();
+        a.sc_set(sc, &hname, &v)
+    })();
+    stmt_err(a, r)
+}
+
+/// Interp._stmt
+fn stmt_<'py>(a: &A<'_, 'py>, st: St<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
+    if a.deep() {
+        return a.hand(intern!(a.py, "_stmt"), vec![a.obs(st)?, sc.clone(), ph.clone()]).map(|_| ());
     }
     let _f = a.fr();
     let py = a.py;
-    macro_rules! f {
-        ($n:expr, $x:literal) => {
-            $n.getattr(intern!(py, $x))?
-        };
-    }
-    match k {
-        K::Expr => {
-            ev(a, &f!(st, "value"), sc, ph)?;
+    let t = st.t;
+    match &st.n.k {
+        S::Expr(e) => {
+            ev(a, st.at(e), sc, ph)?;
         }
-        K::Assign => {
-            let v = ev(a, &f!(st, "value"), sc, ph)?;
-            for t in items_of(&f!(st, "targets"))? {
-                assign(a, &t, &v, sc, ph)?;
+        S::Assign(targets, value) => {
+            let v = ev(a, st.at(value), sc, ph)?;
+            for x in targets {
+                assign(a, st.at(x), &v, sc, ph)?;
             }
         }
-        K::AnnAssign => {
-            let value = f!(st, "value");
-            if !value.is_none() {
-                let v = ev(a, &value, sc, ph)?;
-                assign(a, &f!(st, "target"), &v, sc, ph)?;
+        S::AnnAssign(target, _, value, _) => {
+            if let Some(value) = value {
+                let v = ev(a, st.at(value), sc, ph)?;
+                assign(a, st.at(target), &v, sc, ph)?;
             }
         }
-        K::AugAssign => {
-            let target = f!(st, "target");
-            let cur = if a.kind(&target) != Some(K::Name) || a.sc_get(sc, &f!(target, "id"))?.is_some() {
-                ev(a, &target, sc, ph)?
-            } else {
-                a.unknown()?
+        S::AugAssign(target, op, value) => {
+            let cur = match &target.k {
+                E::Name(id, _) if a.sc_get(sc, &a.nm(t, id)?)?.is_none() => a.unknown()?,
+                _ => ev(a, st.at(target), sc, ph)?,
             };
-            let rhs = ev(a, &f!(st, "value"), sc, ph)?;
-            let v = binop(a, &f!(st, "op"), &cur, &rhs)?;
-            assign(a, &target, &v, sc, ph)?;
+            let rhs = ev(a, st.at(value), sc, ph)?;
+            let v = binop(a, *op, &cur, &rhs)?;
+            assign(a, st.at(target), &v, sc, ph)?;
         }
-        K::Import | K::ImportFrom => {
+        S::Import(_) | S::ImportFrom(..) => {
             pyimp::imp(a, st, sc, ph)?;
         }
-        K::FunctionDef | K::AsyncFunctionDef => {
+        S::FunctionDef(f) => {
             let cls = a.sget(sc, 4, intern!(py, "cls"))?;
-            let fnc = a.func(st, sc, &cls)?;
+            let fnc = a.func(&a.obs(st)?, Some(a.nm(t, &f.name)?), sc, &cls)?;
             a.d.get_item(intern!(py, "funcs"))?.ok_or_else(|| PyAttributeError::new_err("funcs"))?
                 .downcast_into::<PyList>()?.append(&fnc)?;
             let fv = a.vref(&a.pstr("#func"), &[(intern!(py, "func"), fnc.clone())])?;
-            for d in items_of(&f!(st, "decorator_list"))? {
-                let dv = ev(a, &d, sc, ph)?;
+            for d in &f.decorators {
+                let dv = ev(a, st.at(d), sc, ph)?;
                 let dref = a.rf(&dv)?;
                 let c = a.canon(&dref)?;
                 let dfunc = a.m(&dv, intern!(py, "func"))?;
@@ -1087,136 +1237,130 @@ fn stmt_<'py>(a: &A<'_, 'py>, k: K, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<
                     pyimp::run_handed(a, &fv, ph)?;
                 }
             }
-            a.svars(sc)?.set_item(f!(st, "name"), fv)?;
+            a.svars(sc)?.set_item(a.nm(t, &f.name)?, fv)?;
         }
-        K::ClassDef => {
-            for b in items_of(&f!(st, "bases"))? {
-                ev(a, &b, sc, ph)?;
+        S::ClassDef(c) => {
+            for b in &c.bases {
+                ev(a, st.at(b), sc, ph)?;
             }
             let inner = a.scope(sc, &a.none(), &a.none())?;
-            let name = f!(st, "name");
+            let name = a.nm(t, &c.name)?;
             let ci = g!(a, classinfo_type).call1((&name, &inner))?;
             inner.setattr(intern!(py, "cls"), &ci)?;
             let cv = a.vref(&a.pstr("#class"), &[(intern!(py, "cls"), ci)])?;
             a.svars(sc)?.set_item(&name, cv)?;
-            block(a, &f!(st, "body"), &inner, ph, false)?;
+            block(a, &Bd::S(t, &c.body), &inner, ph, false)?;
         }
-        K::Return => {
-            let value = f!(st, "value");
-            let v = if !value.is_none() { ev(a, &value, sc, ph)? } else { a.vnone()? };
+        S::Return(value) => {
+            let v = match value { Some(x) => ev(a, st.at(x), sc, ph)?, None => a.vnone()? };
             return Err(a.exc(&a.e.ret_exc, Some(v)));
         }
-        K::If => if_(a, st, sc, ph)?,
-        K::For | K::AsyncFor => for_(a, st, sc, ph)?,
-        K::While => {
-            ev(a, &f!(st, "test"), sc, ph)?;
-            let both = f!(st, "body").add(f!(st, "orelse"))?;
-            branch(a, &[both], sc, ph)?;
+        S::If(test, body, orelse) => if_(a, st, st.at(test), body, orelse, sc, ph)?,
+        S::For { target, iter, body, orelse, .. } => for_(a, st, st.at(target), st.at(iter), body, orelse, sc, ph)?,
+        S::While(test, body, orelse) => {
+            ev(a, st.at(test), sc, ph)?;
+            branch(a, &[Bd::Cat(t, body, orelse)], sc, ph)?;
         }
-        K::With | K::AsyncWith => {
-            for item in items_of(&f!(st, "items"))? {
-                let v = ev(a, &f!(item, "context_expr"), sc, ph)?;
-                let ov = f!(item, "optional_vars");
-                if !ov.is_none() {
-                    assign(a, &ov, &v, sc, ph)?;
+        S::With { items, body, .. } => {
+            for item in items {
+                let v = ev(a, st.at(&item.ctx), sc, ph)?;
+                if let Some(ov) = &item.vars {
+                    assign(a, st.at(ov), &v, sc, ph)?;
                 }
             }
-            block(a, &f!(st, "body"), sc, ph, true)?;
+            block(a, &Bd::S(t, body), sc, ph, true)?;
         }
-        K::Try | K::TryStar => {
-            block(a, &f!(st, "body"), sc, ph, true)?;
-            let mut handlers: Vec<B> = Vec::new();
-            for h in items_of(&f!(st, "handlers"))? {
-                let hname = f!(h, "name");
-                if hname.is_truthy()? {
-                    let target = g!(a, ast_name).call1((&hname, g!(a, ast_store).call0()?))?;
-                    let kwargs = PyDict::new(py);
-                    kwargs.set_item("targets", PyList::new(py, [target])?)?;
-                    kwargs.set_item("value", g!(a, ast_constant).call1((py.None(),))?)?;
-                    kwargs.set_item("lineno", f!(h, "lineno"))?;
-                    kwargs.set_item("col_offset", 0)?;
-                    let asg = g!(a, ast_assign).call((), Some(&kwargs))?;
-                    handlers.push(PyList::new(py, [asg])?.into_any().add(f!(h, "body"))?);
+        S::Try { body, handlers, orelse, finalbody, .. } => {
+            block(a, &Bd::S(t, body), sc, ph, true)?;
+            let mut hs: Vec<Bd> = Vec::new();
+            for h in handlers {
+                if h.name.as_ref().is_some_and(|n| !n.is_empty()) {
+                    hs.push(Bd::H(st.at(h)));
                 } else {
-                    handlers.push(f!(h, "body"));
+                    hs.push(Bd::S(t, &h.body));
                 }
             }
-            if !handlers.is_empty() {
-                handlers.push(PyList::empty(py).into_any());
-                branch(a, &handlers, sc, ph)?;
+            if !hs.is_empty() {
+                hs.push(Bd::S(t, &[]));
+                branch(a, &hs, sc, ph)?;
             }
-            block(a, &f!(st, "orelse"), sc, ph, false)?;
-            block(a, &f!(st, "finalbody"), sc, ph, true)?;
+            block(a, &Bd::S(t, orelse), sc, ph, false)?;
+            block(a, &Bd::S(t, finalbody), sc, ph, true)?;
         }
-        K::Global => {
-            a.sglobs(sc)?.call_method1(intern!(py, "update"), (f!(st, "names"),))?;
+        S::Global(names) => {
+            let mut l = Vec::new();
+            for n in names {
+                l.push(a.nm(t, n)?);
+            }
+            a.sglobs(sc)?.call_method1(intern!(py, "update"), (PyList::new(py, l)?,))?;
         }
-        K::Nonlocal | K::Delete | K::Pass => {}
-        K::Raise => {
-            let exc = f!(st, "exc");
-            if !exc.is_none() {
-                ev(a, &exc, sc, ph)?;
+        S::Nonlocal(_) | S::Delete(_) | S::Pass => {}
+        S::Raise(exc, _) => {
+            if let Some(x) = exc {
+                ev(a, st.at(x), sc, ph)?;
             }
         }
-        K::Break => return Err(a.exc(&a.e.brk_exc, None)),
-        K::Continue => return Err(a.exc(&a.e.cont_exc, None)),
-        K::Assert => {
-            ev(a, &f!(st, "test"), sc, ph)?;
+        S::Break => return Err(a.exc(&a.e.brk_exc, None)),
+        S::Continue => return Err(a.exc(&a.e.cont_exc, None)),
+        S::Assert(test, _) => {
+            ev(a, st.at(test), sc, ph)?;
         }
-        K::Match => {
-            ev(a, &f!(st, "subject"), sc, ph)?;
-            let mut bodies: Vec<B> = Vec::new();
-            for c in items_of(&f!(st, "cases"))? {
-                bodies.push(f!(c, "body"));
+        S::Match(subject, cases) => {
+            ev(a, st.at(subject), sc, ph)?;
+            let mut bodies: Vec<Bd> = Vec::new();
+            for c in cases {
+                bodies.push(Bd::S(t, &c.body));
             }
-            bodies.push(PyList::empty(py).into_any());
+            bodies.push(Bd::S(t, &[]));
             branch(a, &bodies, sc, ph)?;
         }
-        _ => {}
+        S::TypeAlias(..) => {}
     }
     Ok(())
 }
 
+/// a str constant's text
+fn const_str(c: &Const) -> Option<&str> {
+    match c {
+        Const::Str(s) | Const::UStr(s) => Some(s),
+        _ => None,
+    }
+}
 
 /// Interp.if_
-fn if_<'py>(a: &A<'_, 'py>, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
+#[allow(clippy::too_many_arguments)]
+fn if_<'py>(a: &A<'_, 'py>, st: St<'py>, t: Ex<'py>, body: &'py [Stmt], orelse: &'py [Stmt], sc: &B<'py>, ph: &B<'py>) -> R<()> {
     if a.deep() {
-        return a.hand(intern!(a.py, "if_"), vec![st.clone(), sc.clone(), ph.clone()]).map(|_| ());
+        return a.hand(intern!(a.py, "if_"), vec![a.obs(st)?, sc.clone(), ph.clone()]).map(|_| ());
     }
     let _f = a.fr();
-    let py = a.py;
-    let t = st.getattr(intern!(py, "test"))?;
-    let body = st.getattr(intern!(py, "body"))?;
-    let orelse = st.getattr(intern!(py, "orelse"))?;
-    if a.kind(&t) == Some(K::Compare) {
-        let left = t.getattr(intern!(py, "left"))?;
-        if a.kind(&left) == Some(K::Name) && eqs(&left.getattr(intern!(py, "id"))?, "__name__") {
-            let comps = t.getattr(intern!(py, "comparators"))?;
-            if len_of(&comps)? == 1 {
-                let c0 = comps.get_item(0)?;
-                if a.kind(&c0) == Some(K::Constant)
-                    && c0.getattr(intern!(py, "value"))?.eq("__main__")?
-                    && a.kind(&t.getattr(intern!(py, "ops"))?.get_item(0)?) == Some(K::Eq)
-                {
-                    if eqs(ph, "import") {
-                        branch(a, &[body], sc, &a.pstr("command"))?;
-                        block(a, &orelse, sc, ph, false)?;
-                        return Ok(());
-                    }
-                    if eqs(ph, "install") {
-                        block(a, &body, sc, ph, true)?;
-                        return Ok(());
+    let tp = st.t;
+    let (body, orelse) = (Bd::S(tp, body), Bd::S(tp, orelse));
+    if let E::Compare(left, ops, comps) = &t.n.k {
+        if let E::Name(id, _) = &left.k {
+            if id == "__name__" && comps.len() == 1 {
+                if let E::Constant(c0) = &comps[0].k {
+                    if const_str(c0) == Some("__main__") && ops[0] == Cmp::Eq {
+                        if eqs(ph, "import") {
+                            branch(a, &[body], sc, &a.pstr("command"))?;
+                            block(a, &orelse, sc, ph, false)?;
+                            return Ok(());
+                        }
+                        if eqs(ph, "install") {
+                            block(a, &body, sc, ph, true)?;
+                            return Ok(());
+                        }
                     }
                 }
             }
         }
     }
-    if eqs(ph, "install") && pyimp::argv_other(a, &t, sc)? {
+    if eqs(ph, "install") && pyimp::argv_other(a, t, sc)? {
         branch(a, &[body], sc, &a.pstr("command"))?;
         block(a, &orelse, sc, ph, true)?;
         return Ok(());
     }
-    let tv = ev(a, &t, sc, ph)?;
+    let tv = ev(a, t, sc, ph)?;
     let c = a.conc(&tv)?;
     if !a.is_noval(&c) && !c.is_instance_of::<PyList>() && !c.is_instance_of::<PyDict>() && a.rf(&tv)?.is_none() {
         let which = if c.is_truthy()? { body } else { orelse };
@@ -1270,17 +1414,17 @@ fn iter_items<'py>(a: &A<'_, 'py>, v: &B<'py>) -> R<Option<Bound<'py, PyList>>> 
 }
 
 /// Interp.for_
-fn for_<'py>(a: &A<'_, 'py>, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
+#[allow(clippy::too_many_arguments)]
+fn for_<'py>(a: &A<'_, 'py>, st: St<'py>, target: Ex<'py>, iter: Ex<'py>, body: &'py [Stmt], orelse: &'py [Stmt],
+             sc: &B<'py>, ph: &B<'py>) -> R<()> {
     if a.deep() {
-        return a.hand(intern!(a.py, "for_"), vec![st.clone(), sc.clone(), ph.clone()]).map(|_| ());
+        return a.hand(intern!(a.py, "for_"), vec![a.obs(st)?, sc.clone(), ph.clone()]).map(|_| ());
     }
     let _f = a.fr();
     let py = a.py;
-    let it = ev(a, &st.getattr(intern!(py, "iter"))?, sc, ph)?;
+    let it = ev(a, iter, sc, ph)?;
     let items = iter_items(a, &it)?;
-    let target = st.getattr(intern!(py, "target"))?;
-    let body = st.getattr(intern!(py, "body"))?;
-    let orelse = st.getattr(intern!(py, "orelse"))?;
+    let (bodyb, orelseb) = (Bd::S(st.t, body), Bd::S(st.t, orelse));
     if let Some(items) = items {
         let n = items.len() as i64;
         if n <= 256 && a.iters.get() + n <= a.max_iter {
@@ -1288,14 +1432,14 @@ fn for_<'py>(a: &A<'_, 'py>, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
                 for item in items.iter() {
                     a.iters.set(a.iters.get() + 1);
                     a.tick()?;
-                    assign(a, &target, &item, sc, ph)?;
-                    match block(a, &body, sc, ph, true) {
+                    assign(a, target, &item, sc, ph)?;
+                    match block(a, &bodyb, sc, ph, true) {
                         Ok(()) => {}
                         Err(e) if e.is_instance(py, g!(a, cont_exc)) => continue,
                         Err(e) => return Err(e),
                     }
                 }
-                block(a, &orelse, sc, ph, false)
+                block(a, &orelseb, sc, ph, false)
             })();
             return match r {
                 Err(e) if e.is_instance(py, g!(a, brk_exc)) => Ok(()),
@@ -1304,60 +1448,66 @@ fn for_<'py>(a: &A<'_, 'py>, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
         }
     }
     let elem = a.element(&it)?;
-    assign(a, &target, &elem, sc, ph)?;
-    branch(a, &[body.add(orelse)?], sc, ph)
+    assign(a, target, &elem, sc, ph)?;
+    branch(a, &[Bd::Cat(st.t, body, orelse)], sc, ph)
+}
+
+/// an assignment target handed over from Python (python.py's when it is not of a tree)
+fn assign_obj<'py>(a: &A<'_, 'py>, t: &B<'py>, v: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
+    match a.res(t)? {
+        Some((tp, NP::E(x))) => assign(a, N { t: tp, n: x }, v, sc, ph),
+        _ => a.hand_or_pym(intern!(a.py, "assign"), vec![t.clone(), v.clone(), sc.clone(), ph.clone()]).map(|_| ()),
+    }
 }
 
 /// Interp.assign
-fn assign<'py>(a: &A<'_, 'py>, t: &B<'py>, v: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
-    let k = a.kind(t);
+fn assign<'py>(a: &A<'_, 'py>, t: Ex<'py>, v: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
     if a.deep() {
-        return a.hand(intern!(a.py, "assign"), vec![t.clone(), v.clone(), sc.clone(), ph.clone()]).map(|_| ());
+        return a.hand(intern!(a.py, "assign"), vec![a.obe(t)?, v.clone(), sc.clone(), ph.clone()]).map(|_| ());
     }
-    if !matches!(k, Some(K::Name | K::Tuple | K::List | K::Starred)) {
-        if matches!(k, Some(K::Attribute | K::Subscript)) {
-            let _f = a.fr();
-            return assign_more(a, k, t, v, sc, ph);
-        }
-        return a.pym(intern!(a.py, "assign"), vec![t.clone(), v.clone(), sc.clone(), ph.clone()]).map(|_| ());
-    }
-    let _f = a.fr();
     let py = a.py;
-    match k {
-        Some(K::Name) => a.sc_set(sc, &t.getattr(intern!(py, "id"))?, v),
-        Some(K::Starred) => assign(a, &t.getattr(intern!(py, "value"))?, v, sc, ph),
-        _ => {
-            let elts = items_of(&t.getattr(intern!(py, "elts"))?)?;
+    match &t.n.k {
+        E::Name(id, _) => {
+            let _f = a.fr();
+            a.sc_set(sc, &a.nm(t.t, id)?, v)
+        }
+        E::Starred(x, _) => {
+            let _f = a.fr();
+            assign(a, t.at(x), v, sc, ph)
+        }
+        E::Tuple(elts, _) | E::List(elts, _) => {
+            let _f = a.fr();
             let c = a.c(v)?;
             let items = if !a.is_noval(&c) && (c.is_instance_of::<PyList>() || c.is_instance_of::<PyTuple>()) {
                 iter_items(a, v)?
             } else {
                 None
             };
-            let star = elts.iter().position(|e| a.kind(e) == Some(K::Starred));
+            let star = elts.iter().position(|e| matches!(e.k, E::Starred(..)));
+            let inner = |e: &'py Expr| -> &'py Expr { if let E::Starred(x, _) = &e.k { x } else { e } };
             if let Some(items) = items.filter(|it| it.len() == elts.len() || star.is_some()) {
                 let il = items.as_any();
                 match star {
                     None => {
                         for (e, x) in elts.iter().zip(items.iter()) {
-                            assign(a, e, &x, sc, ph)?;
+                            assign(a, t.at(e), &x, sc, ph)?;
                         }
                     }
                     Some(star) => {
                         let after = (elts.len() - star - 1) as isize;
                         let n = items.len() as isize;
                         for (e, x) in elts[..star].iter().zip(items.iter()) {
-                            assign(a, e, &x, sc, ph)?;
+                            assign(a, t.at(e), &x, sc, ph)?;
                         }
                         let mid = il.get_item(PySlice::new(py, star as isize, n - after, 1))?;
                         let midv = items_of(&mid)?;
                         let tags = a.t_of(midv.iter())?;
                         let ml = PyList::new(py, &midv)?.into_any();
-                        assign(a, &elts[star].getattr(intern!(py, "value"))?, &a.vt(&ml, &tags)?, sc, ph)?;
+                        assign(a, t.at(inner(&elts[star])), &a.vt(&ml, &tags)?, sc, ph)?;
                         // items[len(items) - after:] (a negative start counts from the end)
                         let tail = items_of(&il.get_item(PySlice::new(py, n - after, isize::MAX, 1))?)?;
                         for (e, x) in elts[star + 1..].iter().zip(tail.iter()) {
-                            assign(a, e, x, sc, ph)?;
+                            assign(a, t.at(e), x, sc, ph)?;
                         }
                     }
                 }
@@ -1365,35 +1515,43 @@ fn assign<'py>(a: &A<'_, 'py>, t: &B<'py>, v: &B<'py>, sc: &B<'py>, ph: &B<'py>)
                 let elem = a.element(v)?;
                 let pair = a.m(v, intern!(py, "pair"))?;
                 for (i, e) in elts.iter().enumerate() {
-                    let target = if a.kind(e) == Some(K::Starred) { e.getattr(intern!(py, "value"))? } else { e.clone() };
+                    let target = t.at(inner(e));
                     if pair.is_truthy()? && i < len_of(&pair)? {
-                        assign(a, &target, &pair.get_item(i)?, sc, ph)?;
+                        assign(a, target, &pair.get_item(i)?, sc, ph)?;
                     } else {
-                        assign(a, &target, &elem, sc, ph)?;
+                        assign(a, target, &elem, sc, ph)?;
                     }
                 }
             }
             Ok(())
         }
+        E::Attribute(..) | E::Subscript(..) => {
+            let _f = a.fr();
+            assign_more(a, t, v, sc, ph)
+        }
+        _ => a.pym(intern!(py, "assign"), vec![a.obe(t)?, v.clone(), sc.clone(), ph.clone()]).map(|_| ()),
     }
 }
 
 // =================================================================================================== expressions
 
-/// Interp.ev: an expression whose values cannot be combined is unknown
-fn ev<'py>(a: &A<'_, 'py>, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
-    if a.deep() {
-        return a.hand(intern!(a.py, "ev"), vec![node.clone(), sc.clone(), ph.clone()]);
+/// an expression handed over from Python (python.py's when it is not of a tree)
+fn ev_obj<'py>(a: &A<'_, 'py>, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
+    match a.res(node)? {
+        Some((t, NP::E(x))) => ev(a, N { t, n: x }, sc, ph),
+        _ if node.is_none() => {
+            if a.deep() {
+                return a.hand(intern!(a.py, "ev"), vec![node.clone(), sc.clone(), ph.clone()]);
+            }
+            let _f = a.fr();
+            a.vnone()
+        }
+        _ => a.hand_or_pym(intern!(a.py, "ev"), vec![node.clone(), sc.clone(), ph.clone()]),
     }
-    let _f = a.fr();
-    if node.is_none() {
-        return a.vnone();
-    }
-    a.tick()?;
-    let r = match a.kind(node) {
-        Some(k) if is_expr(k) => ev_(a, k, node, sc, ph),
-        _ => a.pym(intern!(a.py, "_ev"), vec![node.clone(), sc.clone(), ph.clone()]),
-    };
+}
+
+/// the errors Interp.ev makes an expression unknown for
+fn ev_err<'py>(a: &A<'_, 'py>, r: R<B<'py>>) -> R<B<'py>> {
     match r {
         Ok(v) => Ok(v),
         Err(e) if a.is_ctrl(&e) => Err(e),
@@ -1402,72 +1560,102 @@ fn ev<'py>(a: &A<'_, 'py>, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>>
     }
 }
 
-/// Interp._ev
-fn ev_<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
+/// Interp.ev: an expression whose values cannot be combined is unknown
+fn ev<'py>(a: &A<'_, 'py>, x: Ex<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
     if a.deep() {
-        return a.hand(intern!(a.py, "_ev"), vec![node.clone(), sc.clone(), ph.clone()]);
+        return a.hand(intern!(a.py, "ev"), vec![a.obe(x)?, sc.clone(), ph.clone()]);
+    }
+    let _f = a.fr();
+    a.tick()?;
+    let r = match &x.n.k {
+        // python.py's _ev (it walks it as an f-string of one part)
+        E::FormattedValue(..) => a.pym(intern!(a.py, "_ev"), vec![a.obe(x)?, sc.clone(), ph.clone()]),
+        _ => ev_(a, x, sc, ph),
+    };
+    ev_err(a, r)
+}
+
+/// ev(ast.Constant(c)) of python.py for a constant it makes (no node of a tree)
+fn ev_const<'py>(a: &A<'_, 'py>, c: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
+    let mk = || g!(a, ast_constant).call1((c,));
+    if a.deep() {
+        return a.hand(intern!(a.py, "ev"), vec![mk()?, sc.clone(), ph.clone()]);
+    }
+    let _f = a.fr();
+    a.tick()?;
+    let r = (|| -> R<B<'py>> {
+        if a.deep() {
+            return a.hand(intern!(a.py, "_ev"), vec![mk()?, sc.clone(), ph.clone()]);
+        }
+        let _f = a.fr();
+        a.v1(c)
+    })();
+    ev_err(a, r)
+}
+
+/// Interp._ev
+fn ev_<'py>(a: &A<'_, 'py>, x: Ex<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
+    if a.deep() {
+        return a.hand(intern!(a.py, "_ev"), vec![a.obe(x)?, sc.clone(), ph.clone()]);
     }
     let _f = a.fr();
     let py = a.py;
-    macro_rules! f {
-        ($n:expr, $x:literal) => {
-            $n.getattr(intern!(py, $x))?
-        };
-    }
-    match k {
-        K::Constant => a.v1(&f!(node, "value")),
-        K::Name => name(a, &f!(node, "id"), sc),
-        K::Attribute => {
-            let base = ev(a, &f!(node, "value"), sc, ph)?;
-            attr_(a, &base, &f!(node, "attr"), node, sc)
+    let t = x.t;
+    match &x.n.k {
+        E::Constant(c) => a.v1(&t.get().konst(py, c)?),
+        E::Name(id, _) => name(a, &a.nm(t, id)?, sc),
+        E::Attribute(v, at, _) => {
+            let base = ev(a, x.at(v), sc, ph)?;
+            attr_(a, &base, &a.nm(t, at)?, &PN::E(x), sc)
         }
-        K::Call => call(a, node, sc, ph),
-        K::BinOp => binop_chain(a, node, sc, ph),
-        K::JoinedStr => fstring(a, node, sc, ph),
-        K::List | K::Tuple | K::Set => {
+        E::Call(f, args, kws) => call(a, x, x.at(f), args, kws, sc, ph),
+        E::BinOp(..) => binop_chain(a, x, sc, ph),
+        E::JoinedStr(_) => fstring(a, x, sc, ph),
+        E::List(elts, _) | E::Tuple(elts, _) | E::Set(elts) => {
             let mut items: Vec<B> = Vec::new();
-            for e in items_of(&f!(node, "elts"))? {
-                if a.kind(&e) == Some(K::Starred) {
-                    let v = ev(a, &f!(e, "value"), sc, ph)?;
+            for e in elts {
+                if let E::Starred(inner, _) = &e.k {
+                    let v = ev(a, x.at(inner), sc, ph)?;
                     match iter_items(a, &v)? {
                         Some(sub) => items.extend(sub.iter()),
                         None => items.push(a.element(&v)?),
                     }
                 } else {
-                    items.push(ev(a, &e, sc, ph)?);
+                    items.push(ev(a, x.at(e), sc, ph)?);
                 }
             }
             let tags = a.t_of(items.iter())?;
-            let c = if k == K::Tuple { PyTuple::new(py, &items)?.into_any() } else { PyList::new(py, &items)?.into_any() };
+            let c = if matches!(x.n.k, E::Tuple(..)) { PyTuple::new(py, &items)?.into_any() } else { PyList::new(py, &items)?.into_any() };
             a.vt(&c, &tags)
         }
-        K::Dict => {
+        E::Dict(keys, values) => {
             let d = PyDict::new(py);
             let tags = PySet::empty(py)?;
             let (mut ok, mut open) = (true, false);
-            let keys = items_of(&f!(node, "keys"))?;
-            let values = items_of(&f!(node, "values"))?;
-            for (kn, x) in keys.iter().zip(values.iter()) {
-                let xv = ev(a, x, sc, ph)?;
+            for (kn, xn) in keys.iter().zip(values.iter()) {
+                let xv = ev(a, x.at(xn), sc, ph)?;
                 for t in a.tags(&xv)?.try_iter()? {
                     tags.add(t?)?;
                 }
-                if kn.is_none() {
-                    if eqs(&a.rf(&xv)?, "os.environ") {
-                        for t in g!(a, fs_secret).try_iter()? {
-                            tags.add(t?)?;
+                let kn = match kn {
+                    Some(k) => k,
+                    None => {
+                        if eqs(&a.rf(&xv)?, "os.environ") {
+                            for t in g!(a, fs_secret).try_iter()? {
+                                tags.add(t?)?;
+                            }
                         }
+                        let xc = a.c(&xv)?;
+                        if !a.is_noval(&xc) && xc.is_instance_of::<PyDict>() {
+                            d.call_method1(intern!(py, "update"), (&xc,))?;
+                            open = open || a.m(&xv, intern!(py, "open"))?.is_truthy()?;
+                        } else {
+                            open = true;
+                        }
+                        continue;
                     }
-                    let xc = a.c(&xv)?;
-                    if !a.is_noval(&xc) && xc.is_instance_of::<PyDict>() {
-                        d.call_method1(intern!(py, "update"), (&xc,))?;
-                        open = open || a.m(&xv, intern!(py, "open"))?.is_truthy()?;
-                    } else {
-                        open = true;
-                    }
-                    continue;
-                }
-                let kv = ev(a, kn, sc, ph)?;
+                };
+                let kv = ev(a, x.at(kn), sc, ph)?;
                 for t in a.tags(&kv)?.try_iter()? {
                     tags.add(t?)?;
                 }
@@ -1493,14 +1681,14 @@ fn ev_<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<
             }
             a.vt(&d.into_any(), &tfs)
         }
-        K::Subscript => {
-            let base = ev(a, &f!(node, "value"), sc, ph)?;
-            subscript(a, &base, &f!(node, "slice"), sc, ph)
+        E::Subscript(v, sl, _) => {
+            let base = ev(a, x.at(v), sc, ph)?;
+            subscript(a, &base, &Key::N(x.at(sl)), sc, ph)
         }
-        K::Slice => {
+        E::Slice(lo, up, step) => {
             let mut parts = Vec::new();
-            for x in [f!(node, "lower"), f!(node, "upper"), f!(node, "step")] {
-                parts.push(if !x.is_none() { ev(a, &x, sc, ph)? } else { a.vnone()? });
+            for p in [lo, up, step] {
+                parts.push(match p { Some(p) => ev(a, x.at(p), sc, ph)?, None => a.vnone()? });
             }
             let mut cs = Vec::new();
             for p in &parts {
@@ -1512,12 +1700,12 @@ fn ev_<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<
             }
             a.unknown()
         }
-        K::Compare => {
-            let left = ev(a, &f!(node, "left"), sc, ph)?;
+        E::Compare(left, ops, comps) => {
+            let left = ev(a, x.at(left), sc, ph)?;
             let mut vals = vec![a.conc(&left)?];
             let mut rights = Vec::new();
-            for c in items_of(&f!(node, "comparators"))? {
-                rights.push(ev(a, &c, sc, ph)?);
+            for c in comps {
+                rights.push(ev(a, x.at(c), sc, ph)?);
             }
             for r in &rights {
                 vals.push(a.conc(r)?);
@@ -1529,24 +1717,24 @@ fn ev_<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<
             };
             if vals.iter().all(|x| !a.is_noval(x)) && vals.iter().all(plain) {
                 let mut ok: B = true.into_pyobject(py)?.to_owned().into_any();
-                for (i, op) in items_of(&f!(node, "ops"))?.iter().enumerate() {
+                for (i, op) in ops.iter().enumerate() {
                     if i + 1 >= vals.len() {
                         break;
                     }
                     if !ok.is_truthy()? {
                         continue;
                     }
-                    ok = compare(a, op, &vals[i], &vals[i + 1])?;
+                    ok = compare(a, *op, &vals[i], &vals[i + 1])?;
                 }
                 return a.v1(&ok.is_truthy()?.into_pyobject(py)?.to_owned().into_any());
             }
             a.unknown()
         }
-        K::BoolOp => {
-            let is_or = a.kind(&f!(node, "op")) == Some(K::Or);
+        E::BoolOp(and, values) => {
+            let is_or = !*and;
             let mut vals = Vec::new();
-            for x in items_of(&f!(node, "values"))? {
-                vals.push(ev(a, &x, sc, ph)?);
+            for v in values {
+                vals.push(ev(a, x.at(v), sc, ph)?);
             }
             let mut broke = false;
             for v in &vals {
@@ -1572,16 +1760,15 @@ fn ev_<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<
             }
             Ok(out)
         }
-        K::UnaryOp => {
-            let v = ev(a, &f!(node, "operand"), sc, ph)?;
+        E::UnaryOp(op, operand) => {
+            let v = ev(a, x.at(operand), sc, ph)?;
             let c = a.conc(&v)?;
-            let opk = a.kind(&f!(node, "op"));
             if a.is_noval(&c) {
-                return if opk != Some(K::Not) { a.nov(&a.tags(&v)?) } else { a.unknown() };
+                return if *op != UOp::Not { a.nov(&a.tags(&v)?) } else { a.unknown() };
             }
             let r = unsafe {
-                let p = match opk {
-                    Some(K::Not) => {
+                let p = match op {
+                    UOp::Not => {
                         let t = ffi::PyObject_Not(c.as_ptr());
                         if t < 0 {
                             return Err(PyErr::fetch(py));
@@ -1590,10 +1777,9 @@ fn ev_<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<
                         ffi::Py_IncRef(b);
                         b
                     }
-                    Some(K::USub) => ffi::PyNumber_Negative(c.as_ptr()),
-                    Some(K::UAdd) => ffi::PyNumber_Positive(c.as_ptr()),
-                    Some(K::Invert) => ffi::PyNumber_Invert(c.as_ptr()),
-                    _ => return Err(PyKeyError::new_err("unary operator")),
+                    UOp::USub => ffi::PyNumber_Negative(c.as_ptr()),
+                    UOp::UAdd => ffi::PyNumber_Positive(c.as_ptr()),
+                    UOp::Invert => ffi::PyNumber_Invert(c.as_ptr()),
                 };
                 if p.is_null() {
                     return Err(PyErr::fetch(py));
@@ -1602,61 +1788,53 @@ fn ev_<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<
             };
             a.wrap(&r, &a.tags(&v)?, false)
         }
-        K::IfExp => {
-            let tv = ev(a, &f!(node, "test"), sc, ph)?;
+        E::IfExp(test, body, orelse) => {
+            let tv = ev(a, x.at(test), sc, ph)?;
             let c = a.conc(&tv)?;
             if !a.is_noval(&c) && a.rf(&tv)?.is_none() && !c.is_instance_of::<PyList>() && !c.is_instance_of::<PyDict>() {
-                let which = if c.is_truthy()? { f!(node, "body") } else { f!(node, "orelse") };
-                return ev(a, &which, sc, ph);
+                let which = if c.is_truthy()? { body } else { orelse };
+                return ev(a, x.at(which), sc, ph);
             }
-            let x = ev(a, &f!(node, "body"), sc, ph)?;
-            let y = ev(a, &f!(node, "orelse"), sc, ph)?;
-            a.merge(&x, &y)
+            let p = ev(a, x.at(body), sc, ph)?;
+            let q = ev(a, x.at(orelse), sc, ph)?;
+            a.merge(&p, &q)
         }
-        K::Lambda => {
-            let fnc = a.func(node, sc, &a.none())?;
+        E::Lambda(..) => {
+            let fnc = a.func(&a.obe(x)?, None, sc, &a.none())?;
             a.vref(&a.pstr("#func"), &[(intern!(py, "func"), fnc)])
         }
-        K::ListComp | K::SetComp | K::GeneratorExp | K::DictComp => comp(a, k, node, sc, ph),
-        K::Await | K::YieldFrom | K::Starred => ev(a, &f!(node, "value"), sc, ph),
-        K::Yield => {
-            let value = f!(node, "value");
-            let v = if !value.is_none() { ev(a, &value, sc, ph)? } else { a.vnone()? };
+        E::ListComp(..) | E::SetComp(..) | E::GeneratorExp(..) | E::DictComp(..) => comp(a, x, sc, ph),
+        E::Await(v) | E::YieldFrom(v) | E::Starred(v, _) => ev(a, x.at(v), sc, ph),
+        E::Yield(value) => {
+            let v = match value { Some(v) => ev(a, x.at(v), sc, ph)?, None => a.vnone()? };
             record_return(a, sc, &v)?;
             a.unknown()
         }
-        K::NamedExpr => {
-            let v = ev(a, &f!(node, "value"), sc, ph)?;
-            assign(a, &f!(node, "target"), &v, sc, ph)?;
+        E::NamedExpr(target, value) => {
+            let v = ev(a, x.at(value), sc, ph)?;
+            assign(a, x.at(target), &v, sc, ph)?;
             Ok(v)
         }
-        _ => a.unknown(),
+        E::FormattedValue(..) => a.unknown(),
     }
 }
 
-fn is_expr(k: K) -> bool {
-    matches!(k, K::Constant | K::Name | K::Attribute | K::Call | K::BinOp | K::JoinedStr | K::List | K::Tuple | K::Set
-        | K::Dict | K::Subscript | K::Slice | K::Compare | K::BoolOp | K::UnaryOp | K::IfExp | K::Lambda | K::ListComp
-        | K::SetComp | K::GeneratorExp | K::DictComp | K::Await | K::YieldFrom | K::Yield | K::NamedExpr | K::Starred)
-}
-
 /// _compare(op, a, b) (one frame in python.py; a leaf)
-fn compare<'py>(a: &A<'_, 'py>, op: &B<'py>, x: &B<'py>, y: &B<'py>) -> R<B<'py>> {
+fn compare<'py>(a: &A<'_, 'py>, op: Cmp, x: &B<'py>, y: &B<'py>) -> R<B<'py>> {
     use pyo3::basic::CompareOp as C;
     let py = a.py;
     let b = |v: bool| -> R<B<'py>> { Ok(v.into_pyobject(py)?.to_owned().into_any()) };
-    match a.kind(op) {
-        Some(K::Eq) => x.rich_compare(y, C::Eq),
-        Some(K::NotEq) => x.rich_compare(y, C::Ne),
-        Some(K::Lt) => x.rich_compare(y, C::Lt),
-        Some(K::LtE) => x.rich_compare(y, C::Le),
-        Some(K::Gt) => x.rich_compare(y, C::Gt),
-        Some(K::GtE) => x.rich_compare(y, C::Ge),
-        Some(K::Is) => b(x.is(y) || (x.rich_compare(y, C::Eq)?.is_truthy()? && x.is_none())),
-        Some(K::IsNot) => b(!(x.is(y) || (x.rich_compare(y, C::Eq)?.is_truthy()? && x.is_none()))),
-        Some(K::In) => b(y.contains(x)?),
-        Some(K::NotIn) => b(!y.contains(x)?),
-        _ => Err(PyKeyError::new_err("compare operator")),
+    match op {
+        Cmp::Eq => x.rich_compare(y, C::Eq),
+        Cmp::NotEq => x.rich_compare(y, C::Ne),
+        Cmp::Lt => x.rich_compare(y, C::Lt),
+        Cmp::LtE => x.rich_compare(y, C::Le),
+        Cmp::Gt => x.rich_compare(y, C::Gt),
+        Cmp::GtE => x.rich_compare(y, C::Ge),
+        Cmp::Is => b(x.is(y) || (x.rich_compare(y, C::Eq)?.is_truthy()? && x.is_none())),
+        Cmp::IsNot => b(!(x.is(y) || (x.rich_compare(y, C::Eq)?.is_truthy()? && x.is_none()))),
+        Cmp::In => b(y.contains(x)?),
+        Cmp::NotIn => b(!y.contains(x)?),
     }
 }
 
@@ -1687,13 +1865,13 @@ fn name<'py>(a: &A<'_, 'py>, n: &B<'py>, sc: &B<'py>) -> R<B<'py>> {
 }
 
 /// Interp.attr
-fn attr_<'py>(a: &A<'_, 'py>, base: &B<'py>, at: &B<'py>, node: &B<'py>, sc: &B<'py>) -> R<B<'py>> {
+fn attr_<'py>(a: &A<'_, 'py>, base: &B<'py>, at: &B<'py>, node: &PN<'py>, sc: &B<'py>) -> R<B<'py>> {
     let py = a.py;
     let r = a.rf(base)?;
     let rs = as_str(&r).map(|s| s.to_string());
     let rs = rs.as_deref();
     if a.deep() {
-        return a.hand(intern!(py, "attr"), vec![base.clone(), at.clone(), node.clone(), sc.clone()]);
+        return a.hand(intern!(py, "attr"), vec![base.clone(), at.clone(), a.pn(node)?, sc.clone()]);
     }
     if matches!(rs, Some("#path" | "#file")) {
         let _f = a.fr();
@@ -1701,7 +1879,7 @@ fn attr_<'py>(a: &A<'_, 'py>, base: &B<'py>, at: &B<'py>, node: &B<'py>, sc: &B<
             return Ok(v);
         }
     } else if matches!(rs, Some("#path" | "#file")) {
-        return a.pym(intern!(py, "attr"), vec![base.clone(), at.clone(), node.clone(), sc.clone()]);
+        return a.pym(intern!(py, "attr"), vec![base.clone(), at.clone(), a.pn(node)?, sc.clone()]);
     }
     let _f = a.fr();
     let hidden = a.m(base, intern!(py, "hidden"))?;
@@ -1789,21 +1967,13 @@ fn attr_<'py>(a: &A<'_, 'py>, base: &B<'py>, at: &B<'py>, node: &B<'py>, sc: &B<
 }
 
 /// Interp.src: the source text of a one-line node
-fn src<'py>(a: &A<'_, 'py>, node: &B<'py>) -> R<B<'py>> {
+fn src<'py>(a: &A<'_, 'py>, x: Ex<'py>) -> R<B<'py>> {
     let _f = a.fr();
     let py = a.py;
     let empty = || PyString::new(py, "").into_any();
-    let gi = |n: &str| -> R<B<'py>> {
-        match node.getattr(n) {
-            Ok(v) => Ok(v),
-            Err(e) if e.is_instance_of::<PyAttributeError>(py) => Ok(0i64.into_pyobject(py)?.into_any()),
-            Err(e) => Err(e),
-        }
-    };
-    let ln = gi("lineno")?;
-    let end = gi("end_lineno")?;
+    let (ln, col, end, ecol) = x.t.get().pos((x.n.s, x.n.e));
     let lines = a.d.get_item(intern!(py, "lines"))?.ok_or_else(|| PyAttributeError::new_err("lines"))?;
-    if !ln.is_truthy()? || !ln.eq(&end)? || ln.gt(len_of(&lines)?)? {
+    if ln == 0 || ln != end || ln as usize > len_of(&lines)? {
         return Ok(empty());
     }
     let mut bl = a.d.get_item(intern!(py, "_blines"))?.unwrap_or_else(|| a.none());
@@ -1811,17 +1981,17 @@ fn src<'py>(a: &A<'_, 'py>, node: &B<'py>) -> R<B<'py>> {
         bl = PyDict::new(py).into_any();
         a.d.set_item(intern!(py, "_blines"), &bl)?;
     }
-    let b = match bl.get_item(&ln) {
+    let b = match bl.get_item(ln) {
         Ok(b) if !b.is_none() => b,
         _ => {
-            let line = lines.get_item(ln.sub(1)?)?;
+            let line = lines.get_item(ln as usize - 1)?;
             let b = line.call_method1(intern!(py, "encode"), ("utf-8", "surrogatepass"))?;
-            bl.set_item(&ln, &b)?;
+            bl.set_item(ln, &b)?;
             b
         }
     };
     let s = (|| -> R<B<'py>> {
-        let part = b.get_item(g!(a, slice_type).call1((node.getattr("col_offset")?, node.getattr("end_col_offset")?))?)?;
+        let part = b.get_item(PySlice::new(py, col as isize, ecol as isize, 1))?;
         part.call_method1(intern!(py, "decode"), ("utf-8",))
     })();
     match s {
@@ -1832,19 +2002,19 @@ fn src<'py>(a: &A<'_, 'py>, node: &B<'py>) -> R<B<'py>> {
 }
 
 /// Interp.call
-fn call<'py>(a: &A<'_, 'py>, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
+#[allow(clippy::too_many_arguments)]
+fn call<'py>(a: &A<'_, 'py>, x: Ex<'py>, func: Ex<'py>, argn: &'py [Expr], kws: &'py [Keyword], sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
     if a.deep() {
-        return a.hand(intern!(a.py, "call"), vec![node.clone(), sc.clone(), ph.clone()]);
+        return a.hand(intern!(a.py, "call"), vec![a.obe(x)?, sc.clone(), ph.clone()]);
     }
     let _f = a.fr();
     let py = a.py;
-    let func = node.getattr(intern!(py, "func"))?;
-    let fv = ev(a, &func, sc, ph)?;
+    let fv = ev(a, func, sc, ph)?;
     let args = PyList::empty(py);
     let kw = PyDict::new(py);
-    for x in items_of(&node.getattr(intern!(py, "args"))?)? {
-        if a.kind(&x) == Some(K::Starred) {
-            let v = ev(a, &x.getattr(intern!(py, "value"))?, sc, ph)?;
+    for e in argn {
+        if let E::Starred(inner, _) = &e.k {
+            let v = ev(a, x.at(inner), sc, ph)?;
             match iter_items(a, &v)? {
                 Some(items) => {
                     for i in items.iter() {
@@ -1854,54 +2024,57 @@ fn call<'py>(a: &A<'_, 'py>, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py
                 None => args.append(a.element(&v)?)?,
             }
         } else {
-            args.append(ev(a, &x, sc, ph)?)?;
+            args.append(ev(a, x.at(e), sc, ph)?)?;
         }
     }
-    for k in items_of(&node.getattr(intern!(py, "keywords"))?)? {
-        let v = ev(a, &k.getattr(intern!(py, "value"))?, sc, ph)?;
-        let karg = k.getattr(intern!(py, "arg"))?;
-        if karg.is_none() {
-            let c = a.c(&v)?;
-            if eqs(&a.rf(&v)?, "os.environ") {
-                kw.set_item("**", a.nov(g!(a, fs_secret))?)?;
-            } else if !a.is_noval(&c) && c.is_instance_of::<PyDict>() {
-                let upd = PyDict::new(py);
-                for (x, y) in c.downcast::<PyDict>()?.iter() {
-                    upd.set_item(x.str()?, y)?;
+    for k in kws {
+        let v = ev(a, x.at(&k.value), sc, ph)?;
+        match &k.arg {
+            None => {
+                let c = a.c(&v)?;
+                if eqs(&a.rf(&v)?, "os.environ") {
+                    kw.set_item("**", a.nov(g!(a, fs_secret))?)?;
+                } else if !a.is_noval(&c) && c.is_instance_of::<PyDict>() {
+                    let upd = PyDict::new(py);
+                    for (p, q) in c.downcast::<PyDict>()?.iter() {
+                        upd.set_item(p.str()?, q)?;
+                    }
+                    kw.call_method1(intern!(py, "update"), (upd,))?;
+                } else {
+                    kw.set_item("**", &v)?;
                 }
-                kw.call_method1(intern!(py, "update"), (upd,))?;
-            } else {
-                kw.set_item("**", &v)?;
             }
-        } else {
-            kw.set_item(karg, &v)?;
+            Some(karg) => kw.set_item(a.nm(x.t, karg)?, &v)?,
         }
     }
     let mut hidden = a.m(&fv, intern!(py, "hidden"))?.is_truthy()?;
-    let fk = a.kind(&func);
-    if fk == Some(K::Name) {
-        let seg = src(a, &func)?;
-        if seg.is_truthy()? && !seg.eq(func.getattr(intern!(py, "id"))?)? {
+    if let E::Name(id, _) = &func.n.k {
+        let seg = src(a, func)?;
+        if seg.is_truthy()? && as_str(&seg) != Some(id.as_str()) {
             hidden = true;
         }
     }
     let fref = a.rf(&fv)?;
-    if fk == Some(K::Call) && fref.is_truthy()? && as_str(&fref).is_some_and(|s| s.starts_with("builtins.")) {
-        let inner = func.getattr(intern!(py, "func"))?;
-        if a.kind(&inner) == Some(K::Name) && matches!(as_str(&inner.getattr(intern!(py, "id"))?), Some("eval" | "getattr")) {
-            hidden = true;
+    if let E::Call(inner, _, _) = &func.n.k {
+        if fref.is_truthy()? && as_str(&fref).is_some_and(|s| s.starts_with("builtins.")) {
+            if let E::Name(id, _) = &inner.k {
+                if id == "eval" || id == "getattr" {
+                    hidden = true;
+                }
+            }
         }
     }
+    let node = PN::E(x);
     if hidden && g!(a, dangerous).contains(a.canon(&fref)?)? {
-        a.emit("hidden_call", ph, node)?;
+        a.emit("hidden_call", ph, &node)?;
     }
-    apply(a, &fv, &args.into_any(), &kw.into_any(), sc, ph, node)
+    apply(a, &fv, &args.into_any(), &kw.into_any(), sc, ph, &node)
 }
 
 /// Interp.apply
-fn apply<'py>(a: &A<'_, 'py>, fv: &B<'py>, args: &B<'py>, kw: &B<'py>, sc: &B<'py>, ph: &B<'py>, node: &B<'py>) -> R<B<'py>> {
+fn apply<'py>(a: &A<'_, 'py>, fv: &B<'py>, args: &B<'py>, kw: &B<'py>, sc: &B<'py>, ph: &B<'py>, node: &PN<'py>) -> R<B<'py>> {
     if a.deep() {
-        return a.hand(intern!(a.py, "apply"), vec![fv.clone(), args.clone(), kw.clone(), sc.clone(), ph.clone(), node.clone()]);
+        return a.hand(intern!(a.py, "apply"), vec![fv.clone(), args.clone(), kw.clone(), sc.clone(), ph.clone(), a.pn(node)?]);
     }
     let _f = a.fr();
     let py = a.py;
@@ -1938,7 +2111,7 @@ fn apply<'py>(a: &A<'_, 'py>, fv: &B<'py>, args: &B<'py>, kw: &B<'py>, sc: &B<'p
         Some("#codefn") => {
             let code = a.m(fv, intern!(py, "code"))?;
             let code = if code.is_truthy()? { code } else { a.unknown()? };
-            a.pym(intern!(py, "exec_code"), vec![code, ph.clone(), node.clone(), sc.clone()])?;
+            a.pym(intern!(py, "exec_code"), vec![code, ph.clone(), a.pn(node)?, sc.clone()])?;
             return a.unknown();
         }
         _ => {}
@@ -1959,7 +2132,7 @@ fn apply<'py>(a: &A<'_, 'py>, fv: &B<'py>, args: &B<'py>, kw: &B<'py>, sc: &B<'p
                 if !a.deep() && h.is(g!(a, h_builtin)) {
                     return pyhand::builtin(a, s, args, kw);
                 }
-                let all = PyTuple::new(py, [a.it.clone(), r.clone(), args.clone(), kw.clone(), sc.clone(), ph.clone(), node.clone()])?;
+                let all = PyTuple::new(py, [a.it.clone(), r.clone(), args.clone(), kw.clone(), sc.clone(), ph.clone(), a.pn(node)?])?;
                 return a.callout(|| h.call1(all));
             }
         }
@@ -2047,6 +2220,99 @@ fn generic<'py>(a: &A<'_, 'py>, fv: &B<'py>, args: &B<'py>, kw: &B<'py>, ph: &B<
     a.nov(&out)
 }
 
+/// the node of a local function: a def of a tree, a lambda of a tree, or any other (python.py's)
+enum FnNode<'py> {
+    Def(N<'py, Stmt>, &'py FuncDef),
+    Lambda(Ex<'py>, &'py Args, &'py Expr),
+    Other,
+}
+
+impl<'a, 'py> A<'a, 'py> {
+    fn fn_node(&self, node: &B<'py>) -> R<FnNode<'py>> {
+        Ok(match self.res(node)? {
+            Some((t, NP::S(s))) => match &s.k {
+                S::FunctionDef(f) => FnNode::Def(N { t, n: s }, f),
+                _ => FnNode::Other,
+            },
+            Some((t, NP::E(e))) => match &e.k {
+                E::Lambda(args, body) => FnNode::Lambda(N { t, n: e }, args, body),
+                _ => FnNode::Other,
+            },
+            _ => FnNode::Other,
+        })
+    }
+}
+
+/// a yield in a function's body (not in the functions and classes in it): python.py's _is_generator
+fn body_yields(v: &[Stmt]) -> bool {
+    v.iter().any(stmt_yields)
+}
+
+fn stmt_yields(s: &Stmt) -> bool {
+    let e = |x: &Expr| expr_yields(x);
+    let oe = |x: &Option<Expr>| x.as_ref().is_some_and(expr_yields);
+    match &s.k {
+        S::FunctionDef(_) | S::ClassDef(_) => false,
+        S::Return(v) => oe(v),
+        S::Delete(v) => v.iter().any(e),
+        S::Assign(t, v) => t.iter().any(e) || e(v),
+        S::TypeAlias(n, tp, v) => e(n) || tp_yields(tp) || e(v),
+        S::AugAssign(t, _, v) => e(t) || e(v),
+        S::AnnAssign(t, an, v, _) => e(t) || e(an) || oe(v),
+        S::For { target, iter, body, orelse, .. } => e(target) || e(iter) || body_yields(body) || body_yields(orelse),
+        S::While(t, b, o) | S::If(t, b, o) => e(t) || body_yields(b) || body_yields(o),
+        S::With { items, body, .. } => items.iter().any(|w| e(&w.ctx) || oe(&w.vars)) || body_yields(body),
+        S::Match(sub, cases) => e(sub) || cases.iter().any(|c| pat_yields(&c.pattern) || oe(&c.guard) || body_yields(&c.body)),
+        S::Raise(x, c) => oe(x) || oe(c),
+        S::Try { body, handlers, orelse, finalbody, .. } => body_yields(body)
+            || handlers.iter().any(|h| oe(&h.typ) || body_yields(&h.body)) || body_yields(orelse) || body_yields(finalbody),
+        S::Assert(t, m) => e(t) || oe(m),
+        S::Expr(x) => e(x),
+        S::Import(_) | S::ImportFrom(..) | S::Global(_) | S::Nonlocal(_) | S::Pass | S::Break | S::Continue => false,
+    }
+}
+
+fn tp_yields(v: &[TypeParam]) -> bool {
+    v.iter().any(|t| matches!(&t.k, TPK::TypeVar(Some(b)) if expr_yields(b)) || t.default.as_ref().is_some_and(expr_yields))
+}
+
+fn pat_yields(p: &Pattern) -> bool {
+    match &p.k {
+        P::Value(x) => expr_yields(x),
+        P::Singleton(_) | P::Star(_) => false,
+        P::Sequence(v) | P::Or(v) => v.iter().any(pat_yields),
+        P::Mapping(k, v, _) => k.iter().any(expr_yields) || v.iter().any(pat_yields),
+        P::Class(c, ps, _, kp) => expr_yields(c) || ps.iter().any(pat_yields) || kp.iter().any(pat_yields),
+        P::As(pp, _) => pp.as_ref().is_some_and(|x| pat_yields(x)),
+    }
+}
+
+fn comps_yield(g: &[Comp]) -> bool {
+    g.iter().any(|c| expr_yields(&c.target) || expr_yields(&c.iter) || c.ifs.iter().any(expr_yields))
+}
+
+fn expr_yields(x: &Expr) -> bool {
+    let e = |x: &Expr| expr_yields(x);
+    let be = |x: &Option<Box<Expr>>| x.as_ref().is_some_and(|y| expr_yields(y));
+    match &x.k {
+        E::Yield(_) | E::YieldFrom(_) => true,
+        E::Lambda(..) => false,
+        E::BoolOp(_, v) | E::Set(v) | E::JoinedStr(v) | E::List(v, _) | E::Tuple(v, _) => v.iter().any(e),
+        E::NamedExpr(p, q) | E::BinOp(p, _, q) => e(p) || e(q),
+        E::UnaryOp(_, v) | E::Await(v) | E::Attribute(v, _, _) | E::Starred(v, _) => e(v),
+        E::IfExp(p, q, r) => e(p) || e(q) || e(r),
+        E::Dict(k, v) => k.iter().any(|k| k.as_ref().is_some_and(expr_yields)) || v.iter().any(e),
+        E::ListComp(p, g) | E::SetComp(p, g) | E::GeneratorExp(p, g) => e(p) || comps_yield(g),
+        E::DictComp(p, q, g) => e(p) || e(q) || comps_yield(g),
+        E::Compare(l, _, c) => e(l) || c.iter().any(e),
+        E::Call(f, args, kws) => e(f) || args.iter().any(e) || kws.iter().any(|k| e(&k.value)),
+        E::FormattedValue(v, _, sp) => e(v) || be(sp),
+        E::Constant(_) | E::Name(..) => false,
+        E::Subscript(v, s, _) => e(v) || e(s),
+        E::Slice(p, q, r) => be(p) || be(q) || be(r),
+    }
+}
+
 /// Interp.invoke: a local function run with its arguments
 fn invoke<'py>(a: &A<'_, 'py>, fnc: &B<'py>, args: &B<'py>, kw: &B<'py>, ph: &B<'py>, self_val: Option<&B<'py>>, force: bool) -> R<B<'py>> {
     let py = a.py;
@@ -2055,8 +2321,19 @@ fn invoke<'py>(a: &A<'_, 'py>, fnc: &B<'py>, args: &B<'py>, kw: &B<'py>, ph: &B<
         return a.hand(intern!(py, "invoke"), vec![fnc.clone(), args.clone(), kw.clone(), ph.clone(), sv,
                                                   force.into_pyobject(py)?.to_owned().into_any()]);
     }
-    let _f = a.fr();
     let node = fnc.getattr(intern!(py, "node"))?;
+    let fnode = a.fn_node(&node)?;
+    let (tp, an) = match &fnode {
+        FnNode::Def(s, f) => (s.t, &f.args),
+        FnNode::Lambda(x, args, _) => (x.t, *args),
+        FnNode::Other => {
+            // a function of a tree ast.parse made: python.py's invoke, where the walk is
+            let sv = self_val.cloned().unwrap_or_else(|| a.none());
+            return a.pym(intern!(py, "invoke"), vec![fnc.clone(), args.clone(), kw.clone(), ph.clone(), sv,
+                                                     force.into_pyobject(py)?.to_owned().into_any()]);
+        }
+    };
+    let _f = a.fr();
     let sh = &a.sh;
     let limit = if a.in_auto(ph) { a.max_depth } else { 2 };
     let argv = items_of(args)?;
@@ -2100,11 +2377,10 @@ fn invoke<'py>(a: &A<'_, 'py>, fnc: &B<'py>, args: &B<'py>, kw: &B<'py>, ph: &B<
     let scope = a.scope(&fscope, &self_val.cloned().unwrap_or_else(|| a.none()), &fnc.getattr(intern!(py, "cls"))?)?;
     let vars = a.svars(&scope)?;
     vars.set_item("#returns", PyList::empty(py))?;
-    let an = node.getattr(intern!(py, "args"))?;
-    let allp = items_of(&an.getattr(intern!(py, "posonlyargs"))?.add(an.getattr(intern!(py, "args"))?)?)?;
+    let allp: Vec<&'py Arg> = an.posonly.iter().chain(an.args.iter()).collect();
     let mut params: Vec<B> = Vec::new();
     for p in &allp {
-        params.push(p.getattr(intern!(py, "arg"))?);
+        params.push(a.nm(tp, &p.name)?);
     }
     let mut pstart = 0;
     if let Some(sv) = self_val {
@@ -2116,14 +2392,16 @@ fn invoke<'py>(a: &A<'_, 'py>, fnc: &B<'py>, args: &B<'py>, kw: &B<'py>, ph: &B<
     let params = &params[pstart..];
     let same = interp.is(&a.it);
     // interp.ev(...) of the function's own interpreter (another file's: through its method)
-    let iev = |n: &B<'py>, s: &B<'py>| -> R<B<'py>> {
+    let iev = |n: &'py Expr, s: &B<'py>| -> R<B<'py>> {
+        let x = N { t: tp, n };
         if same {
-            ev(a, n, s, ph)
+            ev(a, x, s, ph)
         } else {
-            a.callout(|| interp.call_method1(intern!(py, "ev"), (n, s, ph)))
+            let o = a.obe(x)?;
+            a.callout(|| interp.call_method1(intern!(py, "ev"), (o, s, ph)))
         }
     };
-    let defaults = items_of(&an.getattr(intern!(py, "defaults"))?)?;
+    let defaults = &an.defaults;
     let nd = defaults.len();
     for (i, p) in params.iter().enumerate() {
         if i < argv.len() {
@@ -2132,13 +2410,8 @@ fn invoke<'py>(a: &A<'_, 'py>, fnc: &B<'py>, args: &B<'py>, kw: &B<'py>, ph: &B<
             vars.set_item(p, v)?;
         } else {
             let j = allp.len() as isize - nd as isize;
-            let mut idx = None;
-            for (q, x) in allp.iter().enumerate() {
-                if x.getattr(intern!(py, "arg"))?.eq(p)? {
-                    idx = Some(q as isize);
-                    break;
-                }
-            }
+            let ps = as_str(p).unwrap_or("");
+            let idx = allp.iter().position(|x| x.name == ps).map(|q| q as isize);
             let idx = idx.ok_or_else(|| PyErr::new::<pyo3::exceptions::PyStopIteration, _>(""))?;
             if idx >= j && nd > 0 {
                 let v = iev(&defaults[(idx - j) as usize], &fscope)?;
@@ -2149,29 +2422,23 @@ fn invoke<'py>(a: &A<'_, 'py>, fnc: &B<'py>, args: &B<'py>, kw: &B<'py>, ph: &B<
             }
         }
     }
-    let vararg = an.getattr(intern!(py, "vararg"))?;
-    if vararg.is_truthy()? {
+    if let Some(va) = &an.vararg {
         let rest: Vec<B> = argv.iter().skip(params.len()).cloned().collect();
         let tags = a.t_of(rest.iter())?;
-        vars.set_item(vararg.getattr(intern!(py, "arg"))?, a.vt(&PyTuple::new(py, &rest)?.into_any(), &tags)?)?;
+        vars.set_item(a.nm(tp, &va.name)?, a.vt(&PyTuple::new(py, &rest)?.into_any(), &tags)?)?;
     }
-    let kwonly = items_of(&an.getattr(intern!(py, "kwonlyargs"))?)?;
-    let kwdef = an.getattr(intern!(py, "kw_defaults"))?;
-    for (i, p) in kwonly.iter().enumerate() {
-        let pa = p.getattr(intern!(py, "arg"))?;
+    for (i, p) in an.kwonly.iter().enumerate() {
+        let pa = a.nm(tp, &p.name)?;
         if let Some(v) = kwd.get_item(&pa)? {
             vars.set_item(&pa, v)?;
         } else {
-            let dflt = kwdef.get_item(i)?;
-            if !dflt.is_none() {
-                vars.set_item(&pa, iev(&dflt, &fscope)?)?;
-            } else {
-                vars.set_item(&pa, a.unknown()?)?;
+            match an.kw_defaults.get(i).ok_or_else(|| PyIndexError::new_err("list index out of range"))? {
+                Some(d) => vars.set_item(&pa, iev(d, &fscope)?)?,
+                None => vars.set_item(&pa, a.unknown()?)?,
             }
         }
     }
-    let kwarg = an.getattr(intern!(py, "kwarg"))?;
-    if kwarg.is_truthy()? {
+    if let Some(kwa) = &an.kwarg {
         let pl = PyList::new(py, params)?;
         let extra = PyDict::new(py);
         for (k, v) in kwd.iter() {
@@ -2181,19 +2448,22 @@ fn invoke<'py>(a: &A<'_, 'py>, fnc: &B<'py>, args: &B<'py>, kw: &B<'py>, ph: &B<
         }
         let ev_: Vec<B> = extra.values().iter().collect();
         let tags = a.t_of(ev_.iter())?;
-        vars.set_item(kwarg.getattr(intern!(py, "arg"))?, a.vt(&extra.into_any(), &tags)?)?;
+        vars.set_item(a.nm(tp, &kwa.name)?, a.vt(&extra.into_any(), &tags)?)?;
     }
     sh.setattr(intern!(py, "call_depth"), sh.getattr(intern!(py, "call_depth"))?.add(1)?)?;
     let run = (|| -> R<B<'py>> {
-        if a.kind(&node) == Some(K::Lambda) {
-            return iev(&node.getattr(intern!(py, "body"))?, &scope);
-        }
+        let (st, f) = match &fnode {
+            FnNode::Lambda(_, _, body) => return iev(body, &scope),
+            FnNode::Def(st, f) => (*st, *f),
+            FnNode::Other => unreachable!(),
+        };
         let mut ret: Option<B> = None;
-        let body = node.getattr(intern!(py, "body"))?;
+        let body = Bd::S(tp, &f.body);
         let r = if same {
             block(a, &body, &scope, ph, true)
         } else {
-            a.callout(|| interp.call_method1(intern!(py, "block"), (&body, &scope, ph, true))).map(|_| ())
+            let l = a.bd_obj(&body)?;
+            a.callout(|| interp.call_method1(intern!(py, "block"), (&l, &scope, ph, true))).map(|_| ())
         };
         match r {
             Ok(()) => {}
@@ -2206,7 +2476,8 @@ fn invoke<'py>(a: &A<'_, 'py>, fnc: &B<'py>, args: &B<'py>, kw: &B<'py>, ph: &B<
             ret = Some(match ret { None => r, Some(x) => a.merge(&x, &r)? });
         }
         let mut ret = match ret { Some(r) => r, None => a.vnone()? };
-        if a.may_yield(&interp, &node)? && g!(a, is_generator).call1((&node,))?.is_truthy()? {
+        let (l0, _, l1, _) = tp.get().pos((st.n.s, st.n.e));
+        if a.may_yield(&interp, l0 as i64, l1 as i64)? && body_yields(&f.body) {
             let c = a.c(&ret)?;
             if !(!a.is_noval(&c) && c.is_instance_of::<PyList>()) {
                 ret = a.nov(&a.tags(&ret)?)?;
@@ -2227,44 +2498,53 @@ fn invoke<'py>(a: &A<'_, 'py>, fnc: &B<'py>, args: &B<'py>, kw: &B<'py>, ph: &B<
 
 
 /// Interp.binop_chain: left-deep chains of + iteratively
-fn binop_chain<'py>(a: &A<'_, 'py>, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
+fn binop_chain<'py>(a: &A<'_, 'py>, x: Ex<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
     if a.deep() {
-        return a.hand(intern!(a.py, "binop_chain"), vec![node.clone(), sc.clone(), ph.clone()]);
+        return a.hand(intern!(a.py, "binop_chain"), vec![a.obe(x)?, sc.clone(), ph.clone()]);
     }
     let _f = a.fr();
-    let py = a.py;
-    let mut chain: Vec<B> = Vec::new();
-    let mut cur = node.clone();
-    while a.kind(&cur) == Some(K::BinOp) && a.kind(&cur.getattr(intern!(py, "op"))?) == Some(K::Add) && chain.len() < 100000 {
-        chain.push(cur.getattr(intern!(py, "right"))?);
-        cur = cur.getattr(intern!(py, "left"))?;
+    let mut chain: Vec<&'py Expr> = Vec::new();
+    let mut cur: &'py Expr = x.n;
+    while let E::BinOp(l, Op::Add, r) = &cur.k {
+        if chain.len() >= 100000 {
+            break;
+        }
+        chain.push(r);
+        cur = l;
     }
-    if !chain.is_empty() && a.kind(&node.getattr(intern!(py, "op"))?) == Some(K::Add) {
-        let mut acc = ev(a, &cur, sc, ph)?;
-        let add = g!(a, add_op).clone();
+    let (left, op, right) = match &x.n.k {
+        E::BinOp(l, o, r) => (l, *o, r),
+        _ => return Err(PyAttributeError::new_err("left")),
+    };
+    if !chain.is_empty() && op == Op::Add {
+        let mut acc = ev(a, x.at(cur), sc, ph)?;
         for right in chain.iter().rev() {
-            let r = ev(a, right, sc, ph)?;
-            acc = binop(a, &add, &acc, &r)?;
+            let r = ev(a, x.at(*right), sc, ph)?;
+            acc = binop(a, Op::Add, &acc, &r)?;
         }
         return Ok(acc);
     }
-    let l = ev(a, &node.getattr(intern!(py, "left"))?, sc, ph)?;
-    let r = ev(a, &node.getattr(intern!(py, "right"))?, sc, ph)?;
-    binop(a, &node.getattr(intern!(py, "op"))?, &l, &r)
+    let l = ev(a, x.at(left), sc, ph)?;
+    let r = ev(a, x.at(right), sc, ph)?;
+    binop(a, op, &l, &r)
 }
 
 /// Interp.comp: comprehensions over known items
-fn comp<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
+fn comp<'py>(a: &A<'_, 'py>, x: Ex<'py>, sc: &B<'py>, ph: &B<'py>) -> R<B<'py>> {
     if a.deep() {
-        return a.hand(intern!(a.py, "comp"), vec![node.clone(), sc.clone(), ph.clone()]);
+        return a.hand(intern!(a.py, "comp"), vec![a.obe(x)?, sc.clone(), ph.clone()]);
     }
     let _f = a.fr();
     let py = a.py;
     let mut st = CompState { results: Vec::new(), keys: Vec::new(), complete: true };
     let inner = a.scope(sc, &a.sget(sc, 3, intern!(py, "self_val"))?, &a.sget(sc, 4, intern!(py, "cls"))?)?;
     inner.setattr(intern!(py, "globs"), PySet::empty(py)?)?;
-    let gens = items_of(&node.getattr(intern!(py, "generators"))?)?;
-    comp_rec(a, k, node, &gens, 0, &inner, ph, &mut st)?;
+    let (gens, is_dict): (&'py [Comp], bool) = match &x.n.k {
+        E::ListComp(_, g) | E::SetComp(_, g) | E::GeneratorExp(_, g) => (g, false),
+        E::DictComp(_, _, g) => (g, true),
+        _ => return a.unknown(),
+    };
+    comp_rec(a, x, gens, 0, &inner, ph, &mut st)?;
     let tags = a.t_of(st.results.iter())?.bitor(a.t_of(st.keys.iter())?)?;
     if !st.complete {
         let mut out = a.nov(&tags)?;
@@ -2277,7 +2557,7 @@ fn comp<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R
         }
         return a.nov(&tags);
     }
-    if k == K::DictComp {
+    if is_dict {
         let d = PyDict::new(py);
         for (kv, v) in st.keys.iter().zip(st.results.iter()) {
             let kc = a.conc(kv)?;
@@ -2298,23 +2578,27 @@ struct CompState<'py> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn comp_rec<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, gens: &[B<'py>], i: usize, inner: &B<'py>, ph: &B<'py>, st: &mut CompState<'py>) -> R<()> {
+fn comp_rec<'py>(a: &A<'_, 'py>, x: Ex<'py>, gens: &'py [Comp], i: usize, inner: &B<'py>, ph: &B<'py>, st: &mut CompState<'py>) -> R<()> {
     let _f = a.fr();
-    let py = a.py;
     if i == gens.len() {
-        if k == K::DictComp {
-            st.keys.push(ev(a, &node.getattr(intern!(py, "key"))?, inner, ph)?);
-            st.results.push(ev(a, &node.getattr(intern!(py, "value"))?, inner, ph)?);
-        } else {
-            st.results.push(ev(a, &node.getattr(intern!(py, "elt"))?, inner, ph)?);
+        match &x.n.k {
+            E::DictComp(k, v, _) => {
+                st.keys.push(ev(a, x.at(k), inner, ph)?);
+                st.results.push(ev(a, x.at(v), inner, ph)?);
+            }
+            E::ListComp(e, _) | E::SetComp(e, _) | E::GeneratorExp(e, _) => {
+                st.results.push(ev(a, x.at(e), inner, ph)?);
+            }
+            _ => {}
         }
         return Ok(());
     }
+    let py = a.py;
     let g = &gens[i];
-    let it = ev(a, &g.getattr(intern!(py, "iter"))?, inner, ph)?;
+    let it = ev(a, x.at(&g.iter), inner, ph)?;
     let items = iter_items(a, &it)?;
-    let target = g.getattr(intern!(py, "target"))?;
-    let ifs = items_of(&g.getattr(intern!(py, "ifs"))?)?;
+    let target = x.at(&g.target);
+    let ifs = &g.ifs;
     let items = match items {
         Some(l) if a.iters.get() + l.len() as i64 <= a.max_iter => l,
         _ => {
@@ -2323,11 +2607,11 @@ fn comp_rec<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, gens: &[B<'py>], i: usize,
             if a.m(&it, intern!(py, "environ"))?.is_truthy()? && !ifs.is_empty() {
                 elem = a.nov(g!(a, fs_secret_env))?;
             }
-            assign(a, &target, &elem, inner, ph)?;
-            for cond in &ifs {
-                ev(a, cond, inner, ph)?;
+            assign(a, target, &elem, inner, ph)?;
+            for cond in ifs {
+                ev(a, x.at(cond), inner, ph)?;
             }
-            return comp_rec(a, k, node, gens, i + 1, inner, ph, st);
+            return comp_rec(a, x, gens, i + 1, inner, ph, st);
         }
     };
     let start = a.steps.get();
@@ -2339,10 +2623,10 @@ fn comp_rec<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, gens: &[B<'py>], i: usize,
         }
         a.iters.set(a.iters.get() + 1);
         a.tick()?;
-        assign(a, &target, &item, inner, ph)?;
+        assign(a, target, &item, inner, ph)?;
         let mut keep = true;
-        for cond in &ifs {
-            let c = a.conc(&ev(a, cond, inner, ph)?)?;
+        for cond in ifs {
+            let c = a.conc(&ev(a, x.at(cond), inner, ph)?)?;
             if a.is_noval(&c) {
                 st.complete = false;
             } else if !c.is_truthy()? {
@@ -2350,7 +2634,7 @@ fn comp_rec<'py>(a: &A<'_, 'py>, k: K, node: &B<'py>, gens: &[B<'py>], i: usize,
             }
         }
         if keep {
-            comp_rec(a, k, node, gens, i + 1, inner, ph, st)?;
+            comp_rec(a, x, gens, i + 1, inner, ph, st)?;
         }
     }
     Ok(())

@@ -95,9 +95,9 @@ pub(crate) fn load_module<'py>(a: &A<'_, 'py>, name: &B<'py>, ph: &B<'py>) -> R<
 }
 
 /// Interp.imp_downloaded (python.py's: it reads the downloaded folders)
-fn imp_downloaded<'py>(a: &A<'_, 'py>, name: &B<'py>, ph: &B<'py>, node: &B<'py>) -> R<()> {
+fn imp_downloaded<'py>(a: &A<'_, 'py>, name: &B<'py>, ph: &B<'py>, node: &PN<'py>) -> R<()> {
     if name.is_truthy()? && a.sh.getattr(intern!(a.py, "file_tags"))?.is_truthy()? {
-        a.pym(intern!(a.py, "imp_downloaded"), vec![name.clone(), ph.clone(), node.clone()])?;
+        a.pym(intern!(a.py, "imp_downloaded"), vec![name.clone(), ph.clone(), a.pn(node)?])?;
     }
     Ok(())
 }
@@ -112,24 +112,44 @@ fn mod_vars<'py>(a: &A<'_, 'py>, mv: &B<'py>) -> R<Option<Bound<'py, PyDict>>> {
     Ok(Some(a.svars(&g)?))
 }
 
+/// an import statement handed over from Python (python.py's when it is not of a tree)
+pub(crate) fn imp_obj<'py>(a: &A<'_, 'py>, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
+    match a.res(st)? {
+        Some((t, NP::S(s))) if matches!(s.k, S::Import(_) | S::ImportFrom(..)) => imp(a, N { t, n: s }, sc, ph),
+        _ => a.hand_or_pym(intern!(a.py, "imp"), vec![st.clone(), sc.clone(), ph.clone()]).map(|_| ()),
+    }
+}
+
+/// a name of an import as a str, None as None
+fn ostr<'py>(a: &A<'_, 'py>, t: Tp<'py>, s: &Option<String>) -> R<B<'py>> {
+    Ok(match s { Some(s) => a.nm(t, s)?.into_any(), None => a.none() })
+}
+
 /// Interp.imp(st, sc, ph)
-pub(crate) fn imp<'py>(a: &A<'_, 'py>, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
+pub(crate) fn imp<'py>(a: &A<'_, 'py>, st: St<'py>, sc: &B<'py>, ph: &B<'py>) -> R<()> {
     let py = a.py;
     if a.deep() {
-        return a.hand_or_pym(intern!(py, "imp"), vec![st.clone(), sc.clone(), ph.clone()]).map(|_| ());
+        return a.hand_or_pym(intern!(py, "imp"), vec![a.obs(st)?, sc.clone(), ph.clone()]).map(|_| ());
     }
     let _f = a.fr();
-    let names = items_of(&st.getattr(intern!(py, "names"))?)?;
+    let t = st.t;
+    let node = PN::S(st);
+    let (names, from) = match &st.n.k {
+        S::Import(v) => (v, None),
+        S::ImportFrom(m, v, l) => (v, Some((m, *l))),
+        _ => return Ok(()),
+    };
     let modules = ctx_attr(a, intern!(py, "modules"))?;
     let mref = a.pstr("#mod");
-    if a.kind(st) == Some(K::Import) {
-        for al in &names {
-            let an = al.getattr(intern!(py, "name"))?;
-            let asname = al.getattr(intern!(py, "asname"))?;
-            let local = local_module(a, &an)?;
-            if local.is_none() {
-                imp_downloaded(a, &an, ph, st)?;
-            }
+    let (m0, level) = match from {
+        None => {
+            for al in names {
+                let an = a.nm(t, &al.name)?.into_any();
+                let asname = ostr(a, t, &al.asname)?;
+                let local = local_module(a, &an)?;
+                if local.is_none() {
+                    imp_downloaded(a, &an, ph, &node)?;
+                }
             let ans = an.str()?.to_string();
             let top = PyString::new(py, top_of(&ans)).into_any();
             if let Some(local) = local {
@@ -151,10 +171,11 @@ pub(crate) fn imp<'py>(a: &A<'_, 'py>, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) ->
             }
         }
         return Ok(());
-    }
-    let m0 = st.getattr(intern!(py, "module"))?;
-    let mut m = if m0.is_truthy()? { m0.str()?.to_string() } else { String::new() };
-    let level: i64 = st.getattr(intern!(py, "level"))?.extract::<Option<i64>>()?.unwrap_or(0);
+        }
+        Some(x) => x,
+    };
+    let mut m = m0.clone().unwrap_or_default();
+    let level = level as i64;
     if level != 0 {
         let pkg = a.d.get_item(intern!(py, "pkg"))?.map(|p| p.str().map(|s| s.to_string())).transpose()?.unwrap_or_default();
         let base: Vec<&str> = if !pkg.is_empty() { pkg.split('.').collect() } else { Vec::new() };
@@ -193,12 +214,12 @@ pub(crate) fn imp<'py>(a: &A<'_, 'py>, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) ->
             any
         };
         if near {
-            imp_downloaded(a, &mod_, ph, st)?;
+            imp_downloaded(a, &mod_, ph, &node)?;
         }
     }
-    for al in &names {
-        let an = al.getattr(intern!(py, "name"))?;
-        let ans = an.str()?.to_string();
+    for al in names {
+        let an = a.nm(t, &al.name)?.into_any();
+        let ans = al.name.clone();
         if ans == "*" {
             if let Some(local) = &local {
                 let mv = load_module(a, local, ph)?;
@@ -218,7 +239,7 @@ pub(crate) fn imp<'py>(a: &A<'_, 'py>, st: &B<'py>, sc: &B<'py>, ph: &B<'py>) ->
             }
             continue;
         }
-        let asname = al.getattr(intern!(py, "asname"))?;
+        let asname = ostr(a, t, &al.asname)?;
         let nm = if asname.is_truthy()? { asname } else { an.clone() };
         let sub = PyString::new(py, &if !m.is_empty() { format!("{m}.{ans}") } else { ans.clone() }).into_any();
         let sub_local = if local.is_some() || level != 0 { local_module(a, &sub)? } else { None };
@@ -259,7 +280,11 @@ pub(crate) fn run_module<'py>(a: &A<'_, 'py>, tree: &B<'py>, env: &B<'py>, defer
         }
     }
     let phase = a.d.get_item(intern!(py, "phase"))?.ok_or_else(|| PyAttributeError::new_err("phase"))?;
-    block(a, &tree.getattr(intern!(py, "body"))?, &glob, &phase, true)?;
+    let body = match a.res(tree)? {
+        Some((t, NP::Mod)) => Bd::S(t, &t.get().body),
+        _ => Bd::Py(tree.getattr(intern!(py, "body"))?),
+    };
+    block(a, &body, &glob, &phase, true)?;
     if defer {
         ctx_attr(a, intern!(py, "py_pending"))?.call_method1(intern!(py, "append"), (&a.it,))?;
         Ok(())
@@ -288,8 +313,8 @@ fn any_in(l: &B<'_>, a0: i64, b0: i64) -> R<bool> {
     Ok(false)
 }
 
-/// Interp.relevant(node): the lines are found by python.py once per file, the lookup is here
-fn relevant<'py>(a: &A<'_, 'py>, node: &B<'py>) -> R<bool> {
+/// lineno and end_lineno of a node object (0 when it has none)
+fn lines_of<'py>(a: &A<'_, 'py>, node: &B<'py>) -> R<(i64, i64)> {
     let py = a.py;
     let gi = |n: &Bound<'py, PyString>| -> R<i64> {
         match node.getattr(n) {
@@ -298,7 +323,13 @@ fn relevant<'py>(a: &A<'_, 'py>, node: &B<'py>) -> R<bool> {
             Err(e) => Err(e),
         }
     };
-    let (a0, b0) = (gi(intern!(py, "lineno"))?, gi(intern!(py, "end_lineno"))?);
+    Ok((gi(intern!(py, "lineno"))?, gi(intern!(py, "end_lineno"))?))
+}
+
+/// Interp.relevant(node) of a function on lines a0..=b0: the lines are found by python.py once per file, the lookup
+/// is here
+fn relevant<'py>(a: &A<'_, 'py>, node: &B<'py>, a0: i64, b0: i64) -> R<bool> {
+    let py = a.py;
     if a0 == 0 || b0 == 0 {
         return Ok(true);
     }
@@ -319,18 +350,40 @@ fn relevant<'py>(a: &A<'_, 'py>, node: &B<'py>) -> R<bool> {
     }
 }
 
-fn is_static<'py>(a: &A<'_, 'py>, fnode: &B<'py>) -> R<bool> {
-    for d in items_of(&fnode.getattr(intern!(a.py, "decorator_list"))?)? {
-        if a.kind(&d) == Some(K::Name) && eqs(&d.getattr(intern!(a.py, "id"))?, "staticmethod") {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// what leftovers and run_handed read of a function's node: its lines, its parameters before *, staticmethod
+struct FnInfo {
+    lines: (i64, i64),
+    n_params: i64,
+    is_static: bool,
 }
 
-fn n_params<'py>(a: &A<'_, 'py>, fnode: &B<'py>) -> R<i64> {
-    let args = fnode.getattr(intern!(a.py, "args"))?;
-    Ok((args.getattr(intern!(a.py, "posonlyargs"))?.len()? + args.getattr(intern!(a.py, "args"))?.len()?) as i64)
+fn fn_info<'py>(a: &A<'_, 'py>, fnode: &B<'py>) -> R<FnInfo> {
+    let py = a.py;
+    let of_args = |x: &Args| (x.posonly.len() + x.args.len()) as i64;
+    match a.fn_node(fnode)? {
+        FnNode::Def(st, f) => {
+            let (l0, _, l1, _) = st.t.get().pos((st.n.s, st.n.e));
+            let is_static = f.decorators.iter().any(|d| matches!(&d.k, E::Name(id, _) if id == "staticmethod"));
+            Ok(FnInfo { lines: (l0 as i64, l1 as i64), n_params: of_args(&f.args), is_static })
+        }
+        FnNode::Lambda(x, args, _) => {
+            // python.py reads decorator_list of the node: a lambda has none (AttributeError)
+            let (l0, _, l1, _) = x.t.get().pos((x.n.s, x.n.e));
+            Ok(FnInfo { lines: (l0 as i64, l1 as i64), n_params: of_args(args), is_static: false })
+        }
+        FnNode::Other => {
+            let args = fnode.getattr(intern!(py, "args"))?;
+            let n = (args.getattr(intern!(py, "posonlyargs"))?.len()? + args.getattr(intern!(py, "args"))?.len()?) as i64;
+            let mut is_static = false;
+            for d in items_of(&fnode.getattr(intern!(py, "decorator_list"))?)? {
+                if eqs(&d.get_type().name()?.into_any(), "Name") && eqs(&d.getattr(intern!(py, "id"))?, "staticmethod") {
+                    is_static = true;
+                    break;
+                }
+            }
+            Ok(FnInfo { lines: lines_of(a, fnode)?, n_params: n, is_static })
+        }
+    }
 }
 
 fn unknowns<'py>(a: &A<'_, 'py>, n: i64) -> R<B<'py>> {
@@ -364,12 +417,13 @@ pub(crate) fn leftovers<'py>(a: &A<'_, 'py>) -> R<()> {
         if entered.contains(fnode.as_ptr() as usize)? {
             continue;
         }
-        if call && !relevant(a, &fnode)? {
+        let info = fn_info(a, &fnode)?;
+        if call && !relevant(a, &fnode, info.lines.0, info.lines.1)? {
             continue;
         }
-        let n = n_params(a, &fnode)?;
+        let n = info.n_params;
         let cls = fnc.getattr(intern!(py, "cls"))?;
-        let sv = if !cls.is_none() && !is_static(a, &fnode)? {
+        let sv = if !cls.is_none() && !info.is_static {
             Some(a.vref(&a.pstr("#inst"), &[(intern!(py, "cls"), cls)])?)
         } else {
             None
@@ -397,11 +451,12 @@ pub(crate) fn run_handed<'py>(a: &A<'_, 'py>, fv: &B<'py>, ph: &B<'py>) -> R<()>
         return Ok(());
     }
     let fnode = fnc.getattr(intern!(py, "node"))?;
-    let n = n_params(a, &fnode)?;
+    let info = fn_info(a, &fnode)?;
+    let n = info.n_params;
     let mut sv = a.m(fv, intern!(py, "bound"))?;
     if sv.is_none() {
         let cls = fnc.getattr(intern!(py, "cls"))?;
-        if !cls.is_none() && !is_static(a, &fnode)? {
+        if !cls.is_none() && !info.is_static {
             sv = a.vref(&a.pstr("#inst"), &[(intern!(py, "cls"), cls)])?;
         }
     }
@@ -416,28 +471,20 @@ pub(crate) fn run_handed<'py>(a: &A<'_, 'py>, fv: &B<'py>, ph: &B<'py>) -> R<()>
 }
 
 /// strs(n) of argv_names_other_command: the literal strings of a constant or a display of constants
-fn lit_strs<'py>(a: &A<'_, 'py>, n: &B<'py>) -> R<Option<Vec<B<'py>>>> {
+fn lit_strs<'py>(a: &A<'_, 'py>, n: Ex<'py>) -> R<Option<Vec<B<'py>>>> {
     let py = a.py;
-    match a.kind(n) {
-        Some(K::Constant) => {
-            let v = n.getattr(intern!(py, "value"))?;
-            Ok(if v.is_instance_of::<PyString>() { Some(vec![v]) } else { None })
-        }
-        Some(K::List | K::Tuple | K::Set) => {
-            let elts = items_of(&n.getattr(intern!(py, "elts"))?)?;
+    match &n.n.k {
+        E::Constant(c) => Ok(if const_str(c).is_some() { Some(vec![n.t.get().konst(py, c)?]) } else { None }),
+        E::List(elts, _) | E::Tuple(elts, _) | E::Set(elts) => {
             if elts.is_empty() {
                 return Ok(None);
             }
             let mut out = Vec::new();
-            for e in &elts {
-                if a.kind(e) != Some(K::Constant) {
-                    return Ok(None);
+            for e in elts {
+                match &e.k {
+                    E::Constant(c) if const_str(c).is_some() => out.push(n.t.get().konst(py, c)?),
+                    _ => return Ok(None),
                 }
-                let v = e.getattr(intern!(py, "value"))?;
-                if !v.is_instance_of::<PyString>() {
-                    return Ok(None);
-                }
-                out.push(v);
             }
             Ok(Some(out))
         }
@@ -446,72 +493,79 @@ fn lit_strs<'py>(a: &A<'_, 'py>, n: &B<'py>) -> R<Option<Vec<B<'py>>>> {
 }
 
 /// argv(n, sub_only) of argv_names_other_command: n (or the value n subscripts) is sys.argv
-fn is_argv<'py>(a: &A<'_, 'py>, n: &B<'py>, sc: &B<'py>, sub_only: bool) -> R<bool> {
+fn is_argv<'py>(a: &A<'_, 'py>, n: Ex<'py>, sc: &B<'py>, sub_only: bool) -> R<bool> {
     let _f = a.fr();
-    let py = a.py;
-    let mut n = n.clone();
-    if a.kind(&n) == Some(K::Subscript) {
-        n = n.getattr(intern!(py, "value"))?;
+    let mut n = n;
+    if let E::Subscript(v, _, _) = &n.n.k {
+        n = n.at(v);
     } else if sub_only {
         return Ok(false);
     }
-    if a.kind(&n) == Some(K::Attribute) && eqs(&n.getattr(intern!(py, "attr"))?, "argv") {
-        let v = n.getattr(intern!(py, "value"))?;
-        if a.kind(&v) == Some(K::Name) {
-            let r = name(a, &v.getattr(intern!(py, "id"))?, sc)?;
-            return Ok(eqs(&a.canon(&a.rf(&r)?)?, "sys"));
+    if let E::Attribute(v, at, _) = &n.n.k {
+        if at == "argv" {
+            if let E::Name(id, _) = &v.k {
+                let r = name(a, &a.nm(n.t, id)?, sc)?;
+                return Ok(eqs(&a.canon(&a.rf(&r)?)?, "sys"));
+            }
         }
     }
-    if a.kind(&n) == Some(K::Name) {
-        let r = name(a, &n.getattr(intern!(py, "id"))?, sc)?;
+    if let E::Name(id, _) = &n.n.k {
+        let r = name(a, &a.nm(n.t, id)?, sc)?;
         return Ok(eqs(&a.canon(&a.rf(&r)?)?, "sys.argv"));
     }
     Ok(false)
 }
 
+/// argv_names_other_command(t, sc) handed over from Python (python.py's when t is not of a tree)
+pub(crate) fn argv_obj<'py>(a: &A<'_, 'py>, t: &B<'py>, sc: &B<'py>) -> R<bool> {
+    match a.res(t)? {
+        Some((tp, NP::E(x))) => argv_other(a, N { t: tp, n: x }, sc),
+        _ => a.hand_or_pym(intern!(a.py, "argv_names_other_command"), vec![t.clone(), sc.clone()])?.is_truthy(),
+    }
+}
+
 /// Interp.argv_names_other_command(t, sc)
-pub(crate) fn argv_other<'py>(a: &A<'_, 'py>, t: &B<'py>, sc: &B<'py>) -> R<bool> {
+pub(crate) fn argv_other<'py>(a: &A<'_, 'py>, t: Ex<'py>, sc: &B<'py>) -> R<bool> {
     let py = a.py;
     if a.deep() {
-        return a.hand_or_pym(intern!(py, "argv_names_other_command"), vec![t.clone(), sc.clone()])?.is_truthy();
+        return a.hand_or_pym(intern!(py, "argv_names_other_command"), vec![a.obe(t)?, sc.clone()])?.is_truthy();
     }
     let _f = a.fr();
     let pip = ctx_attr(a, intern!(py, "pol"))?.getattr(intern!(py, "pip_commands"))?;
     if pip.is_none() || a.d.get_item(intern!(py, "argv_written"))?.map(|x| x.is_truthy()).transpose()?.unwrap_or(false) {
         return Ok(false);
     }
-    if a.kind(t) == Some(K::BoolOp) && a.kind(&t.getattr(intern!(py, "op"))?) == Some(K::And) {
-        for x in items_of(&t.getattr(intern!(py, "values"))?)? {
-            if argv_other(a, &x, sc)? {
+    if let E::BoolOp(true, values) = &t.n.k {
+        for x in values {
+            if argv_other(a, t.at(x), sc)? {
                 return Ok(true);
             }
         }
         return Ok(false);
     }
-    if a.kind(t) != Some(K::Compare) {
-        return Ok(false);
-    }
-    let ops = items_of(&t.getattr(intern!(py, "ops"))?)?;
+    let (left, ops, comps) = match &t.n.k {
+        E::Compare(l, o, c) => (t.at(&**l), o, c),
+        _ => return Ok(false),
+    };
     if ops.len() != 1 {
         return Ok(false);
     }
-    let left = t.getattr(intern!(py, "left"))?;
-    let right = t.getattr(intern!(py, "comparators"))?.get_item(0)?;
-    let lits = match a.kind(&ops[0]) {
-        Some(K::Eq) => {
-            if is_argv(a, &left, sc, false)? {
-                lit_strs(a, &right)?
-            } else if is_argv(a, &right, sc, false)? {
-                lit_strs(a, &left)?
+    let right = t.at(comps.first().ok_or_else(|| PyIndexError::new_err("list index out of range"))?);
+    let lits = match ops[0] {
+        Cmp::Eq => {
+            if is_argv(a, left, sc, false)? {
+                lit_strs(a, right)?
+            } else if is_argv(a, right, sc, false)? {
+                lit_strs(a, left)?
             } else {
                 None
             }
         }
-        Some(K::In) => {
-            if a.kind(&left) == Some(K::Constant) && is_argv(a, &right, sc, false)? {
-                lit_strs(a, &left)?
-            } else if is_argv(a, &left, sc, true)? {
-                lit_strs(a, &right)?
+        Cmp::In => {
+            if matches!(left.n.k, E::Constant(_)) && is_argv(a, right, sc, false)? {
+                lit_strs(a, left)?
+            } else if is_argv(a, left, sc, true)? {
+                lit_strs(a, right)?
             } else {
                 None
             }
