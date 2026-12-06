@@ -1277,3 +1277,149 @@ fn to_chars(t: &str, v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     let c = |b: usize| idx.partition_point(|&x| x < b);
     v.into_iter().map(|(a, b)| (c(a), c(b))).collect()
 }
+
+// ------------------------------------------------------------------------------------------ capability patterns
+
+/// One capability pattern, as Python's rx.search(line) on each line
+enum LinePat {
+    /// on Rx (with its multiline form when the pattern is line-safe: skips to the lines that can match)
+    Rx(Pat),
+    /// a pattern Rx declined (look-around with unbounded repeats): fancy-regex on each line, translated as Rx does,
+    /// after `pre` (the pattern without its look-arounds, re.MULTILINE) over the joined lines found where it can
+    /// start - a match in a line is one of `pre` there too, so no line is skipped that could match
+    Fancy { pre: Option<regex::Regex>, re: fancy_regex::Regex },
+}
+
+impl LinePat {
+    fn fancy(p: &str) -> Option<LinePat> {
+        let re = fancy_regex::Regex::new(&crate::translate(p, false)?).ok()?;
+        let pre = crate::translate(p, true).and_then(|t| regex::Regex::new(&format!("(?m){}", crate::rewrite_looks(&t, false))).ok());
+        Some(LinePat::Fancy { pre, re })
+    }
+
+    /// (line, byte start in the line) of each line it matches
+    fn lines(&self, lines: &Lines, out: &mut Vec<(usize, usize)>) -> R<()> {
+        let n = lines.n();
+        match self {
+            LinePat::Rx(p) => {
+                let rx = p.rx.get();
+                match &p.ml {
+                    Some(ml) => {
+                        let mut i = 0;
+                        while i < n {
+                            let Some((s, _)) = find(ml, &lines.j, lines.st[i])? else { break };
+                            let l = lines.line_of(s).max(i);
+                            if let Some((a, _)) = find(rx, lines.line(l), 0)? { out.push((l, a)); }
+                            i = l + 1;
+                        }
+                    }
+                    None => for l in 0..n {
+                        if let Some((a, _)) = find(rx, lines.line(l), 0)? { out.push((l, a)); }
+                    },
+                }
+            }
+            LinePat::Fancy { pre, re } => {
+                let mut i = 0;
+                while i < n {
+                    let (l, from) = match pre {
+                        Some(pre) => match pre.find_at(&lines.j, lines.st[i]) {
+                            None => break,
+                            Some(m) => { let l = lines.line_of(m.start()).max(i); (l, m.start().max(lines.st[l]) - lines.st[l]) }
+                        },
+                        None => (i, 0),
+                    };
+                    // the match can start no earlier than where `pre` does; fancy-regex reads the whole line (look-behind)
+                    let line = lines.line(l);
+                    match re.find_from_pos(line, from) {
+                        Ok(Some(m)) => out.push((l, m.start())),
+                        Ok(None) => {}
+                        Err(_) => return Err(()),
+                    }
+                    i = l + 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// package_caps._pattern_file: the lines of a file's code view (rule_engine.code_view, else its lines) that hold a
+/// capability, with the first matching pattern of each kind per line (rules/capabilities.json "code_patterns").
+/// Python reads the targets from the groups and adds the rest.
+#[pyclass(frozen, module = "aegis_native")]
+pub struct LinePatterns {
+    rs: Py<RuleSet>,
+    /// language -> its patterns in order: (kind, pattern); a language with a pattern neither engine takes is left out
+    langs: Vec<(String, Vec<(usize, LinePat)>)>,
+}
+
+impl LinePatterns {
+    fn hits(&self, rs: &RuleSet, pats: &[(usize, LinePat)], lang: &str, text: &str) -> R<Vec<(usize, usize, usize, String)>> {
+        let lines = match rs.view_of(lang) {
+            Some(v) => {
+                let ls = splitlines(text);
+                if ls.is_empty() { return Ok(Vec::new()); }
+                let j = rs.code_view(v, text, &ls);
+                let (mut st, mut en) = (vec![0usize], Vec::new());
+                for (i, b) in j.bytes().enumerate() {
+                    if b == b'\n' { en.push(i); st.push(i + 1); }
+                }
+                en.push(j.len());
+                Lines { j, st, en }
+            }
+            None => { let ls = splitlines(text); Lines::new(ls.iter().map(|&(s, e)| &text[s..e])) }
+        };
+        let mut found: Vec<(usize, usize, usize)> = Vec::new();          // (line, pattern, byte start in the line)
+        let mut one = Vec::new();
+        for (k, (_, p)) in pats.iter().enumerate() {
+            one.clear();
+            p.lines(&lines, &mut one)?;
+            found.extend(one.iter().map(|&(l, a)| (l, k, a)));
+        }
+        found.sort_unstable();
+        let mut out = Vec::new();
+        let mut done: Vec<usize> = Vec::new();
+        let mut cur = usize::MAX;
+        for (l, k, a) in found {
+            let line = lines.line(l);
+            if line.trim_matches(py_space).is_empty() { continue; }       // blank lines are skipped
+            if l != cur { cur = l; done.clear(); }
+            let kind = pats[k].0;
+            if done.contains(&kind) { continue; }
+            done.push(kind);
+            out.push((l + 1, k, char_count(&line[..a]), line.to_string()));
+        }
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl LinePatterns {
+    /// rs: the rule set (its code views); langs: [(language, [(kind, Rx or None, the pattern for re.MULTILINE or
+    /// None, the pattern), ...])]. The pattern has no flags.
+    #[new]
+    fn new(rs: Py<RuleSet>, langs: Vec<(String, Vec<(usize, Option<Py<Rx>>, Option<String>, String)>)>) -> PyResult<Self> {
+        let langs = langs.into_iter().filter_map(|(lang, rows)| {
+            let pats: Option<Vec<(usize, LinePat)>> = rows.into_iter().map(|(kind, rx, ml, pat)| {
+                let p = match rx {
+                    Some(rx) => LinePat::Rx(Pat { rx, ml: ml.and_then(|p| Rx::new(&p, false, true, false).ok()) }),
+                    None => LinePat::fancy(&pat)?,
+                };
+                Some((kind, p))
+            }).collect();
+            pats.map(|p| (lang, p))
+        }).collect();
+        Ok(LinePatterns { rs, langs })
+    }
+
+    /// The languages it takes
+    fn languages(&self) -> Vec<String> { self.langs.iter().map(|(l, _)| l.clone()).collect() }
+
+    /// [(line number from 1, pattern index, start of the match in the line in characters, the line)] in the order
+    /// package_caps records them; None: a language it does not have, or an engine limit (Python then)
+    fn scan(&self, py: Python<'_>, lang: &str, text: &str) -> Option<Vec<(usize, usize, usize, String)>> {
+        let pats = &self.langs.iter().find(|(l, _)| l == lang)?.1;
+        let rs = self.rs.get();
+        py.allow_threads(|| self.hits(rs, pats, lang, text)).ok()
+    }
+}

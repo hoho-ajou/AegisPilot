@@ -118,8 +118,63 @@ def _norm_target(t: str) -> str:
     return re.sub(r"^(?:\$HOME|\$\{HOME\})(?=/)", "~", t)
 
 
+_LINES: list = [None, None]                         # [the rule set, its compiled LinePatterns or None]
+
+
+def _line_patterns(rs):
+    """The capability patterns compiled for the rule set (native/src/rules.rs LinePatterns), None without it. A language
+    with a pattern neither compiled engine takes is left out: it runs in Python."""
+    if _LINES[0] is not rs:
+        lp = None
+        try:
+            import re
+            import native_rx
+            import rule_engine
+            if rs.native is not None:
+                kinds: dict = {}
+                langs = []
+                for lang, rows in patterns().items():
+                    if all(not (rx.flags & ~re.UNICODE) for _, rx, _ in rows):
+                        langs.append((lang, [(kinds.setdefault(k, len(kinds)), getattr(rx, "_rx", None),
+                                              rx.pattern if rule_engine._line_safe(rx) else None, rx.pattern)
+                                             for k, rx, _ in rows]))
+                lp = native_rx.NATIVE.LinePatterns(rs.native, langs)
+        except Exception:                                # noqa: BLE001 - Python then
+            lp = None
+        _LINES[:] = [rs, lp]
+    return _LINES[1]
+
+
 def _pattern_file(rs, rule_engine, lang: str, path: Path, text: str, phase: str) -> list[dict]:
-    """Capabilities of one non-Python file from the language's patterns: [{kind, target, when, _line, path_categories}]."""
+    """Capabilities of one non-Python file from the language's patterns: [{kind, target, when, _line, path_categories}].
+    The lines that hold one are found in one compiled call (LinePatterns.scan); the targets are read here."""
+    lp = _line_patterns(rs)
+    hits = lp.scan(lang, text) if lp is not None else None
+    if hits is None:
+        return _pattern_file_py(rs, rule_engine, lang, path, text, phase)
+    rows = patterns()[lang]
+    out = []
+    for no, k, start, line in hits:
+        kind, rx, how = rows[k]
+        when = "call" if phase == "import" and line[:1] in (" ", "\t") else phase
+        target = None
+        if how is not None:
+            m = getattr(rx, "_p", rx).match(line, start)  # the groups: re at the place the compiled engine found
+            if how == "home":
+                target = _home_target(m.group(1))
+            elif m.group(how):
+                target = _norm_target(m.group(how).strip())
+        out.append({"kind": kind, "target": target, "when": when, "_line": no, "confidence": "medium",
+                    "path_categories": _analyzer().path_categories(target) if target and kind.startswith("file_") else []})
+        if kind == "process_execute" and target and lang != "shell" and "shell" in patterns():
+            for c in _pattern_file(rs, rule_engine, "shell", path, target, when):   # execSync('curl ... | sh')
+                if c["kind"] != "process_execute" or c["target"] != target:
+                    out.append(dict(c, _line=no))
+    return out
+
+
+def _pattern_file_py(rs, rule_engine, lang: str, path: Path, text: str, phase: str) -> list[dict]:
+    """_pattern_file line by line in Python (the reference; a language the compiled patterns do not have)."""
     lines = text.splitlines()
     view = rule_engine.code_view(rs, lang, lines) or lines
     out = []
@@ -145,7 +200,7 @@ def _pattern_file(rs, rule_engine, lang: str, path: Path, text: str, phase: str)
             out.append({"kind": kind, "target": target, "when": when, "_line": no, "confidence": "medium",
                         "path_categories": _analyzer().path_categories(target) if target and kind.startswith("file_") else []})
             if kind == "process_execute" and target and lang != "shell" and "shell" in patterns():
-                for c in _pattern_file(rs, rule_engine, "shell", path, target, when):   # execSync('curl … | sh')
+                for c in _pattern_file_py(rs, rule_engine, "shell", path, target, when):   # execSync('curl … | sh')
                     if c["kind"] != "process_execute" or c["target"] != target:
                         out.append(dict(c, _line=no))
     return out
