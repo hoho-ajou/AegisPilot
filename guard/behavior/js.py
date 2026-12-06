@@ -30,6 +30,7 @@ import base64
 import bisect
 import json
 import re
+import sys
 import urllib.parse
 import zlib
 
@@ -3200,76 +3201,130 @@ def _down(k, fn, args):
     return fn(*args) if k <= 0 else _down(k - 1, fn, args)
 
 
-def _js_engine():
-    """aegis_native.JsEngine over this module."""
-    import sys
-    from . import values
-    return _NATIVE.JsEngine(sys.modules[__name__], values, js_exact)
-
-
 class RsAnalyzer(Analyzer):
-    """Analyzer whose walk (statements, expressions, calls, members) runs in aegis_native.JsEngine, on the same objects
-    and with the same results; the methods it does not walk (decoders, files, network, processes, string and list
-    methods, eval'd code) are Analyzer's, and call back into it. Each method here stands for the one of Analyzer."""
-
-    def run(self, stmts):
-        return _ENG.run(self, stmts)
-
-    def ev(self, n, scope):
-        return _ENG.ev(self, n, scope)
-
-    def exec(self, s, scope):
-        return _ENG.exec(self, s, scope)
-
-    def exec_list(self, stmts, scope):
-        return _ENG.exec_list(self, stmts, scope)
-
-    def hoist(self, stmts, scope):
-        return _ENG.hoist(self, stmts, scope)
-
-    def make_func(self, node, scope):
-        return _ENG.make_func(self, node, scope)
-
-    def bind(self, pat, v, scope, declare=False):
-        return _ENG.bind(self, pat, v, scope, declare)
-
-    def assign_to(self, target, v, scope):
-        return _ENG.assign_to(self, target, v, scope)
-
-    def member(self, obj, key, hidden, pos):
-        return _ENG.member(self, obj, key, hidden, pos)
-
-    def key_of(self, n, scope):
-        return _ENG.key_of(self, n, scope)
-
-    def concat(self, parts):
-        return _ENG.concat(self, parts)
-
-    def alts(self, a, b):
-        return _ENG.alts(self, a, b)
-
-    def binop(self, op, a, b):
-        return _ENG.binop(self, op, a, b)
-
-    def eval_args(self, nodes, scope):
-        return _ENG.eval_args(self, nodes, scope)
-
-    def invoke(self, f, args, this=None, leftover=False):
-        return _ENG.invoke(self, f, args, this, leftover)
-
-    def callback(self, v, args):
-        return _ENG.callback(self, v, args)
-
-    def run_callbacks(self, args, cb_args):
-        return _ENG.run_callbacks(self, args, cb_args)
-
-    def apply(self, fnv, args, recv, n, new=False):
-        return _ENG.apply(self, fnv, args, recv, n, new)
+    """Marks the compiled walk (aegis_native.js_run: the same walk as Analyzer, on Rust data) in _ANALYZER; tests set
+    _ANALYZER to Analyzer to have the walk here to compare with."""
 
 
-_ENG = _js_engine()
+# the helpers the compiled walk calls for what it leaves to Python's codecs, json, zlib and re: each is the code of
+# Analyzer's method at that point, so the results are the same
+def _rs_data_url(s):
+    m = re.match(r"data:[^,]*?(;base64)?,", s, re.I)
+    if not m:
+        return False
+    body = s[m.end():]
+    try:
+        code = base64.b64decode(body + "===").decode("utf-8", "replace") if m.group(1) \
+            else urllib.parse.unquote(body)
+    except (ValueError, TypeError):
+        code = None
+    return (code,)
+
+
+def _rs_shquote(s):
+    if s and re.fullmatch(r"[\w@%+=:,./~-]+", s):
+        return s
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+
+def _rs_json_dumps(o):
+    return json.dumps(o, separators=(",", ":"), ensure_ascii=False)
+
+
+def _rs_json_loads(s):
+    return json.loads(s)
+
+
+def _rs_atob(s):
+    return base64.b64decode(s + "===").decode("latin-1")
+
+
+def _rs_btoa(s):
+    return base64.b64encode(s.encode("latin-1")).decode()
+
+
+def _rs_unescape(s):
+    s = re.sub(r"%u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), s)
+    return urllib.parse.unquote(s, "latin-1")
+
+
+def _rs_unquote(s):
+    return urllib.parse.unquote(s)
+
+
+def _rs_quote(s):
+    return urllib.parse.quote(s, safe="")
+
+
+def _rs_parse_num(ref, s, given, rn):
+    """(value, keeps the argument's tags) of parseInt / Number / parseFloat, as call_decoder's try body."""
+    if ref.endswith("parseInt"):
+        radix = int(rn or 10) if given else 10
+        m = re.match(r"\s*([+-]?)(0[xX])?([0-9a-zA-Z]+)", s)
+        if not m:
+            return float("nan"), False
+        if m.group(2) and radix in (10, 16) and not (given and radix == 10):
+            radix = 16
+        digits = ""
+        for ch in m.group(3):
+            if int(ch, 36) >= radix:
+                break
+            digits += ch
+        return (int(m.group(1) + digits, radix) if digits else float("nan")), True
+    return (float(s) if "." in s or "e" in s.lower() else int(s.strip() or 0)), True
+
+
+def _rs_buf(enc, s):
+    if enc in ("base64", "base64url"):
+        t = s.replace("-", "+").replace("_", "/")
+        return base64.b64decode(re.sub(r"[^A-Za-z0-9+/]", "", t) + "===")
+    if enc == "hex":
+        h = re.sub(r"[^0-9a-fA-F]", "", s)
+        return bytes.fromhex(h[:len(h) // 2 * 2])
+    if enc in ("latin1", "binary", "ascii"):
+        return s.encode("latin-1", "replace")
+    if enc in ("utf16le", "ucs2"):
+        return s.encode("utf-16-le")
+    return s.encode("utf-8", "surrogatepass")
+
+
+def _rs_inflate(data, wbits, cap):
+    try:
+        d = zlib.decompressobj(wbits)
+        out = d.decompress(data, cap)
+        if not d.unconsumed_tail:
+            return out
+    except zlib.error:
+        pass
+    return None
+
+
+def _rs_re_split(src, s):
+    return [p for p in _py_regex(src).split(s) if p is not None]
+
+
+def _rs_re_sub(src, flags, a1, s):
+    rep = re.sub(r"\$(\d)", r"\\\1", a1.replace("\\", "\\\\")).replace("$&", r"\g<0>")
+    return _py_regex(src, re.I if "i" in flags else 0).sub(rep, s, count=0 if "g" in flags else 1)
+
+
+def _rs_finditer(src, flags, s):
+    out = []
+    for m in _py_regex(src, re.I if "i" in flags else 0).finditer(s):
+        out.append((m.start(), m.end(), m.group(0), m.groups()))
+        if len(out) > 2000 or "g" not in flags:
+            break
+    return out
+
+
+def _rs_utf16(data):
+    return data.decode("utf-16-le", "replace")
+
+
 # the analyzer analyze_source runs: always RsAnalyzer; tests set Analyzer to have the Python walk to compare with
 _ANALYZER = RsAnalyzer
+_JS_TREE = _NATIVE.js_tree
+_JS_RUN = _NATIVE.js_run
 # what a file's analysis can change in the Context: put back when the compiled walk gives the file back
 _CTX_STATE = ("facts", "downloaded", "executable", "written", "written_run", "modules", "module_phases", "py_scopes",
               "py_pending", "not_analyzed", "proc_sites", "setup_cmdclass", "command_spans", "impure", "exact_steps",
@@ -3300,6 +3355,22 @@ def _ctx_restore(ctx, saved: dict) -> None:
 _HIDDEN_CODE = re.compile(r"[;})\]][ \t]{300,}[A-Za-z_$(\[!+~]")
 
 
+def _parse_tree(text):
+    """The compiled parse of text kept as Rust nodes (None: declined); called where parse() would be, so the frames
+    left are the same."""
+    try:
+        return _JS_TREE(text, _frames_left())
+    except (RecursionError, Exception):               # noqa: BLE001 - declined: parse() decides
+        return None
+
+
+def _hidden_code(ctx, text, file, phase, depth):
+    if not depth:
+        hidden = _HIDDEN_CODE.search(text)
+        if hidden:
+            ctx.emit("hidden_code", phase, file, text.count("\n", 0, hidden.start()) + 1, "code after a long run of spaces")
+
+
 def analyze_source(ctx, text: str, file: str, phase: str, depth: int = 0, line_base: int | None = None) -> None:
     """Facts of one JavaScript source into ctx. Raises only LimitExceeded (the caller records the file as not analyzed);
     any other failure ends the analysis of this source quietly with what was found so far."""
@@ -3310,20 +3381,13 @@ def analyze_source(ctx, text: str, file: str, phase: str, depth: int = 0, line_b
     cap = ctx.limits["max_string"] if depth or line_base is not None else ctx.limits["max_file_bytes"]
     if len(text) > int(cap):
         raise LimitExceeded("size limit")
-    try:
-        stmts = parse(text, ctx.check_time)
-    except LimitExceeded:
-        raise
-    except (RecursionError, Exception):               # noqa: BLE001 - parse() already recovers per statement
-        return
-    if not depth:
-        hidden = _HIDDEN_CODE.search(text)
-        if hidden:
-            ctx.emit("hidden_code", phase, file, text.count("\n", 0, hidden.start()) + 1, "code after a long run of spaces")
-    if _ANALYZER is RsAnalyzer:
+    tree = _parse_tree(text) if _ANALYZER is RsAnalyzer else None
+    if tree is not None:
+        ctx.check_time()                              # as parse() does after the compiled parser
+        _hidden_code(ctx, text, file, phase, depth)
         saved = _ctx_save(ctx)
         try:
-            RsAnalyzer(ctx, text, file, phase, depth, line_base).run(stmts)
+            _JS_RUN(tree, ctx, text, file, phase, depth, line_base)
             return
         except NativeBail:
             _ctx_restore(ctx, saved)                  # given back near the recursion limit: the walk here, same state
@@ -3331,6 +3395,20 @@ def analyze_source(ctx, text: str, file: str, phase: str, depth: int = 0, line_b
             raise
         except (RecursionError, Exception):           # noqa: BLE001
             return
+        try:
+            stmts = parse(text, ctx.check_time)
+        except LimitExceeded:
+            raise
+        except (RecursionError, Exception):           # noqa: BLE001
+            return
+    else:
+        try:
+            stmts = parse(text, ctx.check_time)
+        except LimitExceeded:
+            raise
+        except (RecursionError, Exception):           # noqa: BLE001 - parse() already recovers per statement
+            return
+        _hidden_code(ctx, text, file, phase, depth)
     an = Analyzer(ctx, text, file, phase, depth, line_base)
     try:
         hidden = _JS_HIDDEN()
@@ -3345,3 +3423,6 @@ def analyze_source(ctx, text: str, file: str, phase: str, depth: int = 0, line_b
 
 
 __all__ = ["analyze_source", "parse", "lex", "Analyzer"]
+
+
+_NATIVE.js_init(sys.modules[__name__])

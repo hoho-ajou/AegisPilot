@@ -1,12 +1,15 @@
-//! behavior/js.py Parser in Rust: the same tuple nodes, built as Python objects. Written to follow js.py line by
-//! line (its error recovery included). Declined (None: js.py parses the file) when js.py could behave in a way this
-//! does not model: nesting deep enough that Python's recursion limit could cut in, a token index past the end (an
-//! IndexError js.py does not recover from), a template token's value inside a node, a lone surrogate.
+//! behavior/js.py Parser in Rust: the same nodes, as Rust data (jsast.rs; js_parse gives them as js.py's tuples).
+//! Written to follow js.py line by line (its error recovery included). Declined (None: js.py parses the file) when
+//! js.py could behave in a way this does not model: nesting deep enough that Python's recursion limit could cut in, a
+//! token index past the end (an IndexError js.py does not recover from), a template token's value inside a node, a
+//! token whose value is not text where a name is taken from it.
+use crate::jsast::{op, Body, Class, Func, Lit, ToPy, N, P};
 use crate::jslex::{lex_tokens, Tok, V};
+use crate::jstr::JStr;
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyString, PyTuple};
-use std::cell::RefCell;
+use pyo3::types::{PyList, PyString};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 const MAX_PARSE_DEPTH: i64 = 150;
 const STMT_KEYWORDS: &[&str] = &["var", "let", "const", "if", "for", "while", "do", "return", "throw", "try", "switch",
@@ -23,82 +26,138 @@ fn binary_prec(op: &str) -> Option<i64> {
 
 enum Er { Parse, Index, Bail }
 type R<T> = Result<T, Er>;
-type N<'py> = Bound<'py, PyAny>;
 
 /// a token as the parser reads it
 pub(crate) struct PT {
     t: &'static str,
-    s: Option<String>,           // name / str / punc: its text
+    s: Option<String>,           // name / str / punc: its text (a lone surrogate as U+FFFD: it never equals a keyword)
+    js: Option<JStr>,            // the same text, exact
     v: V,
     pos: usize,
     nl: bool,
     esc: bool,
 }
 
-fn chars_to_string(v: &[u32]) -> Option<String> {
-    let mut s = String::with_capacity(v.len());
-    for &c in v { s.push(char::from_u32(c)?); }
-    Some(s)
+fn pt(t: &Tok) -> PT {
+    let (s, js) = match &t.v {
+        V::S(v) => {
+            let j = JStr::from_cps(v);
+            (Some(j.to_string_lossy()), Some(j))
+        }
+        _ => (None, None),
+    };
+    PT { t: t.t, s, js, v: t.v.clone(), pos: t.pos, nl: t.nl, esc: t.esc }
 }
 
-fn convert(toks: Vec<Tok>) -> Option<Vec<PT>> {
-    let mut out = Vec::with_capacity(toks.len());
-    for t in toks {
-        let s = match (&t.v, t.t) { (V::S(v), _) => Some(chars_to_string(v)?), _ => None };
-        out.push(PT { t: t.t, s, v: t.v, pos: t.pos, nl: t.nl, esc: t.esc });
+/// the value js.py's _num gives a number token's text: computed here for plain ASCII forms, by js._num otherwise
+pub(crate) fn num_value(py: Python<'_>, num: Option<&Bound<'_, PyAny>>, v: &[u32]) -> Option<Lit> {
+    if v.iter().all(|&c| c < 128) {
+        let t: String = v.iter().filter(|&&c| c != b'_' as u32).map(|&c| c as u8 as char).collect();
+        let t = t.trim_end_matches('n');
+        if let Some(l) = num_ascii(t) {
+            return Some(l);
+        }
     }
-    Some(out)
+    let num = num?;
+    let txt: String = v.iter().map(|&c| char::from_u32(c).unwrap_or('\u{fffd}')).collect();
+    let r = num.call1((txt,)).ok()?;
+    lit_of_py(py, &r)
+}
+
+pub(crate) fn lit_of_py(_py: Python<'_>, r: &Bound<'_, PyAny>) -> Option<Lit> {
+    if let Ok(f) = r.downcast::<pyo3::types::PyFloat>() {
+        return Some(Lit::Float(f.value()));
+    }
+    if r.is_instance_of::<pyo3::types::PyBool>() {
+        return None;
+    }
+    if r.is_instance_of::<pyo3::types::PyInt>() {
+        return Some(match r.extract::<i64>() {
+            Ok(i) => Lit::Int(i),
+            Err(_) => Lit::Obj(Rc::new(r.clone().unbind())),
+        });
+    }
+    None
+}
+
+fn num_ascii(t: &str) -> Option<Lit> {
+    let b = t.as_bytes();
+    let radix = |digits: &str, r: u32| -> Option<Lit> {
+        if digits.is_empty() {
+            return Some(Lit::Float(f64::NAN));                  // int("", r): ValueError -> nan
+        }
+        let mut acc: i64 = 0;
+        for ch in digits.chars() {
+            let d = ch.to_digit(r)? as i64;
+            acc = acc.checked_mul(r as i64)?.checked_add(d)?;
+        }
+        Some(Lit::Int(acc))
+    };
+    if b.len() >= 2 && b[0] == b'0' {
+        match b[1] {
+            b'x' | b'X' => return radix(&t[2..], 16),
+            b'b' | b'B' => return radix(&t[2..], 2),
+            b'o' | b'O' => return radix(&t[2..], 8),
+            _ => {}
+        }
+        if b[1..].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            return radix(&t[1..], 8);
+        }
+    }
+    // float(t): t is digits, '.', exponent here (the lexer's number syntax)
+    if !b.iter().all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-')) || b.is_empty() {
+        return None;
+    }
+    let f: f64 = match t.parse() {
+        Ok(f) => f,
+        Err(_) => return Some(Lit::Float(f64::NAN)),
+    };
+    if f.is_finite() && f.trunc() == f && f.abs() < 9007199254740992.0 && !t.contains('.') && !t.contains('e') && !t.contains('E') {
+        return Some(Lit::Int(f as i64));
+    }
+    Some(Lit::Float(f))
+}
+
+/// js._num_str(n) of a number literal
+pub(crate) fn lit_num_str(py: Python<'_>, l: &Lit) -> Option<JStr> {
+    match l {
+        Lit::Int(i) => Some(JStr::from_str(&i.to_string())),
+        Lit::Float(f) => Some(JStr::from_str(&crate::jsval::num_str_f(*f))),
+        Lit::Obj(o) => {
+            let s = o.bind(py).str().ok()?;
+            JStr::from_py(&s).ok()
+        }
+        _ => None,
+    }
 }
 
 struct Ctx<'py> {
     py: Python<'py>,
-    num: Bound<'py, PyAny>,
-    num_str: Bound<'py, PyAny>,
-    undef: Bound<'py, PyAny>,
-    strs: RefCell<HashMap<String, Bound<'py, PyString>>>,
+    num: Option<Bound<'py, PyAny>>,
     limit: usize,
 }
 
+fn rc(n: N) -> R<P> {
+    Ok(Rc::new(n))
+}
+
 impl<'py> Ctx<'py> {
-    fn s(&self, x: &str) -> N<'py> {
-        if x.len() <= 24 {
-            if let Some(o) = self.strs.borrow().get(x) { return o.clone().into_any(); }
-            let o = PyString::new(self.py, x);
-            self.strs.borrow_mut().insert(x.to_string(), o.clone());
-            return o.into_any();
+    /// a token's text value (js.py Tok.v of a name / str / punc token); any other value: declined
+    fn tvs(&self, t: &PT) -> R<JStr> {
+        match &t.js {
+            Some(s) => Ok(s.clone()),
+            None => Err(Er::Bail),
         }
-        PyString::new(self.py, x).into_any()
     }
-    fn k(&self, x: &'static str) -> N<'py> { PyString::intern(self.py, x).into_any() }
-    fn int(&self, x: usize) -> N<'py> { x.into_pyobject(self.py).unwrap().into_any() }
-    fn b(&self, x: bool) -> N<'py> { pyo3::types::PyBool::new(self.py, x).to_owned().into_any() }
-    fn none(&self) -> N<'py> { self.py.None().into_bound(self.py) }
-    fn tup(&self, items: Vec<N<'py>>) -> R<N<'py>> { PyTuple::new(self.py, items).map(|t| t.into_any()).map_err(|_| Er::Bail) }
-    fn list(&self, items: Vec<N<'py>>) -> R<N<'py>> { PyList::new(self.py, items).map(|t| t.into_any()).map_err(|_| Er::Bail) }
-    fn chars(&self, v: &[u32]) -> R<N<'py>> { let s = chars_to_string(v).ok_or(Er::Bail)?; Ok(self.s(&s)) }
-    /// a token's value as js.py's Tok.v
-    fn tv(&self, t: &PT) -> R<N<'py>> {
+    fn num(&self, t: &PT) -> R<Lit> {
         match &t.v {
-            V::S(_) => { let s = t.s.clone().unwrap_or_default(); Ok(self.s(&s)) }
-            V::Num(v) => {
-                // plain decimal integers (no leading zero, at most 15 digits) are what js.py's _num makes an int of
-                if !v.is_empty() && v.len() <= 15 && v.iter().all(|&c| (0x30..=0x39).contains(&c)) && (v.len() == 1 || v[0] != 0x30) {
-                    let n = v.iter().fold(0i64, |a, &c| a * 10 + (c - 0x30) as i64);
-                    return Ok(n.into_pyobject(self.py).unwrap().into_any());
-                }
-                let txt = chars_to_string(v).ok_or(Er::Bail)?; self.num.call1((txt,)).map_err(|_| Er::Bail)
-            }
-            V::R(b, f) => { let b = self.chars(b)?; let f = self.chars(f)?; self.tup(vec![b, f]) }
-            V::Eof => Ok(self.none()),
-            V::T(..) => Err(Er::Bail),
+            V::Num(v) => num_value(self.py, self.num.as_ref(), v).ok_or(Er::Bail),
+            _ => Err(Er::Bail),
         }
     }
 }
 
-fn kind_of(n: &N) -> R<String> { n.get_item(0).and_then(|x| x.extract::<String>()).map_err(|_| Er::Bail) }
-fn item<'py>(n: &N<'py>, i: usize) -> R<N<'py>> { n.get_item(i).map_err(|_| Er::Bail) }
-
-struct P<'a, 'py> {
+struct Pp<'a, 'py> {
     toks: &'a [PT],
     i: usize,
     no_in: bool,
@@ -115,7 +174,7 @@ macro_rules! enter {
     };
 }
 
-impl<'a, 'py> P<'a, 'py> {
+impl<'a, 'py> Pp<'a, 'py> {
     fn new(toks: &'a [PT], rd: usize, c: &'a Ctx<'py>) -> Self {
         let mut m = HashMap::new();
         let mut stack: Vec<usize> = vec![];
@@ -132,7 +191,7 @@ impl<'a, 'py> P<'a, 'py> {
                 if oi == ci { m.insert(o, k); } else { stack.clear(); }
             }
         }
-        P { toks, i: 0, no_in: false, depth: 0, m, rd, c }
+        Pp { toks, i: 0, no_in: false, depth: 0, m, rd, c }
     }
     fn cx(&self) -> &'a Ctx<'py> { self.c }
     fn tok(&self) -> R<&'a PT> { self.toks.get(self.i).ok_or(Er::Index) }
@@ -161,7 +220,7 @@ impl<'a, 'py> P<'a, 'py> {
     fn tok_in(&self, vs: &[&str]) -> R<bool> { Ok(Self::sv(self.tok()?).map(|v| vs.contains(&v)).unwrap_or(false)) }
 
     // ------------------------------------------------------------------ statements
-    fn program(&mut self) -> R<Vec<N<'py>>> {
+    fn program(&mut self) -> R<Vec<P>> {
         let mut out = vec![];
         while self.tok()?.t != "eof" {
             if self.is_("}")? { self.i += 1; continue; }
@@ -170,7 +229,7 @@ impl<'a, 'py> P<'a, 'py> {
         Ok(out)
     }
 
-    fn stmt_safe(&mut self) -> R<Vec<N<'py>>> {
+    fn stmt_safe(&mut self) -> R<Vec<P>> {
         enter!(self);
         let start = self.i;
         let rd0 = self.rd - 1;
@@ -206,30 +265,30 @@ impl<'a, 'py> P<'a, 'py> {
         Ok(())
     }
 
-    fn block(&mut self) -> R<N<'py>> {
+    fn block(&mut self) -> R<Body> {
         enter!(self);
         self.expect("{")?;
         let mut out = vec![];
         while !self.is_("}")? && self.tok()?.t != "eof" { out.extend(self.stmt_safe()?); }
         self.expect("}")?;
         self.rd -= 1;
-        self.cx().list(out)
+        Ok(Rc::new(out))
     }
 
-    fn statement(&mut self) -> R<N<'py>> {
+    fn statement(&mut self) -> R<P> {
         enter!(self);
         let r = self.statement_();
         self.rd -= 1;
         r
     }
 
-    fn statement_(&mut self) -> R<N<'py>> {
+    fn statement_(&mut self) -> R<P> {
         let t = self.tok()?;
         let pos = t.pos;
         let c = self.cx();
         if t.t == "punc" {
-            if Self::sv(t) == Some("{") { let b = self.block()?; return c.tup(vec![c.k("block"), c.int(pos), b]); }
-            if Self::sv(t) == Some(";") { self.i += 1; return c.tup(vec![c.k("empty"), c.int(pos)]); }
+            if Self::sv(t) == Some("{") { let b = self.block()?; return rc(N::Block(pos, b)); }
+            if Self::sv(t) == Some(";") { self.i += 1; return rc(N::Empty(pos)); }
         }
         if t.t == "name" && !t.esc {
             let v = Self::sv(t).unwrap_or("");
@@ -237,23 +296,22 @@ impl<'a, 'py> P<'a, 'py> {
                 self.i += 1;
                 let (dpos, decls) = self.declarations()?;
                 self.semi()?;
-                let kind = c.s(v);
-                return c.tup(vec![c.k("var"), c.int(dpos), decls, kind]);
+                return rc(N::Var(dpos, decls, JStr::from_str(v)));
             }
             if v == "function" || (v == "async" && Self::sv(self.peek()) == Some("function") && !self.peek().nl) {
                 let f = self.function()?;
-                return c.tup(vec![c.k("fundecl"), c.int(pos), f]);
+                return rc(N::FunDecl(pos, f));
             }
-            if v == "class" { let k = self.class_()?; return c.tup(vec![c.k("classdecl"), c.int(pos), k]); }
+            if v == "class" { let k = self.class_()?; return rc(N::ClassDecl(pos, k)); }
             if v == "if" {
                 self.i += 1;
                 self.expect("(")?;
                 let test = self.expression()?;
                 self.expect(")")?;
                 let cons = self.statement()?;
-                let mut alt = c.none();
-                if self.eat("else")? { alt = self.statement()?; }
-                return c.tup(vec![c.k("if"), c.int(pos), test, cons, alt]);
+                let mut alt = None;
+                if self.eat("else")? { alt = Some(self.statement()?); }
+                return rc(N::If(pos, test, cons, alt));
             }
             if v == "for" { return self.for_(); }
             if v == "while" {
@@ -262,7 +320,7 @@ impl<'a, 'py> P<'a, 'py> {
                 let test = self.expression()?;
                 self.expect(")")?;
                 let body = self.statement()?;
-                return c.tup(vec![c.k("loop"), c.int(pos), c.none(), test, c.none(), body]);
+                return rc(N::Loop(pos, None, Some(test), None, body, false));
             }
             if v == "do" {
                 self.i += 1;
@@ -272,38 +330,36 @@ impl<'a, 'py> P<'a, 'py> {
                 let test = self.expression()?;
                 self.expect(")")?;
                 self.semi()?;
-                return c.tup(vec![c.k("loop"), c.int(pos), c.none(), test, c.none(), body, c.b(true)]);
+                return rc(N::Loop(pos, None, Some(test), None, body, true));
             }
             if v == "return" || v == "throw" {
                 self.i += 1;
-                let mut e = c.none();
+                let mut e = None;
                 let tk = self.tok()?;
-                if !(self.is_(";")? || self.is_("}")? || tk.t == "eof" || tk.nl) { e = self.expression()?; }
+                if !(self.is_(";")? || self.is_("}")? || tk.t == "eof" || tk.nl) { e = Some(self.expression()?); }
                 self.semi()?;
-                let kv = c.s(v);
-                return c.tup(vec![kv, c.int(pos), e]);
+                return rc(if v == "return" { N::Return(pos, e) } else { N::Throw(pos, e) });
             }
             if v == "break" || v == "continue" {
                 self.i += 1;
-                let mut label = c.none();
+                let mut label = None;
                 let tk = self.tok()?;
-                if tk.t == "name" && !tk.nl { let n = self.next()?; label = c.tv(n)?; }
+                if tk.t == "name" && !tk.nl { let n = self.next()?; label = Some(c.tvs(n)?); }
                 self.semi()?;
-                let kv = c.s(v);
-                return c.tup(vec![kv, c.int(pos), label]);
+                return rc(if v == "break" { N::Break(pos, label) } else { N::Continue(pos, label) });
             }
             if v == "try" {
                 self.i += 1;
                 let body = self.block()?;
-                let mut param = c.none();
-                let mut handler = c.list(vec![])?;
-                let mut fin = c.list(vec![])?;
+                let mut param = None;
+                let mut handler = Rc::new(vec![]);
+                let mut fin = Rc::new(vec![]);
                 if self.eat("catch")? {
-                    if self.eat("(")? { param = self.binding()?; self.expect(")")?; }
+                    if self.eat("(")? { param = Some(self.binding()?); self.expect(")")?; }
                     handler = self.block()?;
                 }
                 if self.eat("finally")? { fin = self.block()?; }
-                return c.tup(vec![c.k("try"), c.int(pos), body, param, handler, fin]);
+                return rc(N::Try(pos, body, param, handler, fin));
             }
             if v == "switch" {
                 self.i += 1;
@@ -313,18 +369,16 @@ impl<'a, 'py> P<'a, 'py> {
                 self.expect("{")?;
                 let mut cases = vec![];
                 while !self.is_("}")? && self.tok()?.t != "eof" {
-                    let test = if self.eat("case")? { self.expression()? } else { self.expect("default")?; c.none() };
+                    let test = if self.eat("case")? { Some(self.expression()?) } else { self.expect("default")?; None };
                     self.expect(":")?;
                     let mut body = vec![];
                     while !(self.is_("case")? || self.is_("default")? || self.is_("}")?) && self.tok()?.t != "eof" {
                         body.extend(self.stmt_safe()?);
                     }
-                    let b = c.list(body)?;
-                    cases.push(c.tup(vec![test, b])?);
+                    cases.push((test, Rc::new(body)));
                 }
                 self.expect("}")?;
-                let cs = c.list(cases)?;
-                return c.tup(vec![c.k("switch"), c.int(pos), disc, cs]);
+                return rc(N::Switch(pos, disc, cases));
             }
             if v == "import" && !self.peek_in(&["(", "."]) { return self.import_(); }
             if v == "export" { return self.export_(); }
@@ -333,12 +387,11 @@ impl<'a, 'py> P<'a, 'py> {
                 self.expect("(")?;
                 let obj = self.expression()?;
                 self.expect(")")?;
-                let e = c.tup(vec![c.k("expr"), c.int(pos), obj])?;
+                let e = rc(N::Expr(pos, obj))?;
                 let s = self.statement()?;
-                let l = c.list(vec![e, s])?;
-                return c.tup(vec![c.k("block"), c.int(pos), l]);
+                return rc(N::Block(pos, Rc::new(vec![e, s])));
             }
-            if v == "debugger" { self.i += 1; self.semi()?; return c.tup(vec![c.k("empty"), c.int(pos)]); }
+            if v == "debugger" { self.i += 1; self.semi()?; return rc(N::Empty(pos)); }
             if Self::sv(self.peek()) == Some(":") && self.peek().t == "punc" && !["true", "false", "null", "this"].contains(&v) {
                 self.i += 2;
                 return self.statement();
@@ -346,38 +399,37 @@ impl<'a, 'py> P<'a, 'py> {
         }
         let e = self.expression()?;
         self.semi()?;
-        c.tup(vec![c.k("expr"), c.int(pos), e])
+        rc(N::Expr(pos, e))
     }
 
-    fn declarations(&mut self) -> R<(usize, N<'py>)> {
+    fn declarations(&mut self) -> R<(usize, Vec<(P, Option<P>)>)> {
         enter!(self);
-        let c = self.cx();
         let pos = self.tok()?.pos;
         let mut decls = vec![];
         loop {
             let pat = self.binding()?;
-            let mut init = c.none();
-            if self.eat("=")? { init = self.assign()?; }
-            decls.push(c.tup(vec![pat, init])?);
+            let mut init = None;
+            if self.eat("=")? { init = Some(self.assign()?); }
+            decls.push((pat, init));
             if !self.eat(",")? { break; }
         }
         self.rd -= 1;
-        Ok((pos, c.list(decls)?))
+        Ok((pos, decls))
     }
 
-    fn for_(&mut self) -> R<N<'py>> {
+    fn for_(&mut self) -> R<P> {
         enter!(self);
         let c = self.cx();
         let pos = self.tok()?.pos;
         self.i += 1;
         self.eat("await")?;
         self.expect("(")?;
-        let mut init = c.none();
+        let mut init = None;
         if !self.is_(";")? {
             self.no_in = true;
             let tk = self.tok()?;
             if tk.t == "name" && ["var", "let", "const"].contains(&Self::sv(tk).unwrap_or("")) && !self.peek_in(&["in", "of", "="]) {
-                let kind = c.tv(self.next()?)?;
+                let kind = c.tvs(self.next()?)?;
                 let pat = self.binding()?;
                 if self.tok_in(&["of", "in"])? && self.tok()?.t == "name" {
                     let how_t = self.next()?;
@@ -388,19 +440,17 @@ impl<'a, 'py> P<'a, 'py> {
                     let body = self.statement()?;
                     self.no_in = false;
                     self.rd -= 1;
-                    let hv = c.s(&how);
-                    return c.tup(vec![c.k("forof"), c.int(pos), hv, pat, it, body, kind]);
+                    return rc(N::ForOf(pos, JStr::from_str(&how), pat, it, body, Some(kind)));
                 }
                 let mut decls = vec![];
-                let init_v = if self.eat("=")? { self.assign()? } else { c.none() };
-                decls.push(c.tup(vec![pat, init_v])?);
+                let init_v = if self.eat("=")? { Some(self.assign()?) } else { None };
+                decls.push((pat, init_v));
                 while self.eat(",")? {
                     let p2 = self.binding()?;
-                    let iv = if self.eat("=")? { self.assign()? } else { c.none() };
-                    decls.push(c.tup(vec![p2, iv])?);
+                    let iv = if self.eat("=")? { Some(self.assign()?) } else { None };
+                    decls.push((p2, iv));
                 }
-                let dl = c.list(decls)?;
-                init = c.tup(vec![c.k("var"), c.int(pos), dl, kind])?;
+                init = Some(rc(N::Var(pos, decls, kind))?);
             } else {
                 let e = self.expression()?;
                 if self.tok_in(&["of", "in"])? && self.tok()?.t == "name" {
@@ -413,88 +463,84 @@ impl<'a, 'py> P<'a, 'py> {
                     let body = self.statement()?;
                     self.no_in = false;
                     self.rd -= 1;
-                    let kv = c.s(&kind);
-                    return c.tup(vec![c.k("forof"), c.int(pos), kv, pat, it, body]);
+                    return rc(N::ForOf(pos, JStr::from_str(&kind), pat, it, body, None));
                 }
-                init = c.tup(vec![c.k("expr"), c.int(pos), e])?;
+                init = Some(rc(N::Expr(pos, e))?);
             }
             self.no_in = false;
         }
         self.expect(";")?;
-        let test = if self.is_(";")? { c.none() } else { self.expression()? };
+        let test = if self.is_(";")? { None } else { Some(self.expression()?) };
         self.expect(";")?;
-        let update = if self.is_(")")? { c.none() } else { self.expression()? };
+        let update = if self.is_(")")? { None } else { Some(self.expression()?) };
         self.expect(")")?;
         let body = self.statement()?;
         self.rd -= 1;
-        c.tup(vec![c.k("loop"), c.int(pos), init, test, update, body])
+        rc(N::Loop(pos, init, test, update, body, false))
     }
 
-    fn import_(&mut self) -> R<N<'py>> {
+    fn import_(&mut self) -> R<P> {
         enter!(self);
         let c = self.cx();
         let pos = self.tok()?.pos;
         self.i += 1;
         let mut specs = vec![];
         if self.tok()?.t == "str" {
-            let m = c.tv(self.next()?)?;
+            let m = c.tvs(self.next()?)?;
             self.semi()?;
-            let l = c.list(specs)?;
             self.rd -= 1;
-            return c.tup(vec![c.k("import"), c.int(pos), m, l]);
+            return rc(N::Import(pos, m, specs));
         }
         let tk = self.tok()?;
         if tk.t == "name" && Self::sv(tk) != Some("from") && !self.is_("{")? && !self.is_("*")? {
             if Self::sv(tk) == Some("type") && self.peek().t == "name" && Self::sv(self.peek()) != Some("from") { self.i += 1; }
-            let n = c.tv(self.next()?)?;
-            specs.push(c.tup(vec![n, c.k("default")])?);
+            let n = c.tvs(self.next()?)?;
+            specs.push((n, JStr::from_str("default")));
             self.eat(",")?;
         }
         if self.eat("*")? {
             self.expect("as")?;
-            let n = c.tv(self.next()?)?;
-            specs.push(c.tup(vec![n, c.k("*")])?);
+            let n = c.tvs(self.next()?)?;
+            specs.push((n, JStr::from_str("*")));
         }
         if self.eat("{")? {
             while !self.is_("}")? && self.tok()?.t != "eof" {
-                let imported = c.tv(self.next()?)?;
+                let imported = c.tvs(self.next()?)?;
                 let mut local = imported.clone();
-                if self.eat("as")? { local = c.tv(self.next()?)?; }
-                specs.push(c.tup(vec![local, imported])?);
+                if self.eat("as")? { local = c.tvs(self.next()?)?; }
+                specs.push((local, imported));
                 if !self.eat(",")? { break; }
             }
             self.expect("}")?;
         }
         self.expect("from")?;
         if self.tok()?.t != "str" { return Err(Er::Parse); }
-        let m = c.tv(self.next()?)?;
+        let m = c.tvs(self.next()?)?;
         if self.is_("assert")? || self.is_("with")? { self.i += 1; self.primary()?; }
         self.semi()?;
-        let l = c.list(specs)?;
         self.rd -= 1;
-        c.tup(vec![c.k("import"), c.int(pos), m, l])
+        rc(N::Import(pos, m, specs))
     }
 
-    fn export_(&mut self) -> R<N<'py>> {
+    fn export_(&mut self) -> R<P> {
         enter!(self);
         let r = self.export__();
         self.rd -= 1;
         r
     }
 
-    fn export__(&mut self) -> R<N<'py>> {
-        let c = self.cx();
+    fn export__(&mut self) -> R<P> {
         let pos = self.tok()?.pos;
         self.i += 1;
         if self.eat("default")? {
             if self.is_("function")? || (self.is_("async")? && Self::sv(self.peek()) == Some("function")) {
                 let f = self.function()?;
-                return c.tup(vec![c.k("fundecl"), c.int(pos), f]);
+                return rc(N::FunDecl(pos, f));
             }
-            if self.is_("class")? { let k = self.class_()?; return c.tup(vec![c.k("classdecl"), c.int(pos), k]); }
+            if self.is_("class")? { let k = self.class_()?; return rc(N::ClassDecl(pos, k)); }
             let e = self.assign()?;
             self.semi()?;
-            return c.tup(vec![c.k("expr"), c.int(pos), e]);
+            return rc(N::Expr(pos, e));
         }
         if self.is_("*")? || self.is_("{")? {
             if self.eat("{")? {
@@ -504,169 +550,170 @@ impl<'a, 'py> P<'a, 'py> {
                 self.i += 1;
                 if self.eat("as")? { self.i += 1; }
             }
-            let mut m: Option<N<'py>> = None;
-            if self.eat("from")? { m = Some(c.tv(self.next()?)?); }
+            let mut m: Option<&PT> = None;
+            if self.eat("from")? { m = Some(self.next()?); }
             self.semi()?;
             // ("import", pos, mod, []) if mod else ("empty", pos): a falsy value ("" / 0 / None) is "empty"
             return match m {
-                Some(m) if m.is_truthy().map_err(|_| Er::Bail)? => { let l = c.list(vec![])?; c.tup(vec![c.k("import"), c.int(pos), m, l]) }
-                _ => c.tup(vec![c.k("empty"), c.int(pos)]),
+                None => rc(N::Empty(pos)),
+                Some(t) => match &t.v {
+                    V::Eof => rc(N::Empty(pos)),
+                    V::S(_) => {
+                        let s = self.cx().tvs(t)?;
+                        if s.is_empty() { rc(N::Empty(pos)) } else { rc(N::Import(pos, s, vec![])) }
+                    }
+                    V::Num(_) => match self.cx().num(t)? {
+                        Lit::Int(0) => rc(N::Empty(pos)),
+                        Lit::Float(f) if f == 0.0 => rc(N::Empty(pos)),
+                        _ => Err(Er::Bail),
+                    },
+                    _ => Err(Er::Bail),
+                },
             };
         }
         self.statement()
     }
 
     // ------------------------------------------------------------------ patterns
-    fn binding(&mut self) -> R<N<'py>> {
+    fn binding(&mut self) -> R<P> {
         enter!(self);
         let r = self.binding_();
         self.rd -= 1;
         r
     }
 
-    fn binding_(&mut self) -> R<N<'py>> {
+    fn binding_(&mut self) -> R<P> {
         let c = self.cx();
         let t = self.tok()?;
         if t.t == "name" {
             self.i += 1;
-            let v = c.tv(t)?;
-            return c.tup(vec![c.k("pname"), v]);
+            let v = c.tvs(t)?;
+            return rc(N::PName(v));
         }
         if self.eat("[")? {
             let mut elems = vec![];
             while !self.is_("]")? && self.tok()?.t != "eof" {
-                if self.is_(",")? { self.i += 1; elems.push(c.none()); continue; }
+                if self.is_(",")? { self.i += 1; elems.push(None); continue; }
                 if self.eat("...")? {
                     let b = self.binding()?;
-                    elems.push(c.tup(vec![c.k("prest"), b])?);
+                    elems.push(Some(rc(N::PRest(b))?));
                 } else {
                     let mut b = self.binding()?;
-                    if self.eat("=")? { let d = self.assign()?; b = c.tup(vec![c.k("pdef"), b, d])?; }
-                    elems.push(b);
+                    if self.eat("=")? { let d = self.assign()?; b = rc(N::PDef(b, d))?; }
+                    elems.push(Some(b));
                 }
                 if !self.eat(",")? { break; }
             }
             self.expect("]")?;
-            let l = c.list(elems)?;
-            return c.tup(vec![c.k("parr"), l]);
+            return rc(N::PArr(elems));
         }
         if self.eat("{")? {
             let mut props = vec![];
-            let mut rest = c.none();
+            let mut rest = None;
             while !self.is_("}")? && self.tok()?.t != "eof" {
                 if self.eat("...")? {
-                    rest = self.binding()?;
+                    rest = Some(self.binding()?);
                 } else {
                     let key = self.prop_key()?;
                     let mut sub = if self.eat(":")? {
                         self.binding()?
                     } else {
-                        let nm = if kind_of(&key)? == "str" { item(&key, 2)? } else { c.s("_") };
-                        c.tup(vec![c.k("pname"), nm])?
+                        let nm = match &*key { N::Str(_, s, _) => s.clone(), _ => JStr::from_str("_") };
+                        rc(N::PName(nm))?
                     };
-                    if self.eat("=")? { let d = self.assign()?; sub = c.tup(vec![c.k("pdef"), sub, d])?; }
-                    props.push(c.tup(vec![key, sub])?);
+                    if self.eat("=")? { let d = self.assign()?; sub = rc(N::PDef(sub, d))?; }
+                    props.push((key, sub));
                 }
                 if !self.eat(",")? { break; }
             }
             self.expect("}")?;
-            let l = c.list(props)?;
-            return c.tup(vec![c.k("pobj"), l, rest]);
+            return rc(N::PObj(props, rest));
         }
         Err(Er::Parse)
     }
 
-    fn to_pattern(&mut self, e: &N<'py>) -> R<N<'py>> {
+    fn to_pattern(&mut self, e: &P) -> R<P> {
         enter!(self);
         let r = self.to_pattern_(e);
         self.rd -= 1;
         r
     }
 
-    fn to_pattern_(&mut self, e: &N<'py>) -> R<N<'py>> {
-        let c = self.cx();
-        let k = kind_of(e)?;
-        if k == "name" { let n = item(e, 2)?; return c.tup(vec![c.k("pname"), n]); }
-        if k == "member" { return c.tup(vec![c.k("pmember"), e.clone()]); }
-        if k == "arr" {
-            let mut out = vec![];
-            for x in item(e, 2)?.try_iter().map_err(|_| Er::Bail)? {
-                let x = x.map_err(|_| Er::Bail)?;
-                if x.is_none() { out.push(c.none()); continue; }
-                if kind_of(&x)? == "spread" {
-                    let p = self.to_pattern(&item(&x, 2)?)?;
-                    out.push(c.tup(vec![c.k("prest"), p])?);
-                } else {
-                    out.push(self.to_pattern(&x)?);
+    fn to_pattern_(&mut self, e: &P) -> R<P> {
+        match &**e {
+            N::Name(_, n, _) => rc(N::PName(n.clone())),
+            N::Member(..) => rc(N::PMember(e.clone())),
+            N::Arr(_, items) => {
+                let mut out = vec![];
+                for x in items {
+                    if let N::Spread(_, inner) = &**x {
+                        let p = self.to_pattern(inner)?;
+                        out.push(Some(rc(N::PRest(p))?));
+                    } else {
+                        out.push(Some(self.to_pattern(x)?));
+                    }
                 }
+                rc(N::PArr(out))
             }
-            let l = c.list(out)?;
-            return c.tup(vec![c.k("parr"), l]);
-        }
-        if k == "obj" {
-            let mut props = vec![];
-            let mut rest = c.none();
-            for p in item(e, 2)?.try_iter().map_err(|_| Er::Bail)? {
-                let p = p.map_err(|_| Er::Bail)?;
-                let kind = kind_of(&p)?;
-                let key = item(&p, 1)?;
-                if kind == "spread" {
-                    rest = self.to_pattern(&key)?;
-                } else {
-                    let val = item(&p, 2)?;
-                    let pv = self.to_pattern(&val)?;
-                    props.push(c.tup(vec![key, pv])?);
+            N::Obj(_, props) => {
+                let mut ps = vec![];
+                let mut rest = None;
+                for (spread, key, val) in props {
+                    if *spread {
+                        rest = Some(self.to_pattern(key)?);
+                    } else {
+                        let val = val.as_ref().ok_or(Er::Bail)?;
+                        let pv = self.to_pattern(val)?;
+                        ps.push((key.clone(), pv));
+                    }
                 }
+                rc(N::PObj(ps, rest))
             }
-            let l = c.list(props)?;
-            return c.tup(vec![c.k("pobj"), l, rest]);
+            N::Assign(_, o, l, r) if *o == "=" => {
+                let p = self.to_pattern(l)?;
+                rc(N::PDef(p, r.clone()))
+            }
+            _ => Err(Er::Parse),
         }
-        if k == "assign" && item(e, 2)?.extract::<String>().map(|s| s == "=").unwrap_or(false) {
-            let p = self.to_pattern(&item(e, 3)?)?;
-            let d = item(e, 4)?;
-            return c.tup(vec![c.k("pdef"), p, d]);
-        }
-        Err(Er::Parse)
     }
 
     // ------------------------------------------------------------------ functions and classes
-    fn params(&mut self) -> R<N<'py>> {
+    fn params(&mut self) -> R<Vec<P>> {
         enter!(self);
-        let c = self.cx();
         self.expect("(")?;
         let mut ps = vec![];
         while !self.is_(")")? && self.tok()?.t != "eof" {
             if self.eat("...")? {
                 let b = self.binding()?;
-                ps.push(c.tup(vec![c.k("prest"), b])?);
+                ps.push(rc(N::PRest(b))?);
             } else {
                 let mut b = self.binding()?;
-                if self.eat("=")? { let d = self.assign()?; b = c.tup(vec![c.k("pdef"), b, d])?; }
+                if self.eat("=")? { let d = self.assign()?; b = rc(N::PDef(b, d))?; }
                 ps.push(b);
             }
             if !self.eat(",")? { break; }
         }
         self.expect(")")?;
         self.rd -= 1;
-        c.list(ps)
+        Ok(ps)
     }
 
-    fn function(&mut self) -> R<N<'py>> {
+    fn function(&mut self) -> R<P> {
         enter!(self);
         let c = self.cx();
         let pos = self.tok()?.pos;
         self.eat("async")?;
         self.expect("function")?;
         self.eat("*")?;
-        let mut name = c.none();
-        if self.tok()?.t == "name" && !self.is_("(")? { name = c.tv(self.next()?)?; }
+        let mut name = None;
+        if self.tok()?.t == "name" && !self.is_("(")? { name = Some(c.tvs(self.next()?)?); }
         let ps = self.params()?;
         let body = self.block()?;
         self.rd -= 1;
-        c.tup(vec![c.k("func"), c.int(pos), name, ps, body, c.none()])
+        rc(N::Func(Func { pos, name, params: ps, body: Some(body), expr: None }))
     }
 
-    fn arrow(&mut self) -> R<N<'py>> {
+    fn arrow(&mut self) -> R<P> {
         enter!(self);
         let c = self.cx();
         let pos = self.tok()?.pos;
@@ -674,22 +721,21 @@ impl<'a, 'py> P<'a, 'py> {
         let ps = if self.is_("(")? {
             self.params()?
         } else {
-            let n = c.tv(self.next()?)?;
-            let p = c.tup(vec![c.k("pname"), n])?;
-            c.list(vec![p])?
+            let n = c.tvs(self.next()?)?;
+            vec![rc(N::PName(n))?]
         };
         self.expect("=>")?;
         if self.is_("{")? {
             let b = self.block()?;
             self.rd -= 1;
-            return c.tup(vec![c.k("func"), c.int(pos), c.none(), ps, b, c.none()]);
+            return rc(N::Func(Func { pos, name: None, params: ps, body: Some(b), expr: None }));
         }
         let old = self.no_in;
         self.no_in = false;
         let e = self.assign()?;
         self.no_in = old;
         self.rd -= 1;
-        c.tup(vec![c.k("func"), c.int(pos), c.none(), ps, c.none(), e])
+        rc(N::Func(Func { pos, name: None, params: ps, body: None, expr: Some(e) }))
     }
 
     fn is_arrow(&self) -> R<bool> {
@@ -712,16 +758,16 @@ impl<'a, 'py> P<'a, 'py> {
         Ok(false)
     }
 
-    fn class_(&mut self) -> R<N<'py>> {
+    fn class_(&mut self) -> R<P> {
         enter!(self);
         let c = self.cx();
         let pos = self.tok()?.pos;
         self.expect("class")?;
-        let mut name = c.none();
+        let mut name = None;
         let tk = self.tok()?;
-        if tk.t == "name" && Self::sv(tk) != Some("extends") && !self.is_("{")? { name = c.tv(self.next()?)?; }
-        let mut sup = c.none();
-        if self.eat("extends")? { sup = self.lhs(false)?; }
+        if tk.t == "name" && Self::sv(tk) != Some("extends") && !self.is_("{")? { name = Some(c.tvs(self.next()?)?); }
+        let mut sup = None;
+        if self.eat("extends")? { sup = Some(self.lhs(false)?); }
         self.expect("{")?;
         let mut methods = vec![];
         let mut fields = vec![];
@@ -731,8 +777,7 @@ impl<'a, 'py> P<'a, 'py> {
                 self.i += 1;
                 let p = self.tok()?.pos;
                 let b = self.block()?;
-                let l = c.list(vec![])?;
-                methods.push(c.tup(vec![c.k("func"), c.int(p), c.k("static"), l, b, c.none()])?);
+                methods.push(rc(N::Func(Func { pos: p, name: Some(JStr::from_str("static")), params: vec![], body: Some(b), expr: None }))?);
                 continue;
             }
             while self.tok()?.t == "name" && self.tok_in(&["static", "async", "get", "set"])? && !self.peek_in(&["(", "=", ";", "}"]) {
@@ -745,38 +790,34 @@ impl<'a, 'py> P<'a, 'py> {
             if self.is_("(")? {
                 let ps = self.params()?;
                 let body = self.block()?;
-                let mname = if kind_of(&key)? == "str" { item(&key, 2)? } else { c.none() };
-                methods.push(c.tup(vec![c.k("func"), c.int(mpos), mname, ps, body, c.none()])?);
+                let mname = match &*key { N::Str(_, s, _) => Some(s.clone()), _ => None };
+                methods.push(rc(N::Func(Func { pos: mpos, name: mname, params: ps, body: Some(body), expr: None }))?);
             } else {
                 if self.eat("=")? { fields.push(self.assign()?); }
                 self.semi()?;
             }
         }
         self.expect("}")?;
-        let ml = c.list(methods)?;
-        let fl = c.list(fields)?;
         self.rd -= 1;
-        c.tup(vec![c.k("class"), c.int(pos), name, sup, ml, fl])
+        rc(N::Class(Class { pos, name, sup, methods, fields }))
     }
 
     // ------------------------------------------------------------------ expressions
-    fn expression(&mut self) -> R<N<'py>> {
+    fn expression(&mut self) -> R<P> {
         enter!(self);
-        let c = self.cx();
         let pos = self.tok()?.pos;
         let e = self.assign()?;
         if self.is_(",")? {
             let mut seq = vec![e];
             while self.eat(",")? { seq.push(self.assign()?); }
-            let l = c.list(seq)?;
             self.rd -= 1;
-            return c.tup(vec![c.k("seq"), c.int(pos), l]);
+            return rc(N::Seq(pos, seq));
         }
         self.rd -= 1;
         Ok(e)
     }
 
-    fn assign(&mut self) -> R<N<'py>> {
+    fn assign(&mut self) -> R<P> {
         enter!(self);
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH { return Err(Er::Parse); }
@@ -785,19 +826,17 @@ impl<'a, 'py> P<'a, 'py> {
         r
     }
 
-    fn assign_(&mut self) -> R<N<'py>> {
-        let c = self.cx();
+    fn assign_(&mut self) -> R<P> {
         if self.is_arrow()? { return self.arrow(); }
         let pos = self.tok()?.pos;
         if self.is_t("yield", "name")? {
             self.i += 1;
             self.eat("*")?;
             if self.is_(")")? || self.is_("]")? || self.is_("}")? || self.is_(",")? || self.is_(";")? || self.tok()?.nl {
-                let u = c.undef.clone();
-                return c.tup(vec![c.k("lit"), c.int(pos), u]);
+                return rc(N::Lit(pos, Lit::Undef));
             }
             let a = self.assign()?;
-            return c.tup(vec![c.k("unary"), c.int(pos), c.k("await"), a]);
+            return rc(N::Unary(pos, "await", a));
         }
         let left = self.conditional()?;
         let t = self.tok()?;
@@ -805,22 +844,17 @@ impl<'a, 'py> P<'a, 'py> {
         if t.t == "punc" && ASSIGN.contains(&tv) {
             self.i += 1;
             let right = self.assign()?;
-            if tv == "=" {
-                let lk = kind_of(&left)?;
-                if lk == "arr" || lk == "obj" {
-                    let p = self.to_pattern(&left)?;
-                    return c.tup(vec![c.k("destruct"), c.int(pos), p, right]);
-                }
+            if tv == "=" && matches!(&*left, N::Arr(..) | N::Obj(..)) {
+                let p = self.to_pattern(&left)?;
+                return rc(N::Destruct(pos, p, right));
             }
-            let op = c.s(tv);
-            return c.tup(vec![c.k("assign"), c.int(pos), op, left, right]);
+            return rc(N::Assign(pos, op(tv), left, right));
         }
         Ok(left)
     }
 
-    fn conditional(&mut self) -> R<N<'py>> {
+    fn conditional(&mut self) -> R<P> {
         enter!(self);
-        let c = self.cx();
         let pos = self.tok()?.pos;
         let test = self.binary(0)?;
         if self.is_("?")? && self.tok()?.t == "punc" {
@@ -832,38 +866,38 @@ impl<'a, 'py> P<'a, 'py> {
             self.expect(":")?;
             let b = self.assign()?;
             self.rd -= 1;
-            return c.tup(vec![c.k("cond"), c.int(pos), test, a, b]);
+            return rc(N::Cond(pos, test, a, b));
         }
         self.rd -= 1;
         Ok(test)
     }
 
-    fn binary(&mut self, min_prec: i64) -> R<N<'py>> {
+    fn binary(&mut self, min_prec: i64) -> R<P> {
         enter!(self);
-        let c = self.cx();
         let mut left = self.unary()?;
         loop {
             let t = self.tok()?;
-            let op = match (t.t, Self::sv(t)) {
+            let o = match (t.t, Self::sv(t)) {
                 ("punc", Some(v)) => v,
                 ("name", Some(v)) if v == "instanceof" || v == "in" => v,
                 _ => break,
             };
-            if op == "in" && self.no_in { break; }
-            let p = match binary_prec(op) { Some(p) if p >= min_prec => p, _ => break };
+            if o == "in" && self.no_in { break; }
+            let p = match binary_prec(o) { Some(p) if p >= min_prec => p, _ => break };
             self.i += 1;
-            let right = self.binary(if op == "**" { p } else { p + 1 })?;
-            let kind = if op == "&&" || op == "||" || op == "??" { "logic" } else { "bin" };
-            let opv = c.s(op);
-            left = c.tup(vec![c.k(kind), c.int(t.pos), opv, left, right])?;
+            let right = self.binary(if o == "**" { p } else { p + 1 })?;
+            left = if o == "&&" || o == "||" || o == "??" {
+                rc(N::Logic(t.pos, op(o), left, right))?
+            } else {
+                rc(N::Bin(t.pos, op(o), left, right))?
+            };
         }
         self.rd -= 1;
         Ok(left)
     }
 
-    fn unary(&mut self) -> R<N<'py>> {
+    fn unary(&mut self) -> R<P> {
         enter!(self);
-        let c = self.cx();
         let t = self.tok()?;
         let v = Self::sv(t).unwrap_or("");
         let pk = self.peek();
@@ -877,23 +911,22 @@ impl<'a, 'py> P<'a, 'py> {
             let u = self.unary()?;
             self.depth -= 1;
             self.rd -= 1;
-            let opv = c.s(v);
-            return c.tup(vec![c.k("unary"), c.int(t.pos), opv, u]);
+            return rc(N::Unary(t.pos, op(v), u));
         }
         let e = self.lhs(false)?;
         let tk = self.tok()?;
         if tk.t == "punc" && (Self::sv(tk) == Some("++") || Self::sv(tk) == Some("--")) && !tk.nl {
-            let n = c.tv(self.next()?)?;
+            let n = self.next()?;
+            let o = op(Self::sv(n).unwrap_or(""));
             self.rd -= 1;
-            return c.tup(vec![c.k("update"), c.int(t.pos), e, n]);
+            return rc(N::Update(t.pos, e, o));
         }
         self.rd -= 1;
         Ok(e)
     }
 
-    fn args(&mut self) -> R<N<'py>> {
+    fn args(&mut self) -> R<Vec<P>> {
         enter!(self);
-        let c = self.cx();
         self.expect("(")?;
         let mut out = vec![];
         let old = self.no_in;
@@ -902,7 +935,7 @@ impl<'a, 'py> P<'a, 'py> {
             if self.eat("...")? {
                 let p = self.tok()?.pos;
                 let a = self.assign()?;
-                out.push(c.tup(vec![c.k("spread"), c.int(p), a])?);
+                out.push(rc(N::Spread(p, a))?);
             } else {
                 out.push(self.assign()?);
             }
@@ -911,10 +944,10 @@ impl<'a, 'py> P<'a, 'py> {
         self.no_in = old;
         self.expect(")")?;
         self.rd -= 1;
-        c.list(out)
+        Ok(out)
     }
 
-    fn lhs(&mut self, no_call: bool) -> R<N<'py>> {
+    fn lhs(&mut self, no_call: bool) -> R<P> {
         enter!(self);
         let c = self.cx();
         let t = self.tok()?;
@@ -923,12 +956,11 @@ impl<'a, 'py> P<'a, 'py> {
             self.i += 1;
             if self.eat(".")? {
                 self.next()?;
-                let u = c.undef.clone();
-                e = c.tup(vec![c.k("lit"), c.int(t.pos), u])?;
+                e = rc(N::Lit(t.pos, Lit::Undef))?;
             } else {
                 let callee = self.lhs(true)?;
-                let a = if self.is_("(")? { self.args()? } else { c.list(vec![])? };
-                e = c.tup(vec![c.k("new"), c.int(t.pos), callee, a])?;
+                let a = if self.is_("(")? { self.args()? } else { vec![] };
+                e = rc(N::New(t.pos, callee, a))?;
             }
         } else {
             e = self.primary()?;
@@ -941,22 +973,22 @@ impl<'a, 'py> P<'a, 'py> {
                 if v == "?." && self.is_("(")? {
                     if no_call { break; }
                     let a = self.args()?;
-                    e = c.tup(vec![c.k("call"), c.int(t.pos), e, a])?;
+                    e = rc(N::Call(t.pos, e, a))?;
                     continue;
                 }
                 if v == "?." && self.is_("[")? {
                     self.i += 1;
                     let k = self.expression()?;
                     self.expect("]")?;
-                    e = c.tup(vec![c.k("member"), c.int(t.pos), e, k, c.b(true)])?;
+                    e = rc(N::Member(t.pos, e, k, true))?;
                     continue;
                 }
                 self.eat("#")?;
                 let nt = self.next()?;
                 if nt.t != "name" { return Err(Er::Parse); }
-                let nv = c.tv(nt)?;
-                let key = c.tup(vec![c.k("str"), c.int(nt.pos), nv, c.b(nt.esc)])?;
-                e = c.tup(vec![c.k("member"), c.int(t.pos), e, key, c.b(false)])?;
+                let nv = c.tvs(nt)?;
+                let key = rc(N::Str(nt.pos, nv, nt.esc))?;
+                e = rc(N::Member(t.pos, e, key, false))?;
             } else if t.t == "punc" && v == "[" {
                 self.i += 1;
                 let old = self.no_in;
@@ -964,14 +996,13 @@ impl<'a, 'py> P<'a, 'py> {
                 let k = self.expression()?;
                 self.no_in = old;
                 self.expect("]")?;
-                e = c.tup(vec![c.k("member"), c.int(t.pos), e, k, c.b(true)])?;
+                e = rc(N::Member(t.pos, e, k, true))?;
             } else if t.t == "punc" && v == "(" && !no_call {
                 let a = self.args()?;
-                e = c.tup(vec![c.k("call"), c.int(t.pos), e, a])?;
+                e = rc(N::Call(t.pos, e, a))?;
             } else if t.t == "tmpl" && !no_call {
                 let p = self.primary()?;
-                let l = c.list(vec![p])?;
-                e = c.tup(vec![c.k("call"), c.int(t.pos), e, l])?;
+                e = rc(N::Call(t.pos, e, vec![p]))?;
             } else if t.t == "punc" && v == "!" && !t.nl && self.peek_in(&[".", "[", "(", ")", ";", ","]) {
                 self.i += 1;
             } else {
@@ -982,22 +1013,22 @@ impl<'a, 'py> P<'a, 'py> {
         Ok(e)
     }
 
-    fn prop_key(&mut self) -> R<N<'py>> {
+    fn prop_key(&mut self) -> R<P> {
         enter!(self);
         let c = self.cx();
         let t = self.tok()?;
         if t.t == "name" || t.t == "str" {
             self.i += 1;
-            let v = c.tv(t)?;
+            let v = c.tvs(t)?;
             self.rd -= 1;
-            return c.tup(vec![c.k("str"), c.int(t.pos), v, c.b(t.esc)]);
+            return rc(N::Str(t.pos, v, t.esc));
         }
         if t.t == "num" {
             self.i += 1;
-            let n = c.tv(t)?;
-            let s = c.num_str.call1((n,)).map_err(|_| Er::Bail)?;
+            let n = c.num(t)?;
+            let s = lit_num_str(c.py, &n).ok_or(Er::Bail)?;
             self.rd -= 1;
-            return c.tup(vec![c.k("str"), c.int(t.pos), s, c.b(false)]);
+            return rc(N::Str(t.pos, s, false));
         }
         if self.eat("[")? {
             let k = self.assign()?;
@@ -1008,44 +1039,41 @@ impl<'a, 'py> P<'a, 'py> {
         Err(Er::Parse)
     }
 
-    fn primary(&mut self) -> R<N<'py>> {
+    fn primary(&mut self) -> R<P> {
         enter!(self);
         let r = self.primary_();
         if r.is_ok() { self.rd -= 1; }
         r
     }
 
-    fn primary_(&mut self) -> R<N<'py>> {
+    fn primary_(&mut self) -> R<P> {
         let c = self.cx();
         let t = self.tok()?;
         let pos = t.pos;
         match t.t {
-            "num" => { self.i += 1; let v = c.tv(t)?; return c.tup(vec![c.k("lit"), c.int(pos), v]); }
-            "str" => { self.i += 1; let v = c.tv(t)?; return c.tup(vec![c.k("str"), c.int(pos), v, c.b(t.esc)]); }
+            "num" => { self.i += 1; let v = c.num(t)?; return rc(N::Lit(pos, v)); }
+            "str" => { self.i += 1; let v = c.tvs(t)?; return rc(N::Str(pos, v, t.esc)); }
             "regex" => {
                 self.i += 1;
-                if let V::R(b, f) = &t.v { let b = c.chars(b)?; let f = c.chars(f)?; return c.tup(vec![c.k("regex"), c.int(pos), b, f]); }
+                if let V::R(b, f) = &t.v { return rc(N::Regex(pos, JStr::from_cps(b), JStr::from_cps(f))); }
                 return Err(Er::Bail);
             }
             "tmpl" => {
                 self.i += 1;
                 let (parts, exprs) = match &t.v { V::T(p, e) => (p, e), _ => return Err(Er::Bail) };
-                let mut ps = vec![];
-                for p in parts { ps.push(c.chars(p)?); }
+                let ps: Vec<JStr> = parts.iter().map(|p| JStr::from_cps(p)).collect();
                 let mut nodes = vec![];
                 for toks in exprs {
-                    let pts = convert_ref(toks).ok_or(Er::Bail)?;
-                    let mut sub = P::new(&pts, self.rd, self.c);
-                    let r = if sub.tok()?.t != "eof" { sub.expression() } else { let e = c.s(""); c.tup(vec![c.k("lit"), c.int(pos), e]) };
+                    let pts: Vec<PT> = toks.iter().map(pt).collect();
+                    let mut sub = Pp::new(&pts, self.rd, self.c);
+                    let r = if sub.tok()?.t != "eof" { sub.expression() } else { rc(N::Lit(pos, Lit::Str(JStr::empty()))) };
                     match r {
                         Ok(n) => nodes.push(n),
-                        Err(Er::Parse) | Err(Er::Index) => nodes.push(c.tup(vec![c.k("unknown"), c.int(pos)])?),
+                        Err(Er::Parse) | Err(Er::Index) => nodes.push(rc(N::Unknown(pos))?),
                         Err(e) => return Err(e),
                     }
                 }
-                let pl = c.list(ps)?;
-                let nl = c.list(nodes)?;
-                return c.tup(vec![c.k("tmpl"), c.int(pos), pl, nl]);
+                return rc(N::Tmpl(pos, ps, nodes));
             }
             "punc" => {
                 let v = Self::sv(t).unwrap_or("");
@@ -1056,7 +1084,7 @@ impl<'a, 'py> P<'a, 'py> {
                     let e = self.expression()?;
                     self.no_in = old;
                     self.expect(")")?;
-                    return c.tup(vec![c.k("paren"), c.int(pos), e]);
+                    return rc(N::Paren(pos, e));
                 }
                 if v == "[" {
                     self.i += 1;
@@ -1064,22 +1092,20 @@ impl<'a, 'py> P<'a, 'py> {
                     while !self.is_("]")? && self.tok()?.t != "eof" {
                         if self.is_(",")? {
                             self.i += 1;
-                            let u = c.undef.clone();
-                            elems.push(c.tup(vec![c.k("lit"), c.int(pos), u])?);
+                            elems.push(rc(N::Lit(pos, Lit::Undef))?);
                             continue;
                         }
                         if self.eat("...")? {
                             let p = self.tok()?.pos;
                             let a = self.assign()?;
-                            elems.push(c.tup(vec![c.k("spread"), c.int(p), a])?);
+                            elems.push(rc(N::Spread(p, a))?);
                         } else {
                             elems.push(self.assign()?);
                         }
                         if !self.eat(",")? { break; }
                     }
                     self.expect("]")?;
-                    let l = c.list(elems)?;
-                    return c.tup(vec![c.k("arr"), c.int(pos), l]);
+                    return rc(N::Arr(pos, elems));
                 }
                 if v == "{" { return self.object(); }
                 if v == "#" { self.i += 1; return self.primary(); }
@@ -1092,34 +1118,33 @@ impl<'a, 'py> P<'a, 'py> {
                         return self.function();
                     }
                     if v == "class" { return self.class_(); }
-                    if v == "this" { self.i += 1; return c.tup(vec![c.k("this"), c.int(pos)]); }
+                    if v == "this" { self.i += 1; return rc(N::This(pos)); }
                     if v == "true" || v == "false" || v == "null" {
                         self.i += 1;
-                        let lit = if v == "null" { c.none() } else { c.b(v == "true") };
-                        return c.tup(vec![c.k("lit"), c.int(pos), lit]);
+                        let lit = if v == "null" { Lit::Null } else { Lit::Bool(v == "true") };
+                        return rc(N::Lit(pos, lit));
                     }
                     if v == "import" {
                         self.i += 1;
                         if self.eat(".")? {
                             self.next()?;
-                            let u = c.undef.clone();
-                            return c.tup(vec![c.k("lit"), c.int(pos), u]);
+                            return rc(N::Lit(pos, Lit::Undef));
                         }
-                        let callee = c.tup(vec![c.k("name"), c.int(pos), c.k("import"), c.b(false)])?;
+                        let callee = rc(N::Name(pos, JStr::from_str("import"), false))?;
                         let a = self.args()?;
-                        return c.tup(vec![c.k("call"), c.int(pos), callee, a]);
+                        return rc(N::Call(pos, callee, a));
                     }
                     if STMT_KEYWORDS.contains(&v) && v != "function" && v != "class" && v != "import" { return Err(Er::Parse); }
                 }
                 self.i += 1;
-                let nv = c.tv(t)?;
-                return c.tup(vec![c.k("name"), c.int(pos), nv, c.b(t.esc)]);
+                let nv = c.tvs(t)?;
+                return rc(N::Name(pos, nv, t.esc));
             }
             _ => Err(Er::Parse),
         }
     }
 
-    fn object(&mut self) -> R<N<'py>> {
+    fn object(&mut self) -> R<P> {
         enter!(self);
         let c = self.cx();
         let pos = self.tok()?.pos;
@@ -1130,7 +1155,7 @@ impl<'a, 'py> P<'a, 'py> {
         while !self.is_("}")? && self.tok()?.t != "eof" {
             if self.eat("...")? {
                 let a = self.assign()?;
-                props.push(c.tup(vec![c.k("spread"), a, c.none()])?);
+                props.push((true, a, None));
             } else {
                 while self.tok()?.t == "name" && self.tok_in(&["async", "get", "set"])? && !self.peek_in(&[",", ":", "(", "}", "="]) {
                     self.i += 1;
@@ -1140,50 +1165,37 @@ impl<'a, 'py> P<'a, 'py> {
                 let key = self.prop_key()?;
                 if self.eat(":")? {
                     let a = self.assign()?;
-                    props.push(c.tup(vec![c.k("kv"), key, a])?);
+                    props.push((false, key, Some(a)));
                 } else if self.is_("(")? {
                     let ps = self.params()?;
                     let body = self.block()?;
-                    let nm = if kind_of(&key)? == "str" { item(&key, 2)? } else { c.none() };
-                    let f = c.tup(vec![c.k("func"), c.int(kt.pos), nm, ps, body, c.none()])?;
-                    props.push(c.tup(vec![c.k("kv"), key, f])?);
+                    let nm = match &*key { N::Str(_, s, _) => Some(s.clone()), _ => None };
+                    let f = rc(N::Func(Func { pos: kt.pos, name: nm, params: ps, body: Some(body), expr: None }))?;
+                    props.push((false, key, Some(f)));
                 } else {
-                    let kv = c.tv(kt)?;
-                    let mut val = c.tup(vec![c.k("name"), c.int(kt.pos), kv, c.b(kt.esc)])?;
+                    let kv = c.tvs(kt)?;
+                    let mut val = rc(N::Name(kt.pos, kv, kt.esc))?;
                     if self.eat("=")? {
                         let a = self.assign()?;
-                        val = c.tup(vec![c.k("assign"), c.int(kt.pos), c.k("="), val, a])?;
+                        val = rc(N::Assign(kt.pos, "=", val, a))?;
                     }
-                    props.push(c.tup(vec![c.k("kv"), key, val])?);
+                    props.push((false, key, Some(val)));
                 }
             }
             if !self.eat(",")? { break; }
         }
         self.no_in = old;
         self.expect("}")?;
-        let l = c.list(props)?;
         self.rd -= 1;
-        c.tup(vec![c.k("obj"), c.int(pos), l])
+        rc(N::Obj(pos, props))
     }
 }
 
-fn convert_ref(toks: &[Tok]) -> Option<Vec<PT>> {
-    let mut out = Vec::with_capacity(toks.len());
-    for t in toks {
-        let s = match &t.v { V::S(v) => Some(chars_to_string(v)?), _ => None };
-        out.push(PT { t: t.t, s, v: t.v.clone(), pos: t.pos, nl: t.nl, esc: t.esc });
-    }
-    Some(out)
-}
-
-/// Python's cycle collector held off while it lives, then put back as it was. The parser makes a tree (tuples, lists,
-/// strings, numbers: no reference cycles, so nothing for the collector to free), and each collection it set off on the
-/// way walked every object made so far again: half the parse time. What is collected and when memory comes back is
-/// unchanged; the next collection simply runs after the parse.
-struct GcPause(bool);
+/// Python's cycle collector held off while it lives, then put back as it was.
+pub(crate) struct GcPause(bool);
 
 impl GcPause {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         GcPause(unsafe { pyo3::ffi::PyGC_Disable() } == 1)
     }
 }
@@ -1196,24 +1208,31 @@ impl Drop for GcPause {
     }
 }
 
+/// the statements of src as Rust nodes, or None (declined: js.py parses it). num: js._num, for the number forms not
+/// read here; frames_left: the Python frames js.py's parser would have left
+pub(crate) fn parse_rs(py: Python<'_>, src: &str, num: Option<Bound<'_, PyAny>>, frames_left: usize) -> Option<Vec<P>> {
+    let (toks, _) = lex_tokens(py, src);
+    let mut toks: Vec<PT> = toks.iter().map(pt).collect();
+    if toks.last().map(|t| t.t != "eof").unwrap_or(true) {
+        let pos = toks.last().map(|t| t.pos).unwrap_or(0);
+        toks.push(PT { t: "eof", s: None, js: None, v: V::Eof, pos, nl: false, esc: false });
+    }
+    let cx = Ctx { py, num, limit: frames_left.min(3000) };
+    let mut p = Pp::new(&toks, 0, &cx);
+    p.program().ok()
+}
+
 /// js_parse(src, num, num_str, undef, frames_left) -> the statement list js.parse(src) gives, or None (declined: the
 /// caller parses with js.py). num / num_str: js._num / js._num_str; undef: js.UNDEF; frames_left: how many Python
 /// frames the caller has left before its recursion limit.
 #[pyfunction]
 pub fn js_parse<'py>(py: Python<'py>, src: &Bound<'py, PyString>, num: Bound<'py, PyAny>, num_str: Bound<'py, PyAny>,
                      undef: Bound<'py, PyAny>, frames_left: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let _ = num_str;
     let s = match src.to_str() { Ok(s) => s, Err(_) => return Ok(None) };
     let _gc = GcPause::new();
-    let (toks, _) = lex_tokens(py, s);
-    let mut toks = match convert(toks) { Some(t) => t, None => return Ok(None) };
-    if toks.last().map(|t| t.t != "eof").unwrap_or(true) {
-        let pos = toks.last().map(|t| t.pos).unwrap_or(0);
-        toks.push(PT { t: "eof", s: None, v: V::Eof, pos, nl: false, esc: false });
-    }
-    let cx = Ctx { py, num, num_str, undef, strs: RefCell::new(HashMap::new()), limit: frames_left.min(3000) };
-    let mut p = P::new(&toks, 0, &cx);
-    match p.program() {
-        Ok(stmts) => Ok(Some(PyList::new(py, stmts)?.into_any())),
-        Err(_) => Ok(None),
-    }
+    let Some(stmts) = parse_rs(py, s, Some(num), frames_left) else { return Ok(None) };
+    let tp = ToPy { py, undef };
+    let v = stmts.iter().map(|n| tp.node(n)).collect::<PyResult<Vec<_>>>()?;
+    Ok(Some(PyList::new(py, v)?.into_any()))
 }
