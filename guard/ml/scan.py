@@ -172,7 +172,10 @@ def scan(name, version=None, artifact_path=None, top_k=3, meta_path=None, handof
         with open(handoff_path, encoding="utf-8") as fh:
             h = json.load(fh)
         art = (h.get("artifact") or {}).get("path")
-        feat = compute_from_release(name, version or h["version"], h["proj"], h["rel"], artifact_path=art, now=now)
+        feat = compute_from_release(name, version or h["version"], h["proj"], h["rel"], artifact_path=art, now=now,
+                                    known=h.get("ml_file_features"))
+        if art and feat["code_source"] == art and (h.get("artifact") or {}).get("filename"):
+            feat["code_source"] = h["artifact"]["filename"]       # the release file's name, not where it was saved
     elif meta_path:  # demo / offline: a metadata file instead of PyPI
         with open(meta_path, encoding="utf-8") as fh:
             meta = json.load(fh)

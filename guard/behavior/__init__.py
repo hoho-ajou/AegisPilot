@@ -68,6 +68,7 @@ class Context:
         self.limits = self.pol.limits
         self.deadline = deadline if deadline is not None else time.monotonic() + float(self.limits["seconds"])
         self.facts: dict[tuple, str] = {}          # (finding, phase, file, line) -> detail
+        self.ml_files = None                       # ml_files.Collector while the ML model wants the files' numbers
         self.downloaded: set[str] = set()          # paths the code writes fetched data to (normalized)
         self.executable: set[str] = set()
         self.written: dict[str, str] = {}          # path (normalized) -> the text the code writes there (a script it runs)
@@ -357,6 +358,11 @@ class Context:
             raw = path.read_bytes()
         except OSError:
             return None
+        if self.ml_files is not None:              # the ML model's numbers of this file (ml_files), on a worker thread
+            try:
+                self.ml_files.add(raw, rel)
+            except Exception:                      # noqa: BLE001 - the model then computes the file itself
+                pass
         text, codec = decode_python(raw)
         if codec:
             self.emit("encoded_source", phase, rel, 1, f"source encoding declared as {codec}")
@@ -723,15 +729,29 @@ class _GcFrozen:
 
 
 def analyze_files(files: list[Path], features, deadline: float | None = None, stop=None) -> Context:
-    """Run the front ends over the package files; returns the Context with the facts. Never raises."""
-    with _GcFrozen() as gcf:
-        return _analyze_files(files, features, deadline, stop, gcf)
+    """Run the front ends over the package files; returns the Context with the facts. Never raises.
+    features.ml_code_wanted (scan_engine): the Python files' ML numbers are computed as they are read and left in
+    features.ml_file_features (ml_files)."""
+    col = None
+    if features is not None and getattr(features, "__dict__", {}).get("ml_code_wanted"):
+        try:
+            import ml_files
+            col = ml_files.Collector()
+        except Exception:                                    # noqa: BLE001 - the model computes every file itself
+            col = None
+    try:
+        with _GcFrozen() as gcf:
+            return _analyze_files(files, features, deadline, stop, gcf, col)
+    finally:
+        if col is not None:
+            features.ml_file_features = col.result()    # not a dataclass field: never written to a record
 
 
-def _analyze_files(files: list[Path], features, deadline, stop, gcf: _GcFrozen) -> Context:
+def _analyze_files(files: list[Path], features, deadline, stop, gcf: _GcFrozen, ml_col=None) -> Context:
     from . import js, python
     ctx = Context(deadline)
     ctx.gc_keep = gcf.keep
+    ctx.ml_files = ml_col
     lim = ctx.limits
     try:
         import rule_engine

@@ -459,6 +459,7 @@ mod pydump;
 mod pyobj;
 mod pytree;
 mod rules;
+mod mlfeat;
 
 #[pymodule]
 fn aegis_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -477,6 +478,7 @@ fn aegis_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pydump::py_parse_ok, m)?)?;
     m.add_function(wrap_pyfunction!(pyobj::py_parse, m)?)?;
     m.add_function(wrap_pyfunction!(pytree::py_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(mlfeat::ml_file_features, m)?)?;
     m.add("UNIDATA", tables::UNIDATA)?;
     Ok(())
 }

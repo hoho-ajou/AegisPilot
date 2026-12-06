@@ -128,8 +128,9 @@ def pick_artifact(files):
     return files[0] if files else None
 
 
-def code_part(rel, artifact_path=None):
-    """The code features, or None when they cannot be computed."""
+def code_part(rel, artifact_path=None, known=None):
+    """The code features, or None when they cannot be computed. known: per-file numbers the guard already computed
+    (code_features.code_features)."""
     try:
         if artifact_path:
             with open(artifact_path, "rb") as fh:
@@ -141,7 +142,7 @@ def code_part(rel, artifact_path=None):
                 return None, "no release file of 20MB or less"
             data = _get(f["url"], 60, MAX_ARTIFACT)
             fname = f["filename"]
-        feats = code_features(data)
+        feats = code_features(data, known=known)
         del data
         return feats, fname
     except Exception as e:
@@ -155,7 +156,7 @@ def compute(name, version=None, artifact_path=None, with_code=True, now=None):
     return compute_from_release(name, version, proj, rel, artifact_path, with_code, _t0=t0, now=now)
 
 
-def compute_from_release(name, version, proj, rel, artifact_path=None, with_code=True, _t0=None, now=None):
+def compute_from_release(name, version, proj, rel, artifact_path=None, with_code=True, _t0=None, now=None, known=None):
     """From PyPI JSON already fetched (proj = the project, rel = the release); PyPI is not asked again. With
     artifact_path that file is read, otherwise the release file is downloaded (sdist first, 20MB or less).
     now: the scan time for age_days (default: the current time)."""
@@ -164,7 +165,7 @@ def compute_from_release(name, version, proj, rel, artifact_path=None, with_code
     raw = {**upload_features(proj, rel, now), **pack_features(rel)}
     code_ok, code_src = False, None
     if with_code:
-        feats, code_src = code_part(rel, artifact_path)
+        feats, code_src = code_part(rel, artifact_path, known)
         if feats is not None:
             raw.update(feats)
             code_ok = True

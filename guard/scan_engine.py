@@ -441,6 +441,11 @@ def scan_package(name: str, version: str | None = None) -> Verdict:
     ml_artifact_policy = os.environ.get("AEGIS_ML_ARTIFACT", "model")   # "installed": hand the ML model the file we analyze; "model": it picks its own (sdist first)
     rel_box: dict = {}
 
+    # the model reads code (a release file of 20 MB or less): the analysis computes its per-file numbers (ml_files)
+    ml_code_wanted = os.environ.get("AEGIS_ML") != "0" and \
+        _ml_file((meta.get("releases") or {}).get(resolved) or []) is not None
+    if ml_code_wanted:
+        features.ml_code_wanted = True                      # not a dataclass field: never written to a record
     def fetch(dest: Path, art: dict) -> list:
         _, files = pypi.fetch(name, version, dest, art, meta)
         features.artifact, features.artifact_kind = art.get("artifact"), art.get("artifact_kind")
@@ -472,7 +477,31 @@ def scan_package(name: str, version: str | None = None) -> Verdict:
             art["fetched"].wait(60)
             if art.get("archive_path"):
                 handoff["artifact"] = {"path": art["archive_path"], "filename": art.get("artifact"), "kind": art.get("artifact_kind")}
-        return _ml_predict(name, resolved or version, handoff, stop=stop)
+        own = None
+        if ml_code_wanted:
+            # the model's numbers of the Python files the analysis reads come from the analysis (ml_files); the
+            # model's own release file is downloaded here meanwhile, and the model computes only the files the
+            # analysis did not read
+            import ml_files
+            f = ml_files.ml_file(rel_box["rel"].get("urls") or [])
+            if handoff["artifact"] is None and f is not None:
+                try:
+                    own = tempfile.TemporaryDirectory()
+                    p = ml_files.download(f, Path(own.name), stop)
+                    handoff["artifact"] = {"path": str(p), "filename": f.get("filename"), "kind": f.get("packagetype")}
+                except Exception:                     # noqa: BLE001 - the model downloads it itself
+                    pass
+            while not art["analyzed"].wait(0.2):
+                if stop.is_set():
+                    return None
+            known = features.__dict__.get("ml_file_features")
+            if known:
+                handoff["ml_file_features"] = known
+        try:
+            return _ml_predict(name, resolved or version, handoff, stop=stop)
+        finally:
+            if own is not None:
+                own.cleanup()
 
     def finish(vulns, ml_result) -> Verdict:
         return _finish(name, meta, features, vulns, ml_result)
@@ -705,7 +734,8 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
     """
     import threading
     from concurrent.futures import ThreadPoolExecutor
-    art: dict = {"fetched": threading.Event(), "release_done": threading.Event(), "archive_ready": None}
+    art: dict = {"fetched": threading.Event(), "release_done": threading.Event(), "analyzed": threading.Event(),
+                 "archive_ready": None}
     art["archive_ready"] = art["fetched"]            # sources/pypi.fetch sets it as soon as the archive is on disk
     if _command_stops(features.name, version):       # another package of this command is already a BLOCK
         return _command_stopped(features)
@@ -734,12 +764,15 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
 
     def artifact_task():
         try:
-            files = fetch(Path(tmp.name), art)
-            art["files"] = files
-            features.skipped_members = list(art.get("skipped", []))
+            try:
+                files = fetch(Path(tmp.name), art)
+                art["files"] = files
+                features.skipped_members = list(art.get("skipped", []))
+            finally:
+                art["fetched"].set()                 # never leave the ML stage waiting
+            static_analysis(files, features, stop)
         finally:
-            art["fetched"].set()                     # never leave the ML stage waiting
-        static_analysis(files, features, stop)
+            art["analyzed"].set()                    # the ML stage may wait for the analysis' per-file numbers
 
     def release_task():
         try:
@@ -794,6 +827,8 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
     finally:
         features.__dict__.pop("capability_collector", None)    # left on an early return: never part of the result
         tmp.cleanup()
+        features.__dict__.pop("ml_file_features", None)
+        features.__dict__.pop("ml_code_wanted", None)
 
 
 def _pick_alternative(features: ScanFeatures, verdict: Verdict, ecosystem: str, meta: dict, times=None) -> None:
