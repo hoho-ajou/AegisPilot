@@ -3190,8 +3190,14 @@ class NativeBail(BaseException):
 
 
 def _pad(n, fn, *args):
-    """fn(*args) n Python frames deeper: code the compiled walk calls sees as many frames below it as it would here."""
-    return fn(*args) if n <= 0 else _pad(n - 1, fn, *args)
+    """fn(*args) n Python frames deeper: code the compiled walk calls sees as many frames below it as it would here.
+    The frames are _pad's and n of _down's (fixed arguments: a cheap call per frame, no tuple rebuilt per level); a
+    RecursionError comes at the same depth as with n + 1 frames of _pad."""
+    return fn(*args) if n <= 0 else _down(n - 1, fn, args)
+
+
+def _down(k, fn, args):
+    return fn(*args) if k <= 0 else _down(k - 1, fn, args)
 
 
 def _js_engine():
