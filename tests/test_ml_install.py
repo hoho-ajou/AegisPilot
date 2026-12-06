@@ -11,6 +11,7 @@ from pathlib import Path
 
 GUARD = Path(__file__).resolve().parents[1] / "guard"
 sys.path.insert(0, str(GUARD))
+tempfile.tempdir = os.path.realpath(tempfile.gettempdir())  # macOS: the temp folder under /var is a link (/private/var)
 with tempfile.TemporaryDirectory() as t:
     t = Path(t)
     os.environ["AEGIS_ML_DIR"] = str(t / "ml")

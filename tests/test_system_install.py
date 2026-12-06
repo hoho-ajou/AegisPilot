@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# where Claude Code reads managed settings (system_install.CLAUDE_MANAGED), below --root
+MANAGED = Path("Library/Application Support/ClaudeCode") if sys.platform == "darwin" else Path("etc/claude-code")
 
 with tempfile.TemporaryDirectory() as t:
     t = Path(t)
@@ -31,7 +33,7 @@ with tempfile.TemporaryDirectory() as t:
     assert (inst / "guard_core.py").is_file() and (inst / "RELEASE_MANIFEST.json").is_file()
     assert any(inst.joinpath("__pycache__").glob("guard_core.*.pyc"))                      # compiled at install time
     assert stat.S_IMODE((inst / "guard_core.py").stat().st_mode) == 0o644 and stat.S_IMODE(inst.stat().st_mode) == 0o755
-    dropin = json.loads((root / "etc" / "claude-code" / "managed-settings.d" / "aegis-pilot.json").read_text())
+    dropin = json.loads((root / MANAGED / "managed-settings.d" / "aegis-pilot.json").read_text())
     cmds = [h["command"] for g in dropin["hooks"]["PreToolUse"] for h in g["hooks"]]
     assert cmds == ["python3 -I /opt/aegis-pilot/hooks/pretooluse_check.py",
                     "python3 -I /opt/aegis-pilot/hooks/pretooluse_editwrite_check.py"], cmds
@@ -60,7 +62,7 @@ with tempfile.TemporaryDirectory() as t:
     assert p.returncode == 1 and "Not installed" in p.stdout and not (t / "root2" / "opt").exists(), p.stdout
     # uninstall removes the guard and the drop-in, not the administrator's config
     p = cli("system-uninstall", "--root", str(root))
-    assert p.returncode == 0 and not inst.exists() and not (root / "etc" / "claude-code" / "managed-settings.d" / "aegis-pilot.json").exists()
+    assert p.returncode == 0 and not inst.exists() and not (root / MANAGED / "managed-settings.d" / "aegis-pilot.json").exists()
     assert (root / "etc" / "aegis" / "config.json").exists()
 
 # a real install runs only from a copy only root can change: a user-owned build is refused (dry-run says so, with the

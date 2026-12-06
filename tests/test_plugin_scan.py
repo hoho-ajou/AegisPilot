@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
+tempfile.tempdir = os.path.realpath(tempfile.gettempdir())  # macOS: the temp folder under /var is a link (/private/var)
 os.environ["AEGIS_ML"] = "0"
 os.environ["AEGIS_MODE"] = "user"      # the approval-window path; auto mode is tests/test_auto_events.py
 import guard_core  # noqa: E402
