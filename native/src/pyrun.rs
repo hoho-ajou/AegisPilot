@@ -9,10 +9,11 @@
 //! results and the exceptions that make python.py skip a statement or an expression are the same.
 //!
 //! Python frames: python.py skips what a RecursionError cuts off. The walk here pushes no Python frames; it counts the
-//! frames python.py would have (VD, shared with jsrun) and, before that count comes near the recursion limit, hands the
+//! frames python.py would have (VD, shared with jsan) and, before that count comes near the recursion limit, hands the
 //! method it is about to run to python.py's own method (Interp.<name>) at the same depth (padded with the frames that
 //! do not exist), so everything near the limit runs exactly as python.py would run it.
-use crate::jsrun::{detect_slots, is_type, slot, BAIL_AT, REG, VD};
+use crate::jsan::{BAIL_AT, REG, VD};
+use crate::pyslots::{detect_slots, is_type, slot};
 use pyo3::exceptions::{
     PyAssertionError, PyAttributeError, PyIndexError, PyKeyError, PyLookupError, PyMemoryError, PyOverflowError,
     PyRecursionError, PySystemError, PyTypeError, PyUnicodeError, PyValueError, PyZeroDivisionError,

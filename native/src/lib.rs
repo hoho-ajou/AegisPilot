@@ -447,8 +447,16 @@ fn memchr_count(b: &[u8]) -> usize {
 }
 
 mod jslex;
-mod jsrun;
+mod jstr;
+mod jsast;
+mod jsval;
+mod jsan;
+mod jsbuiltin;
+mod jsexact;
+mod jsarena;
+mod jsentry;
 mod pyrun;
+mod pyslots;
 mod jsparse;
 mod tables;
 mod pyast;
@@ -469,11 +477,14 @@ fn aegis_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<rules::LinePatterns>()?;
     m.add_function(wrap_pyfunction!(jslex::js_lex, m)?)?;
     m.add_function(wrap_pyfunction!(jsparse::js_parse, m)?)?;
-    m.add_class::<jsrun::JsEngine>()?;
+    m.add_class::<jsentry::JsTree>()?;
+    m.add_function(wrap_pyfunction!(jsentry::js_init, m)?)?;
+    m.add_function(wrap_pyfunction!(jsentry::js_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(jsentry::js_run, m)?)?;
     m.add_class::<pyrun::PyEngine>()?;
     m.add_class::<pyrun::PyMeth>()?;
     m.add_class::<pyrun::PyBoundMeth>()?;
-    m.add_function(wrap_pyfunction!(jsrun::js_hidden, m)?)?;
+    m.add_function(wrap_pyfunction!(jsan::js_hidden, m)?)?;
     m.add_function(wrap_pyfunction!(pydump::py_parse_dump, m)?)?;
     m.add_function(wrap_pyfunction!(pydump::py_parse_ok, m)?)?;
     m.add_function(wrap_pyfunction!(pyobj::py_parse, m)?)?;
