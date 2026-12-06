@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "fancy-regex",
+ "memchr",
  "pyo3",
  "regex",
  "regex-syntax",
