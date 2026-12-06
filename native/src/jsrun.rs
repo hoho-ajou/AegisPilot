@@ -76,12 +76,14 @@ pub struct JsEngine {
     radix: Py<PyAny>,
     is_secret_env: Py<PyAny>,
     try_call: Py<PyAny>,
+    exact: Py<PyAny>,           // behavior.js_exact: PACKAGE_STEPS / FAILS_PER_FUNC, read at each use
     mod_name: Py<PyAny>,
     // byte offsets of the __slots__ of Val (c, tags, ref, meta), Scope (vars, parent) and Func (node, scope, calls) in
     // their instances, measured on this interpreter (None: not measured, read by name)
     vslots: Option<[isize; 4]>,
     sslots: Option<[isize; 2]>,
     fslots: Option<[isize; 3]>,
+    fname: Option<isize>,       // the slot of Func.name
 }
 
 /// Where each named __slots__ attribute of instances of `tp` is stored: found by setting each on a new instance to an
@@ -215,10 +217,12 @@ impl JsEngine {
             radix: attr(js, "_radix")?,
             is_secret_env: attr(js, "is_secret_env")?,
             try_call: attr(exact, "try_call")?,
+            exact: exact.clone().unbind(),
             mod_name: attr(js, "_mod")?,
             vslots: detect_slots(py, &values.getattr("Val")?, &["c", "tags", "ref", "meta"]).map(|v| [v[0], v[1], v[2], v[3]]),
             sslots: detect_slots(py, &js.getattr("Scope")?, &["vars", "parent"]).map(|v| [v[0], v[1]]),
             fslots: detect_slots(py, &js.getattr("Func")?, &["node", "scope", "name", "calls"]).map(|v| [v[0], v[1], v[3]]),
+            fname: detect_slots(py, &js.getattr("Func")?, &["node", "scope", "name", "calls"]).map(|v| v[2]),
         })
     }
 
@@ -1539,9 +1543,28 @@ fn concat_<'py>(a: &A<'_, 'py>, parts: &[B<'py>]) -> R<B<'py>> {
         return a.vt(&s, &tags);
     }
     let hint = empty.call_method1(intern!(py, "join"), (texts,))?.get_slice_str(600)?;
-    let pt = g!(a, path_tags).call1((&hint,))?;
+    let pt = path_tags(a, &hint)?;
     let t = a.tor(&tags, &pt)?;
     a.novm(&t, &a.none(), &a.dict1(intern!(py, "partial"), &hint)?)
+}
+
+/// js._path_tags(hint) for a str: its own first test made here (empty, or no '/' or '\' and no "currentversion" in
+/// hint.lower(): nothing), the rest by js.py. Only ASCII letters lower to the letters of "currentversion" alone (U+0130
+/// lowers to two characters), so an ASCII case-insensitive search answers that test exactly.
+fn path_tags<'py>(a: &A<'_, 'py>, hint: &B<'py>) -> R<B<'py>> {
+    // a str with a lone surrogate (no UTF-8 form) goes to js.py
+    if let Some(t) = hint.downcast::<PyString>().ok().and_then(|s| s.to_cow().ok()) {
+        if t.is_empty() {
+            return Ok(g!(a, fs_empty).clone());
+        }
+        let b = t.as_bytes();
+        if !b.iter().any(|&c| c == b'/' || c == b'\\')
+            && !b.windows(14).any(|w| w.eq_ignore_ascii_case(b"currentversion"))
+        {
+            return Ok(g!(a, fs_empty).clone());
+        }
+    }
+    g!(a, path_tags).call1((hint,))
 }
 
 /// key_of(n, scope): (key, hidden) of a member node
@@ -1743,8 +1766,65 @@ fn make_func<'py>(a: &A<'_, 'py>, node: &B<'py>, scope: &B<'py>) -> R<B<'py>> {
     make_func_(a, node, scope)
 }
 
+/// a new instance of a __slots__ class with its slots set (the objects given, owned references taken): what calling
+/// the class does when its __init__ only stores these (js.Func, js.Scope); None when the layout was not measured
+fn new_slotted<'py>(py: Python<'py>, tp: &Py<PyAny>, slots: &[(isize, &B<'py>)]) -> R<B<'py>> {
+    unsafe {
+        let o = ffi::PyType_GenericAlloc(tp.as_ptr() as *mut ffi::PyTypeObject, 0);
+        if o.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        for (off, v) in slots {
+            ffi::Py_INCREF(v.as_ptr());
+            *((o as *mut u8).offset(*off) as *mut *mut ffi::PyObject) = v.as_ptr();
+        }
+        Ok(Bound::from_owned_ptr(py, o))
+    }
+}
+
+/// Func(node, scope): node, scope, name = node[2], calls = 0
+fn new_func<'py>(a: &A<'_, 'py>, node: &B<'py>, scope: &B<'py>) -> R<B<'py>> {
+    let py = a.py;
+    if let (Some(o), Some(no)) = (a.e.fslots, a.e.fname) {
+        if let Ok(t) = node.downcast::<PyTuple>() {
+            if t.len() > 2 {
+                let name = t.get_item(2)?;
+                let zero = 0i64.into_pyobject(py)?.into_any();
+                return new_slotted(py, &a.e.func_type, &[(o[0], node), (o[1], scope), (no, &name), (o[2], &zero)]);
+            }
+        }
+    }
+    g!(a, func_type).call1((node, scope))
+}
+
+/// Scope(parent): vars = {}, parent
+fn new_scope<'py>(a: &A<'_, 'py>, parent: &B<'py>) -> R<B<'py>> {
+    if let Some(o) = a.e.sslots {
+        let vars = PyDict::new(a.py).into_any();
+        return new_slotted(a.py, &a.e.scope_type, &[(o[0], &vars), (o[1], parent)]);
+    }
+    g!(a, scope_type).call1((parent,))
+}
+
+/// js_exact.try_call's own first test, made here: True when it would give None at once (the package's exact steps are
+/// used up, or this function gave up FAILS_PER_FUNC times) - then neither the frames nor the call are needed
+fn exact_closed<'py>(a: &A<'_, 'py>, nid: &B<'py>) -> R<bool> {
+    let py = a.py;
+    let ex = g!(a, exact);
+    let steps = match a.ctx.getattr(intern!(py, "exact_steps")) {
+        Ok(v) => v,
+        Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => 0i64.into_pyobject(py)?.into_any(),
+        Err(e) => return Err(e),
+    };
+    if steps.ge(ex.getattr(intern!(py, "PACKAGE_STEPS"))?)? {
+        return Ok(true);
+    }
+    let fails = a.an.getattr(intern!(py, "exact_fails"))?.call_method1(intern!(py, "get"), (nid, 0i64))?;
+    fails.ge(ex.getattr(intern!(py, "FAILS_PER_FUNC"))?)
+}
+
 fn make_func_<'py>(a: &A<'_, 'py>, node: &B<'py>, scope: &B<'py>) -> R<B<'py>> {
-    let f = g!(a, func_type).call1((node, scope))?;
+    let f = new_func(a, node, scope)?;
     a.get(intern!(a.py, "funcs"))?.call_method1(intern!(a.py, "append"), (&f,))?;
     func_val(a, &f)
 }
@@ -1912,7 +1992,7 @@ fn invoke_<'py>(a: &A<'_, 'py>, f: Option<&B<'py>>, args: &[B<'py>], this: Optio
                 break;
             }
         }
-        if all {
+        if all && !exact_closed(a, &nid)? {
             let tc = g!(a, try_call);
             let fl = PyList::new(py, args)?.into_any();
             // an exact run can recurse as deep as the limit allows (a default parameter calling its own function):
@@ -1934,7 +2014,7 @@ fn invoke_<'py>(a: &A<'_, 'py>, f: Option<&B<'py>>, args: &[B<'py>], this: Optio
     let calls = a.fget(&f, 2, intern!(py, "calls"))?.add(1i64)?;
     f.setattr(intern!(py, "calls"), calls)?;
     reached.call_method1(intern!(py, "add"), (&nid,))?;
-    let sc = g!(a, scope_type).call1((a.fget(&f, 1, intern!(py, "scope"))?,))?;
+    let sc = new_scope(a, &a.fget(&f, 1, intern!(py, "scope"))?)?;
     let vars = a.scope_vars(&sc)?;
     vars.set_item("arguments", a.v1(&PyList::new(py, args)?.into_any())?)?;
     if let Some(t) = this {
