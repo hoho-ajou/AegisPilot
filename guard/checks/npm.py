@@ -102,6 +102,40 @@ def _off_registry_records(out: Outcome, off: list) -> None:
         out.add(rec, "NEEDS_HUMAN_REVIEW", dependency=True)
 
 
+DEPENDENCY_ML_NOTE = ("[ML note] a dependency the command does not name: the ML review is recorded, not acted on "
+                      "(a severe install-time signal in a recent release still asks)")
+
+
+def dependency_ml_note_only(result, recent_days: float):
+    """The verdict of an npm dependency the person did not name (ML owner, 2026-12-05, question 1 (다)): an ML review
+    is recorded only; almost all of npm's ML false alarms were such dependencies. Kept as a review when the ML found a
+    severe signal that runs at install (download then run, decode then run, ...) in a release published within
+    recent_days - supply-chain attacks come in through dependencies, as fresh releases. Only a review the ML alone
+    raised changes: the verdict without the ML result must be ALLOW (rules, OSV and the post rules decide as before)."""
+    try:
+        import copy
+        import rule_engine
+        import scan_engine
+        f = result.features
+        ml = getattr(f, "ml", None)
+        if result.verdict != "NEEDS_HUMAN_REVIEW" or not (ml and ml.get("ok")) or rule_engine.ml_level(ml) != "review":
+            return result
+        age = getattr(f, "release_age_hours", None)
+        if any(t.get("severe") for t in ml.get("reasons") or []) and age is not None and age <= recent_days * 24:
+            return result
+        g = copy.copy(f)
+        g.ml = None
+        without = scan_engine.compute_verdict(g)
+        if without.verdict != "ALLOW":
+            return result
+        f.verdict_rules = []
+        f.ml_note_only = True
+        return scan_engine.Verdict("ALLOW", without.score,
+                                   without.reasons + [DEPENDENCY_ML_NOTE] + rule_engine.ml_reasons(ml), f)
+    except Exception:
+        return result
+
+
 def _git_spec(spec: str) -> bool:
     low = str(spec).lower()
     return low.startswith(("git+", "git://")) or ("@" in low.split("/", 1)[0] and ":" in low)
@@ -165,7 +199,7 @@ def script_deps(ctx, out: Outcome) -> dict | None:
                 if not fut.done() or fut.exception() is not None or not fut.result().features.fetch_ok:
                     notes.append(f"{d['name']}@{d['version']} not checked")
                     continue
-                result = fut.result()
+                result = dependency_ml_note_only(fut.result(), cfg["recent_days"])
                 scanned += 1
                 rec = package_record(d["name"], d["version"], result)
                 rec["ecosystem"] = "npm"

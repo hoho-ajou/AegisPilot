@@ -129,6 +129,7 @@ class ScanFeatures:
     pth_chain: bool = False            # ...and it is a decode->exec or download->execute chain
     artifact: str | None = None        # file name that was analyzed
     artifact_kind: str | None = None   # "wheel" | "sdist"
+    ml_not_applied: str | None = None  # an install source the ML model does not read (git, URL, local): rules only
     install_time_files: list = field(default_factory=list)   # npm: files the install scripts run (sources/npm.install_time_files)
     skipped_members: list = field(default_factory=list)   # [(name, reason)] members with unsafe names the extractor skipped
     dependencies: list = field(default_factory=list)   # direct deps that apply to a plain install [{name, spec, extras}]
@@ -879,6 +880,19 @@ def local_name_version(path: Path) -> tuple[str, str | None]:
     return (m.group(1), m.group(2)) if m else (stem, None)
 
 
+ML_NOT_APPLIED = {"git": "a git repository", "url": "a URL", "local": "a local file or folder"}
+
+
+def _rules_only(verdict: Verdict, how: str) -> Verdict:
+    """An install source the ML model does not cover (its models read registry releases): the decision says so (ML
+    owner, 2026-12-05, question 6 - shown, not handled, for 1.0)."""
+    verdict.features.ml_not_applied = how
+    note = f"[ML] not applied to an install from {ML_NOT_APPLIED[how]}: decided by the rules only"
+    if note not in verdict.reasons:
+        verdict.reasons.append(note)
+    return verdict
+
+
 def scan_local_file(path: str | Path) -> Verdict:
     """A wheel or sdist already on disk (`pip install ./x.whl`), scanned like a PyPI release but without PyPI: the file
     is unpacked (never run) and only the code rules apply. Name-based checks (typosquat, new package, OSV, reputation,
@@ -908,7 +922,7 @@ def scan_local_file(path: str | Path) -> Verdict:
         except Exception as e:
             features.fetch_error = str(e)
             return Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"fetch/analysis failed: {e}"], features)
-        return scan_files(files, features)
+        return _rules_only(scan_files(files, features), "local")
 
 
 LOCAL_DIR_SKIP = {".git", ".hg", ".svn", "node_modules", ".venv", "venv", "env", ".env", "__pycache__", ".tox", ".nox",
@@ -946,7 +960,7 @@ def scan_local_dir(path: str | Path) -> Verdict:
         except Exception as e:
             features.fetch_error = str(e)
             return Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"fetch/analysis failed: {e}"], features)
-        return scan_files(files, features)
+        return _rules_only(scan_files(files, features), "local")
 
 
 def scan_files(files: list[Path], features: ScanFeatures) -> Verdict:
@@ -1074,7 +1088,8 @@ def scan_direct(src: dict) -> Verdict:
                 return Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"fetch/analysis failed: {e}"], features)
             verdict = scan_local_file(path)
             verdict.features.artifact = direct.shown(src)
-            return verdict
+            verdict.reasons = [r for r in verdict.reasons if not r.startswith("[ML] not applied")]
+            return _rules_only(verdict, "url")
     features = ScanFeatures(name=src.get("name") or src["url"], version=src.get("ref"), ecosystem=eco)
     features.artifact, features.artifact_kind = direct.shown(src), src["kind"]
     with tempfile.TemporaryDirectory() as tmp:
@@ -1098,7 +1113,7 @@ def scan_direct(src: dict) -> Verdict:
         except Exception as e:
             features.fetch_error = str(e)
             return Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"fetch/analysis failed: {e}"], features)
-        return scan_files(files, features)
+        return _rules_only(scan_files(files, features), "git" if src["kind"] == "git" else "url")
 
 
 def scan_npm_scripts(name: str, texts: dict) -> Verdict:

@@ -666,6 +666,8 @@ def _coverage_notes(f) -> dict:
 def _ml_fields(features) -> dict:
     """ML result for the report: the score only when the ML model really ran, otherwise WHY there is none (never an invented number)."""
     ml = getattr(features, "ml", None)
+    if ml is None and getattr(features, "ml_not_applied", None):
+        return {"ml_status": "not_applied", "ml_note": clean(features.ml_not_applied, 20)}
     if ml is None:
         return {"ml_status": "not_run"}
     if ml.get("ok"):

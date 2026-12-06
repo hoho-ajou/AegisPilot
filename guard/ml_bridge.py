@@ -213,6 +213,7 @@ def _result(r: dict) -> dict:
         "reasons": reasons.get("code_behavior", []) + reasons.get("package_profile", []),
         "notes": r.get("notes", []),
         "all_contributions": r.get("all_contributions", []),
+        "contributions": r.get("contributions", "exact"),   # how the reasons were computed (ml/scan.py judge)
         "elapsed_sec": r.get("elapsed_sec"),
     }
 

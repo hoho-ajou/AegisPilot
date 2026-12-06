@@ -130,22 +130,26 @@ def _item(f, raw, c=None, desc=None):
     return {"feature": f, "value": v, "contribution": None if c is None else round(float(c), 3), "desc": d(v)}
 
 
-def judge(model, raw, two_stage, severe=SEVERE, behavior=BEHAVIOR, present=_present, desc=None, top_k=3):
+def judge(model, raw, two_stage, severe=SEVERE, behavior=BEHAVIOR, present=_present, desc=None, top_k=3, exact=False):
     """Score, level and reasons of one feature dict with one model (shared by PyPI and npm).
-    two_stage: review needs a code behavior signal (models that read the code); otherwise review >= review threshold."""
+    two_stage: review needs a code behavior signal (models that read the code); otherwise review >= review threshold.
+    exact: the contributions by exact TreeSHAP (the detailed report: this file run as a command); otherwise the
+    approximate ones (forest.shap_approx), the ML owner's choice for a decision (2026-12-05: 137 of 138 alerts gave
+    the same verdict, the other one fewer false alarms, against 16-24 s per alert). A severe signal counts whatever its
+    contribution, so only the other behavior signals ("raising the score") can differ between the two."""
     x = model.vector(raw)
     score = model.predict(x)
     th = model.thresholds
     alert = score >= th["alert"]
     code_behavior, package_profile, all_up, notes = [], [], [], []
     if alert:
-        _, phi = model.shap(x)
+        _, phi = model.shap(x) if exact else model.shap_approx(x)
         contrib = dict(zip(model.features, phi))
         # 1) risky behavior found in the code: present, and severe or raising the score
         sev = [f for f in severe if f in contrib and present(f, raw)]                  # every severe signal
         other = sorted([f for f in behavior if f not in severe and f in contrib
                         and present(f, raw) and contrib[f] > 0], key=lambda f: -contrib[f])[:2]
-        code_behavior = [_item(f, raw, contrib[f], desc) for f in sev + other]
+        code_behavior = [dict(_item(f, raw, contrib[f], desc), severe=True) for f in sev] +             [_item(f, raw, contrib[f], desc) for f in other]
         # 2) package profile: other features that raised the score enough
         prof = [f for f in sorted(contrib, key=lambda f: -contrib[f])
                 if f not in behavior and contrib[f] >= MIN_CONTRIB][:2]
@@ -161,12 +165,13 @@ def judge(model, raw, two_stage, severe=SEVERE, behavior=BEHAVIOR, present=_pres
     else:
         level = "review" if score >= th["review"] else "note" if alert else "pass"
     return {"ml_score": round(score, 3), "ml_score_exact": score, "threshold": th["alert"],
+            "contributions": "exact" if exact else "approximate",
             "review_threshold": th["review"], "alert": alert, "level": level,
             "reasons": {"code_behavior": code_behavior, "package_profile": package_profile},
             "notes": notes, "top_features": code_behavior + package_profile, "all_contributions": all_up}
 
 
-def scan(name, version=None, artifact_path=None, top_k=3, meta_path=None, handoff_path=None, now=None):
+def scan(name, version=None, artifact_path=None, top_k=3, meta_path=None, handoff_path=None, now=None, exact=False):
     t0 = time.perf_counter()
     if handoff_path:  # what the guard already collected (no second PyPI query or download)
         with open(handoff_path, encoding="utf-8") as fh:
@@ -184,7 +189,7 @@ def scan(name, version=None, artifact_path=None, top_k=3, meta_path=None, handof
         feat = compute(name, version, artifact_path=artifact_path, now=now)
     kind = "full" if feat["code_ok"] else "meta"
     model = _load(kind)
-    j = judge(model, feat["raw"], two_stage=kind == "full", top_k=top_k)
+    j = judge(model, feat["raw"], two_stage=kind == "full", top_k=top_k, exact=exact)
     return {
         "package": feat["package"], "version": feat["version"],
         **j,
@@ -248,7 +253,7 @@ def npm_registry_doc(name):
     return json.loads(_get(f"{NPM_REGISTRY}/{urllib.parse.quote(name, safe='@')}", NPM_DOC_TIMEOUT, NPM_DOC_MAX))
 
 
-def scan_npm(name, version, pkg_dir, packument_path=None, now=None, top_k=3, offline=False):
+def scan_npm(name, version, pkg_dir, packument_path=None, now=None, top_k=3, offline=False, exact=False):
     """Score an npm package version from the folder the guard unpacked. npm_full with the registry document, npm_pkg
     when it could not be read."""
     import npm_features as NF
@@ -271,7 +276,7 @@ def scan_npm(name, version, pkg_dir, packument_path=None, now=None, top_k=3, off
                 "error": f"no npm model without the registry document ({why or 'not read'})",
                 "elapsed_sec": round(time.perf_counter() - t0, 2)}
     model = _load(kind)
-    j = judge(model, feat["raw"], two_stage=True, severe=NF.SEVERE, behavior=NF.BEHAVIOR, present=_npm_present,
+    j = judge(model, feat["raw"], two_stage=True, severe=NF.SEVERE, behavior=NF.BEHAVIOR, present=_npm_present, exact=exact,
               desc=NPM_DESC, top_k=top_k)
     return {
         "package": name, "version": version or feat["version"],
@@ -322,6 +327,8 @@ if __name__ == "__main__":
     ap.add_argument("--dir", default=None, help="npm: the folder the package was unpacked to")
     ap.add_argument("--packument", default=None, help="npm: the registry's full document as a JSON file (no network)")
     ap.add_argument("--offline", action="store_true", help="npm: do not fetch the registry document (npm_pkg model)")
+    ap.add_argument("--exact", action="store_true", help="detailed report: the reasons by exact TreeSHAP (seconds per "
+                    "alert); the guard's decisions use the approximate contributions")
     a = ap.parse_args()
     if a.models:
         MODELS_DIR = Path(a.models)
@@ -331,10 +338,10 @@ if __name__ == "__main__":
         if a.ecosystem == "npm":
             if not a.dir:
                 raise ValueError("--ecosystem npm needs --dir")
-            result = scan_npm(a.package, a.version, a.dir, a.packument, now=now, offline=a.offline)
+            result = scan_npm(a.package, a.version, a.dir, a.packument, now=now, offline=a.offline, exact=a.exact)
         else:
             result = scan(a.package, a.version, artifact_path=a.artifact, meta_path=a.meta, handoff_path=a.handoff,
-                          now=now)
+                          now=now, exact=a.exact)
     except Exception as e:
         err = {"package": a.package, "version": a.version, "error": f"{type(e).__name__}: {e}"}
         print(json.dumps(err, ensure_ascii=False) if a.json else f"[AegisPilot ML] failed: {err['error']}")

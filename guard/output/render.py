@@ -109,6 +109,9 @@ def ml_line(pkg: dict) -> str:
     if status == "unavailable":
         note = _plain(pkg.get("ml_note") or "", 80)
         return "N/A (unavailable" + (f": {note}" if note else "") + ")"
+    if status == "not_applied":
+        where = {"git": "git", "url": "URL", "local": "local file"}.get(pkg.get("ml_note") or "", "this source")
+        return f"N/A (ML is not applied to installs from {where}: decided by the rules only)"
     if status == "not_run":
         return "N/A (not run: package was not analyzed)"
     return "N/A (not recorded)"
