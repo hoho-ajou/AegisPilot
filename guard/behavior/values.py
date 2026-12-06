@@ -128,12 +128,34 @@ def norm_path(p: str) -> str:
     return re.sub(r"/+", "/", p).lower()
 
 
+_PC_SEEN: dict = {}
+_PC_KEY: tuple = (None, None)
+
+
 def path_class(p) -> str | None:
     """'credential' | 'autostart' | 'local' (relative, inside the package) | None (somewhere else)."""
+    global _PC_KEY
     if not isinstance(p, str) or not p:
         return None
-    n = norm_path(p)
     pol = policy()
+    # the same strings are classed again and again (a loop building a path, a function run for each caller): the
+    # answer is kept while the policy's patterns are the same lists
+    if _PC_KEY[0] is not pol.credential or _PC_KEY[1] is not pol.autostart:
+        _PC_SEEN.clear()
+        _PC_KEY = (pol.credential, pol.autostart)
+    r = _PC_SEEN.get(p, _PC_SEEN)
+    if r is not _PC_SEEN:
+        return r
+    r = _path_class(p, pol)
+    if len(p) <= 4096:
+        if len(_PC_SEEN) >= 65536:
+            _PC_SEEN.clear()
+        _PC_SEEN[p] = r
+    return r
+
+
+def _path_class(p: str, pol) -> str | None:
+    n = norm_path(p)
     if any(r.search(n) for r in pol.credential):
         return "credential"
     if any(r.search(n) for r in pol.autostart):

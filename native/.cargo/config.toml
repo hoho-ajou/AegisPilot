@@ -1,0 +1,6 @@
+# macOS: a Python extension module leaves Python's symbols to the interpreter that loads it (PyO3's documented setting)
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]

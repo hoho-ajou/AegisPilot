@@ -52,7 +52,63 @@ RELEVANT = re.compile(r"exec|eval|compile|system|popen|subprocess|spawn|pty|sock
                       r"builtins|globals|vars\(|dup2|winreg|chmod|startfile|getuser|hostname|getlogin|node\(|uname|getcwd|"
                       r"open|write|Path|smtp|ftp|dns|chr\(|codecs|copy|move|rename|expanduser|home|send|post|upload|"
                       r"Thread|Process|atexit|run|call|cmd|shell|wget|curl")                                     # stands for an unknown part inside a partial string
+
+
+def _literal_finder(rx: re.Pattern):
+    """The compiled module's Literals for a pattern that is an alternation of plain literals (RELEVANT), else None."""
+    alts = [a.replace("\\(", "(") for a in rx.pattern.split("|")]
+    if rx.flags & ~re.UNICODE or not all(re.fullmatch(r"[\w(]+", a) for a in alts):
+        return None
+    import native_rx
+    return native_rx.literals(alts)
+
+
+_RELEVANT_LITS = _literal_finder(RELEVANT)
+_IMPORT_LITS = _literal_finder(re.compile("import"))
+
+
+def _find_relevant(text: str, pos: int) -> int:
+    m = RELEVANT.search(text, pos)
+    return -1 if m is None else m.start()
+
+
+def _lines_with(lines: list[str], find, lits=None) -> list[int]:
+    """The numbers (from 1) of the lines in which find(text, pos) -> start or -1 finds something that does not
+    span a line break, ascending: one search per such line over the lines joined (or the compiled `lits`, the same
+    literals, in one pass)."""
+    text = "\n".join(lines)
+    if lits is not None:
+        got = lits.lines(text)
+        if got is not None:
+            return got
+    out, pos, ln, start = [], 0, 1, 0       # line ln starts at offset `start`
+    while True:
+        i = find(text, pos)
+        if i < 0:
+            return out
+        ln += text.count("\n", start, i)
+        out.append(ln)
+        nl = text.find("\n", i)
+        if nl < 0:
+            return out
+        start = pos = nl + 1
+        ln += 1
+
+
+def _any_in(nums: list[int], a: int, b: int) -> bool:
+    import bisect
+    i = bisect.bisect_left(nums, a)
+    return i < len(nums) and nums[i] <= b
+
+
 AUTO = ("install", "interpreter_start", "import")
+_STDLIB = set(getattr(sys, "stdlib_module_names", ())) | {"builtins"}
+
+
+def _stdlib_ref(ref) -> bool:
+    """A standard library or builtin callable: what it does with a function handed to it is known (the handlers say
+    which ones run it now), so it is not assumed to call it."""
+    return bool(ref) and ref[0] != "#" and canon(ref).split(".", 1)[0] in _STDLIB
 
 ALIASES = {"posix": "os", "nt": "os", "urllib2": "urllib.request", "urllib.urlopen": "urllib.request.urlopen",
            "urllib.urlretrieve": "urllib.request.urlretrieve", "commands": "subprocess", "__builtin__": "builtins",
@@ -344,15 +400,16 @@ class Interp:
         self.funcs: list[Func] = []
         self.loaded = False                 # imported by other code being analyzed (load_module), not a planned file
         source = source or ""
-        # the text is only read again by argv_names_other_command (_ARGV_WRITE, whose every branch names argv or
-        # setattr); without either word it is not kept (a large package held its whole source twice: text and lines)
-        self.source = source if ("argv" in source or "setattr" in source) else ""
+        # whether the code changes sys.argv itself (argv_names_other_command): searched once here, not on every `if`
+        # (every branch of _ARGV_WRITE names argv or setattr, so text without either word is not searched)
+        self.argv_written = ("argv" in source or "setattr" in source) and _ARGV_WRITE.search(source) is not None
         self.lines = source.splitlines() if source else []
         # for _may_yield: a function without "yield" in its text is no generator. Its lines are lines[lineno-1:
         # end_lineno] only when the text has no line break that str.splitlines knows and the parser does not
         self.has_yield = "yield" in source
         self.lines_exact = self.has_yield and _EXTRA_BREAKS.search(source) is None
         self._blines = None
+        self._rel_lines = self._imp_lines = None         # relevant(): the lines with a RELEVANT match / "import"
         self.glob = Scope()
         self.pkg = ".".join(file.split("/")[:-1])          # the package a relative import starts from
         g = self.glob.vars
@@ -427,15 +484,44 @@ class Interp:
             except (RecursionError, MemoryError):
                 continue
 
+    def run_handed(self, fv, ph):
+        """A local function handed to code the analysis cannot see into, run at `ph` with unknown arguments (once per
+        function and phase: the invoke cache keys on both)."""
+        fn = M(fv, "func")
+        if fn is None:
+            return
+        args = fn.node.args
+        n = len(args.posonlyargs) + len(args.args)
+        self_val = M(fv, "bound")
+        if self_val is None and fn.cls is not None and not any(
+                isinstance(d, ast.Name) and d.id == "staticmethod" for d in fn.node.decorator_list):
+            self_val = V(ref="#inst", cls=fn.cls)
+        try:
+            self.invoke(fn, [Val() for _ in range(max(n - (1 if self_val is not None else 0), 0))], {}, ph, self_val)
+        except LimitExceeded:
+            raise
+        except (RecursionError, MemoryError):
+            pass
+
     def relevant(self, node) -> bool:
         """A function that names nothing a finding can come from (no sink, source, decoder or dynamic name) cannot
         make a fact by itself; at "call" it is skipped (numeric and parsing code is most of a large package)."""
         a, b = getattr(node, "lineno", 0), getattr(node, "end_lineno", 0)
         if not a or not b:
             return True
-        body = "\n".join(self.lines[a - 1:b])
+        # RELEVANT.search(<lines a..b>): no alternative of RELEVANT spans a line break, so it is "a line from a to b
+        # has a match" - the lines with one are found once per file (a function nested in a class was searched again
+        # for each body it is in)
+        if self._rel_lines is None:
+            self._rel_lines = _lines_with(self.lines, _find_relevant, _RELEVANT_LITS)
+        if _any_in(self._rel_lines, a, b):
+            return True
         # an import can run downloaded code once something was downloaded into a folder (Interp.imp_downloaded)
-        return RELEVANT.search(body) is not None or bool(self.sh.file_tags) and "import" in body
+        if not self.sh.file_tags:
+            return False
+        if self._imp_lines is None:
+            self._imp_lines = _lines_with(self.lines, lambda t, pos: t.find("import", pos), _IMPORT_LITS)
+        return _any_in(self._imp_lines, a, b)
 
     # ----------------------------------------------------------------- statements
     def block(self, stmts, sc, ph, definite=True):
@@ -514,6 +600,13 @@ class Interp:
                 dv = self.ev(d, sc, ph)
                 if canon(dv.ref) in ("atexit.register",) or M(dv, "invokes"):
                     self.invoke(fn, [], {}, ph)
+                elif M(dv, "func") is not None:
+                    # a local decorator runs now, with the function: what it does with it is followed
+                    self.invoke(M(dv, "func"), [fv], {}, ph, M(dv, "bound"))
+                elif ph in AUTO and not _stdlib_ref(dv.ref):
+                    # a decorator the analysis cannot see into (another package's @app.route, @register ...) may
+                    # call the function right away: assumed to (the unknown is taken as called)
+                    self.run_handed(fv, ph)
             sc.vars[st.name] = fv
         elif isinstance(st, ast.ClassDef):
             for b in st.bases:
@@ -603,7 +696,7 @@ class Interp:
         `sys.argv[1] in ("x", "y")`, or an `and` with one of them - where no literal is a command pip runs
         (rules/behavior.json pip_commands) or an option: true only then. Anything else is decided as before."""
         pip = self.ctx.pol.pip_commands
-        if pip is None or _ARGV_WRITE.search(self.source or ""):
+        if pip is None or self.argv_written:
             return False                          # the code changes sys.argv itself: its tests say nothing about pip
         if isinstance(t, ast.BoolOp) and isinstance(t.op, ast.And):
             return any(self.argv_names_other_command(x, sc) for x in t.values)
@@ -1369,8 +1462,13 @@ class Interp:
 
     def generic(self, fv, args, kw, ph) -> Val:
         """An unknown callable: its result carries the taint of what went in (not the environment object itself).
-        A local function handed to it is not run here (a registered command or route runs when called, not at import);
-        the runners that do start it now (threads, atexit ...) have their own handler."""
+        A local function handed to it may be run by it right away (nothing says it is not): at an automatic phase it is
+        analyzed at that phase, with unknown arguments (the unknown is taken as called, as for JavaScript callbacks).
+        The library runners that start it now (threads, atexit ...) have their own handler."""
+        if ph in AUTO and not _stdlib_ref(fv.ref):
+            for a in list(args) + list(kw.values()):
+                if M(a, "func") is not None:
+                    self.run_handed(a, ph)
         tags = set(fv.tags) - {OPAQUE}         # a method of an opaque object (re.compile(<long pattern>).match) is not
         for a in list(args) + list(kw.values()):
             if a.ref != "os.environ" and M(a, "func") is None:
@@ -1938,7 +2036,7 @@ class Interp:
                 except (SyntaxError, ValueError, MemoryError, RecursionError):
                     tree = None
                 if tree is not None and len(known) == 1 and self.depth < self.lim["max_depth"]:
-                    sub = Interp(self.ctx, self.file, ph, self.depth + 1, self.line(node), src)
+                    sub = type(self)(self.ctx, self.file, ph, self.depth + 1, self.line(node), src)
                     sub.glob = sc
                     sub.sh.call_depth += 1
                     try:
@@ -3198,11 +3296,14 @@ def analyze_source(ctx, source: str, file: str, phase: str, depth: int = 0, line
     keep = getattr(ctx, "gc_keep", None)
     if keep is not None:
         keep()                       # the new tree out of the cycle collector's walks (behavior._GcFrozen)
-    interp = Interp(ctx, file, phase, depth, line_base, source)
+    interp = _INTERP(ctx, file, phase, depth, line_base, source)
     interp.loaded = loaded
     top = depth == 0 and line_base is None
     if top:
         ctx.py_scopes[(file, phase)] = interp
+        on_tree = getattr(ctx, "on_tree", None)
+        if on_tree is not None:
+            on_tree(file, source, tree)      # the capability summary reads the same tree (package_caps.Collector)
     interp.run_module(tree, env, defer=top)
 
 
@@ -3222,6 +3323,35 @@ def finish(ctx) -> None:
             ctx.not_analyzed.append((interp.file, str(e)))
         except (RecursionError, MemoryError):
             ctx.not_analyzed.append((interp.file, "depth limit"))
+
+
+# ======================================================================================================= compiled walk
+
+def _pad(n, fn, *args):
+    """fn(*args) n Python frames deeper: a method the compiled walk hands back runs at the depth it has here."""
+    return fn(*args) if n <= 0 else _pad(n - 1, fn, *args)
+
+
+def _py_engine():
+    """aegis_native.PyEngine over this module."""
+    from native_rx import NATIVE
+    from . import values
+    return NATIVE.PyEngine(sys.modules[__name__], values, ast)
+
+
+class RsInterp(Interp):
+    """Interp whose walk (statements, expressions, calls, local functions) runs in aegis_native.PyEngine, on the same
+    objects and with the same results. The methods below are set from the engine: each stands for the one of Interp
+    and pushes no Python frame; near the recursion limit the engine runs Interp's own method instead. The methods it
+    does not walk (decoders, files, network, processes, eval'd code, most built-in handlers) are Interp's."""
+
+
+_PY_ENG = _py_engine()
+for _name in ("ev", "block", "stmt", "branch", "invoke", "apply", "generic", "assign", "name", "attr", "iter_items",
+              "local_module", "load_module", "imp", "run_module", "leftovers", "run_handed", "argv_names_other_command"):
+    setattr(RsInterp, _name, _PY_ENG.method(_name))
+# the interpreter analyze_source runs: always RsInterp; tests set Interp to have the Python walk to compare with
+_INTERP = RsInterp
 
 
 __all__ = ["analyze_source", "finish", "Interp"]

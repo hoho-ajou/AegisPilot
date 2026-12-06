@@ -746,6 +746,7 @@ def _analyze_files(files: list[Path], features, deadline, stop, gcf: _GcFrozen) 
         ctx.not_analyzed.append(("*", f"file selection failed: {type(e).__name__}"))
         return ctx
     ctx.held = {rel for _p, rel, _l, _ph in held}
+    caps = _caps_collector(ctx, files, features)
     from . import facts_cache
     cache = facts_cache.enabled()
     ctx.modules = _module_index(planned + held)
@@ -791,6 +792,27 @@ def _analyze_files(files: list[Path], features, deadline, stop, gcf: _GcFrozen) 
     if cache:
         facts_cache.flush()                                  # the files' facts, in one write
     return ctx
+
+
+def _caps_collector(ctx: Context, files: list[Path], features):
+    """package_caps.Collector given the Python syntax trees parsed here (the capability summary of a flagged package
+    then parses them not again); kept on features.capability_collector for scan_engine."""
+    try:
+        import package_caps
+        col = package_caps.Collector(files, getattr(features, "install_time_files", None) or ())
+    except Exception:                                        # noqa: BLE001 - the summary then reads the files itself
+        return None
+
+    def on_tree(rel, source, tree):
+        path = ctx.by_rel.get(rel)
+        if path is not None:
+            try:
+                col.add_tree(path, source, tree)
+            except Exception:                                # noqa: BLE001
+                pass
+    ctx.on_tree = on_tree
+    features.capability_collector = col     # not a dataclass field: never written to a record
+    return col
 
 
 def _js_file(ctx: Context, text: str, rel: str, phase: str, cache: bool) -> None:

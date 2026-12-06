@@ -35,7 +35,7 @@ import zlib
 
 from . import LimitExceeded, js_exact
 from .values import (DECODED, LOCAL, NET, NOVAL, SECRET, SECRET_ENV, SYSINFO, UNKNOWN, Val, endpoint_class,
-                     is_secret_env, path_class, policy)
+                     is_secret_env, path_class)
 
 CRED_PATH, AUTOSTART_PATH, SOCK = "CRED_PATH", "AUTOSTART_PATH", "SOCK"
 # unreadable_exec is judged on these (python.py has the same): OPAQUE = computed from constants by code the analysis
@@ -1102,9 +1102,58 @@ def _num_str(n) -> str:
     return str(n)
 
 
+from native_rx import NATIVE as _NATIVE  # noqa: E402  (the compiled part of the guard, required)
+
+# the compiled lexer, parser and walk; the lexer's Unicode classes are those of the Python it was built with
+_JS_LEX = _NATIVE.js_lex
+_JS_PARSE = _NATIVE.js_parse
+
+
+def _frames_left() -> int:
+    """Python frames left before the recursion limit, counted from the caller of parse() (with the frames the
+    compiled walk stands for, which it does not push: see RsAnalyzer)."""
+    import sys
+    f, n = sys._getframe(), 0
+    while f is not None:
+        n += 1
+        f = f.f_back
+    n += _JS_HIDDEN()
+    return max(0, sys.getrecursionlimit() - n)
+
+
+_JS_HIDDEN = _NATIVE.js_hidden
+
+
+def _toks(raw) -> list:
+    out = []
+    for t, v, p, nl, esc in raw:
+        if t == "num":
+            v = _num(v)
+        elif t == "tmpl":
+            v = (v[0], [_toks(e) for e in v[1]])
+        out.append(Tok(t, v, p, nl, esc))
+    return out
+
+
+def lex_all(text: str, deadline_check=None) -> list:
+    """lex(text): the compiled lexer's tokens when it takes the text (the same tokens), else lex()'s."""
+    got = _JS_LEX(text)
+    if got is not None:
+        if deadline_check:
+            deadline_check()
+        return _toks(got[0])
+    return lex(text, 0, False, deadline_check)[0]
+
+
 def parse(text: str, deadline_check=None) -> list:
-    toks, _ = lex(text, 0, False, deadline_check)
-    return Parser(toks).program()
+    """The statements of text. The compiled parser gives the same nodes as Parser; a file it declines (nesting
+    near the recursion limit, input it does not model) is parsed here."""
+    got = _JS_PARSE(text, _num, _num_str, UNDEF, _frames_left())
+    if got is not None:
+        if deadline_check:
+            deadline_check()
+        return got
+    return Parser(lex_all(text, deadline_check)).program()
 
 
 # =========================================================================================================== evaluator
@@ -1208,6 +1257,15 @@ _EV_TABLE: dict = {}          # node kind -> Analyzer.e_<kind> (None: no such me
 _EV_MISSING = object()
 
 
+def _newlines(text: str) -> list:
+    """the offsets of every newline in text"""
+    out, find, i = [], text.find, text.find("\n")
+    while i >= 0:
+        out.append(i)
+        i = find("\n", i + 1)
+    return out
+
+
 class Analyzer:
     def __init__(self, ctx, text: str, file: str, phase: str, depth: int = 0, line_base=None, scope=None):
         self.ctx, self.text, self.file, self.depth, self.line_base = ctx, text, file, depth, line_base
@@ -1225,7 +1283,7 @@ class Analyzer:
         self.returns: list = []
         self.funcs: list[Func] = []
         self.reached: set = set()                  # id(func node) evaluated at least once
-        self.nl = [i for i, c in enumerate(text) if c == "\n"] if line_base is None else []
+        self.nl = _newlines(text) if line_base is None else []
         rel_dir = file.rsplit("/", 1)[0] if "/" in file else "."
         self.globals = scope or Scope()
         self.cur_scope = self.globals
@@ -2115,8 +2173,8 @@ class Analyzer:
             recovered = True
             if self.depth + 1 > int(self.ctx.limits["max_depth"]):
                 continue
-            sub = Analyzer(self.ctx, s, self.file, self.phase, self.depth + 1, self.line(pos),
-                           Scope(self.cur_scope if scope_eval else self.globals))
+            sub = type(self)(self.ctx, s, self.file, self.phase, self.depth + 1, self.line(pos),
+                             Scope(self.cur_scope if scope_eval else self.globals))
             sub.steps, sub.iters = self.steps, self.iters
             try:
                 stmts = parse(s, self.ctx.check_time)
@@ -3124,6 +3182,111 @@ def _quote(v: Val) -> str:
     return "'" + s.replace("'", "'\"'\"'") + "'"
 
 
+# ======================================================================================================= compiled walk
+
+class NativeBail(BaseException):
+    """The compiled walk gives a file back (its frame count came near the recursion limit): analyze_source runs it again
+    here. Not an Exception, so no `except Exception` on the way out stops it."""
+
+
+def _pad(n, fn, *args):
+    """fn(*args) n Python frames deeper: code the compiled walk calls sees as many frames below it as it would here."""
+    return fn(*args) if n <= 0 else _pad(n - 1, fn, *args)
+
+
+def _js_engine():
+    """aegis_native.JsEngine over this module."""
+    import sys
+    from . import values
+    return _NATIVE.JsEngine(sys.modules[__name__], values, js_exact)
+
+
+class RsAnalyzer(Analyzer):
+    """Analyzer whose walk (statements, expressions, calls, members) runs in aegis_native.JsEngine, on the same objects
+    and with the same results; the methods it does not walk (decoders, files, network, processes, string and list
+    methods, eval'd code) are Analyzer's, and call back into it. Each method here stands for the one of Analyzer."""
+
+    def run(self, stmts):
+        return _ENG.run(self, stmts)
+
+    def ev(self, n, scope):
+        return _ENG.ev(self, n, scope)
+
+    def exec(self, s, scope):
+        return _ENG.exec(self, s, scope)
+
+    def exec_list(self, stmts, scope):
+        return _ENG.exec_list(self, stmts, scope)
+
+    def hoist(self, stmts, scope):
+        return _ENG.hoist(self, stmts, scope)
+
+    def make_func(self, node, scope):
+        return _ENG.make_func(self, node, scope)
+
+    def bind(self, pat, v, scope, declare=False):
+        return _ENG.bind(self, pat, v, scope, declare)
+
+    def assign_to(self, target, v, scope):
+        return _ENG.assign_to(self, target, v, scope)
+
+    def member(self, obj, key, hidden, pos):
+        return _ENG.member(self, obj, key, hidden, pos)
+
+    def key_of(self, n, scope):
+        return _ENG.key_of(self, n, scope)
+
+    def concat(self, parts):
+        return _ENG.concat(self, parts)
+
+    def alts(self, a, b):
+        return _ENG.alts(self, a, b)
+
+    def binop(self, op, a, b):
+        return _ENG.binop(self, op, a, b)
+
+    def eval_args(self, nodes, scope):
+        return _ENG.eval_args(self, nodes, scope)
+
+    def invoke(self, f, args, this=None, leftover=False):
+        return _ENG.invoke(self, f, args, this, leftover)
+
+    def callback(self, v, args):
+        return _ENG.callback(self, v, args)
+
+    def run_callbacks(self, args, cb_args):
+        return _ENG.run_callbacks(self, args, cb_args)
+
+    def apply(self, fnv, args, recv, n, new=False):
+        return _ENG.apply(self, fnv, args, recv, n, new)
+
+
+_ENG = _js_engine()
+# the analyzer analyze_source runs: always RsAnalyzer; tests set Analyzer to have the Python walk to compare with
+_ANALYZER = RsAnalyzer
+# what a file's analysis can change in the Context: put back when the compiled walk gives the file back
+_CTX_STATE = ("facts", "downloaded", "executable", "written", "written_run", "modules", "module_phases", "py_scopes",
+              "py_pending", "not_analyzed", "proc_sites", "setup_cmdclass", "command_spans", "impure", "exact_steps",
+              "memory_hit")
+
+
+def _ctx_save(ctx) -> dict:
+    d = vars(ctx)
+    return {k: (d[k].copy() if isinstance(d[k], (dict, set, list)) else d[k]) for k in _CTX_STATE if k in d}
+
+
+def _ctx_restore(ctx, saved: dict) -> None:
+    d = vars(ctx)
+    for k in _CTX_STATE:
+        if k not in saved:
+            d.pop(k, None)
+        elif isinstance(saved[k], (dict, set, list)) and type(d.get(k)) is type(saved[k]):
+            d[k].clear()
+            d[k].update(saved[k]) if not isinstance(saved[k], list) else d[k].extend(saved[k])
+        else:
+            d[k] = saved[k]
+
+
 # ============================================================================================================== entry
 
 # code pushed off-screen: a statement end, hundreds of spaces, then more code on the same line (where an editor or a
@@ -3151,9 +3314,24 @@ def analyze_source(ctx, text: str, file: str, phase: str, depth: int = 0, line_b
         hidden = _HIDDEN_CODE.search(text)
         if hidden:
             ctx.emit("hidden_code", phase, file, text.count("\n", 0, hidden.start()) + 1, "code after a long run of spaces")
+    if _ANALYZER is RsAnalyzer:
+        saved = _ctx_save(ctx)
+        try:
+            RsAnalyzer(ctx, text, file, phase, depth, line_base).run(stmts)
+            return
+        except NativeBail:
+            _ctx_restore(ctx, saved)                  # given back near the recursion limit: the walk here, same state
+        except LimitExceeded:
+            raise
+        except (RecursionError, Exception):           # noqa: BLE001
+            return
     an = Analyzer(ctx, text, file, phase, depth, line_base)
     try:
-        an.run(stmts)
+        hidden = _JS_HIDDEN()
+        if hidden > 1:
+            _pad(hidden - 1, an.run, stmts)           # inside a compiled walk: as deep as it would be here
+        else:
+            an.run(stmts)
     except LimitExceeded:
         raise
     except (RecursionError, Exception):               # noqa: BLE001

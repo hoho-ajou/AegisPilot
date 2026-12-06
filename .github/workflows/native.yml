@@ -1,0 +1,48 @@
+name: native
+
+# the compiled part of the guard (native/, required) built and checked on every system the guard runs on
+on:
+  push:
+    branches: ["work/rust-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-13, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b  # v5.3.0
+        with:
+          python-version: "3.12"
+      - name: Rust
+        run: |
+          if ! command -v cargo >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build the module
+        run: python scripts/build_native.py
+      - name: The module against the Python reference
+        run: python tests/test_native.py
+      - name: The behavior tests
+        run: python tests/test_behavior.py
+      - name: The whole suite (Linux and macOS; native Windows is not a supported system)
+        if: runner.os != 'Windows'
+        run: python scripts/run_tests.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: aegis_native-${{ matrix.os }}
+          path: guard/aegis_native.*
+          if-no-files-found: error

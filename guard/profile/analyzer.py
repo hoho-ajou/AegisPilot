@@ -355,7 +355,12 @@ class Scanner(ast.NodeVisitor):
 
 
 def analyze_file(path, source, file_hash, artifact_hash, phase, bindings):
-    tree = ast.parse(source, filename=path)
+    return analyze_tree(path, ast.parse(source, filename=path), file_hash, artifact_hash, phase, bindings)
+
+
+def analyze_tree(path, tree, file_hash, artifact_hash, phase, bindings):
+    """analyze_file on a tree parsed already (the behavior analysis parses each file once for both). The tree is only
+    read."""
     scanner = Scanner(path, file_hash, artifact_hash, phase, bindings)
     scanner.scope(tree.body)
     for node in tree.body:

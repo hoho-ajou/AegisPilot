@@ -18,12 +18,12 @@ import bisect
 import hashlib
 import json
 import math
-import os
 import re
 from collections import Counter
 from pathlib import Path
 
 import switches  # noqa: E402  (AEGIS_RULES_DIR: a built guard reads it from the system config only)
+import native_rx  # noqa: E402  (the compiled part of the guard, required: rule patterns run on it)
 RULES_DIR = Path(switches.get("AEGIS_RULES_DIR") or str(Path(__file__).resolve().parent / "rules"))
 DETECTORS = {"startup", "keyword_count", "chain", "entropy_blocks", "first_line", "setup_local_imports", "placement"}
 PLACEMENT_CHECKS = {"command_shadowing", "sourceless_bytecode", "environment_index"}
@@ -53,7 +53,7 @@ def _compile_signal(name: str, spec: dict) -> list[re.Pattern]:
             raise RulesetError(f"signals.json: signal '{name}' has a bad pattern: {e}") from None
     if not pats:
         raise RulesetError(f"signals.json: signal '{name}' has no literals or regex")
-    return pats
+    return [native_rx.wrap(p) for p in pats]
 
 
 class Ruleset:
@@ -65,6 +65,12 @@ class Ruleset:
         # "quick": lowercase substrings at least one of which every match contains. A file with none of them is skipped
         # without running the patterns (case-insensitive alternations are slow on large files in Python's re)
         self.quick = {n: [q.lower() for q in s["quick"]] for n, s in signals.get("signals", {}).items() if s.get("quick")}
+        # every signal's quick literals looked for in one pass per text with the compiled module (may_match)
+        lits = sorted({q for qs in self.quick.values() for q in qs if q})
+        self._quick_ac = native_rx.literals(lits) if lits else None
+        ix = {q: i for i, q in enumerate(lits)}
+        self._quick_ids = {n: (None if "" in qs else frozenset(ix[q] for q in qs)) for n, qs in self.quick.items()}
+        self._quick_last = (None, None)            # (lowered text, literals found in it): one tuple, replaced whole
         # "lowercase": the patterns are written in lower case and run on the lowercased text (case-sensitive patterns
         # that start with a word use re's fast literal search; ignorecase alternations do not)
         self.lowercase = {n for n, s in signals.get("signals", {}).items() if s.get("lowercase")}
@@ -263,6 +269,19 @@ class Ruleset:
         if not q:
             return True
         low = lower if lower is not None else text.lower()
+        ac = self._quick_ac
+        if ac is not None:
+            ids = self._quick_ids[name]
+            if ids is None:                      # an empty literal: in every text
+                return True
+            last = self._quick_last
+            if last[0] is low:
+                hit = last[1]
+            else:
+                hit = ac.present(low)
+                self._quick_last = (low, hit)
+            if hit is not None:
+                return not hit.isdisjoint(ids)
         return any(x in low for x in q)
 
     def window_of(self, rule_id: str) -> int:
@@ -842,7 +861,7 @@ def _line_filter(pats: list[re.Pattern]) -> list[re.Pattern] | None:
     if key not in _LINE_FILTERS:
         ok = all(isinstance(p.pattern, str) and not p.flags & re.VERBOSE and not re.search(r"\(\?[a-zA-Z-]*x", p.pattern)
                  and not any(u in p.pattern for u in _LINE_FILTER_UNSAFE) for p in pats)
-        _LINE_FILTERS[key] = [re.compile(p.pattern, p.flags | re.MULTILINE) for p in pats] if ok else None
+        _LINE_FILTERS[key] = [native_rx.wrap(re.compile(p.pattern, p.flags | re.MULTILINE)) for p in pats] if ok else None
     return _LINE_FILTERS[key]
 
 

@@ -782,14 +782,17 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
         if _command_stops(features.name, version) and verdict.verdict != "BLOCK":
             return _command_stopped(features)      # stopped part way: what was read is no verdict
         _block_command(verdict)
+        collected = features.__dict__.pop("capability_collector", None)
         if verdict.verdict != "ALLOW" and art.get("files"):
             try:                                   # what the code can do, for the attack paths (never part of the verdict)
                 import package_caps
-                features.package_capabilities = package_caps.extract(art["files"], install_files=features.install_time_files)
+                features.package_capabilities = package_caps.extract(art["files"], install_files=features.install_time_files,
+                                                                     collected=collected)
             except Exception as e:
                 features.package_capabilities = {"items": [], "counts": {}, "files": 0, "limits": [f"analysis failed: {type(e).__name__}"]}
         return verdict
     finally:
+        features.__dict__.pop("capability_collector", None)    # left on an early return: never part of the result
         tmp.cleanup()
 
 
@@ -906,10 +909,12 @@ def scan_files(files: list[Path], features: ScanFeatures) -> Verdict:
     static_analysis(files, features)
     features.fetch_ok = True
     verdict = compute_verdict(features)
+    collected = features.__dict__.pop("capability_collector", None)
     if verdict.verdict != "ALLOW":
         try:
             import package_caps
-            features.package_capabilities = package_caps.extract(files, install_files=features.install_time_files)
+            features.package_capabilities = package_caps.extract(files, install_files=features.install_time_files,
+                                                                 collected=collected)
         except Exception as e:
             features.package_capabilities = {"items": [], "counts": {}, "files": 0, "limits": [f"analysis failed: {type(e).__name__}"]}
     return verdict

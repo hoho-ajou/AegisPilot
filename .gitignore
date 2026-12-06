@@ -24,3 +24,9 @@ benchmark/results/
 .DS_Store
 .vscode/
 .idea/
+
+# the compiled module (native/, required): built by scripts/build_native.py, not committed; how it ships is not decided yet
+native/target/
+native/src/tables.rs
+guard/*.so
+guard/*.pyd

