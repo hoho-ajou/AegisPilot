@@ -458,11 +458,14 @@ mod pynames;
 mod pydump;
 mod pyobj;
 mod pytree;
+mod rules;
 
 #[pymodule]
 fn aegis_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Rx>()?;
     m.add_class::<Literals>()?;
+    m.add_class::<rules::RuleSet>()?;
+    m.add_class::<rules::LinePatterns>()?;
     m.add_function(wrap_pyfunction!(jslex::js_lex, m)?)?;
     m.add_function(wrap_pyfunction!(jsparse::js_parse, m)?)?;
     m.add_class::<jsrun::JsEngine>()?;

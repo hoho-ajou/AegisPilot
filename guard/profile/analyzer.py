@@ -65,8 +65,45 @@ def literal(node):
     return None
 
 
+_AST = ast.AST
+_STORE_DEL = (ast.Store, ast.Del)
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def local_names(body):
+    """Names local to this scope; do not descend into child lexical scopes (a def, class or lambda: its name only)."""
+    names = set()
+    stack = list(body)
+    pop, push = stack.pop, stack.append
+    Name, Lambda, Import, ImportFrom, Constant = ast.Name, ast.Lambda, ast.Import, ast.ImportFrom, ast.Constant
+    while stack:
+        node = pop()
+        t = type(node)
+        if t is Name:
+            if isinstance(node.ctx, _STORE_DEL):
+                names.add(node.id)
+        elif t is Constant or t is Lambda:
+            pass
+        elif t in _SCOPES:
+            names.add(node.name)
+        elif t is Import:
+            names.update(a.asname or a.name.split('.')[0] for a in node.names)
+        elif t is ImportFrom:
+            names.update(a.asname or a.name for a in node.names)
+        else:
+            for field in t._fields:
+                value = getattr(node, field, None)
+                if isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, _AST):
+                            push(item)
+                elif isinstance(value, _AST):
+                    push(value)
+    return names
+
+
 class Bindings(ast.NodeVisitor):
-    """Names local to this scope; do not descend into child lexical scopes."""
+    """Names local to this scope; do not descend into child lexical scopes (the reference for local_names())."""
     def __init__(self):
         self.names = set()
     def visit_Name(self, node):
@@ -96,10 +133,37 @@ class Scanner(ast.NodeVisitor):
         self.conditional = 0
 
     def scope(self, body, params=()):
-        b = Bindings()
-        for node in body:
-            b.visit(node)
-        self.scopes.append({name: None for name in b.names | set(params)})
+        self.scopes.append({name: None for name in local_names(body) | set(params)})
+
+    # ast.NodeVisitor's visit and generic_visit, with the method for each node type looked up once: same order, same
+    # calls. A node type without a visit_ method and without child nodes (a constant, a context, an operator) is skipped.
+    _dispatch: dict = {}
+
+    def visit(self, node):
+        f = self._dispatch.get(type(node))
+        if f is None:
+            f = self._method(type(node))
+        if f is not _skip:
+            f(self, node)
+
+    @classmethod
+    def _method(cls, t):
+        f = getattr(cls, 'visit_' + t.__name__, None)
+        if f is None or f is ast.NodeVisitor.visit_Constant:     # its old visit_Num/visit_Str... are not defined here
+            f = _skip if t is ast.Constant or not t._fields else cls.generic_visit
+        cls._dispatch[t] = f
+        return f
+
+    def generic_visit(self, node):
+        visit = self.visit
+        for field in node._fields:
+            value = getattr(node, field, None)
+            if isinstance(value, list):
+                for item in value:
+                    if isinstance(item, _AST):
+                        visit(item)
+            elif isinstance(value, _AST):
+                visit(value)
 
     def resolve(self, node):
         if isinstance(node, ast.Name):
@@ -352,6 +416,10 @@ class Scanner(ast.NodeVisitor):
         if name in ('builtins.exec', 'builtins.eval') or isinstance(node.func, ast.Name) and node.func.id in ('exec', 'eval'):
             self.limits.append('dynamic code not analyzed')
         self.generic_visit(node)
+
+
+def _skip(self, node):
+    pass
 
 
 def analyze_file(path, source, file_hash, artifact_hash, phase, bindings):
