@@ -15,7 +15,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// FNV-1a: the tables below are keyed by short names looked up several times per node (SipHash costs more than the rest
 /// of the lookup)
 #[derive(Default)]
-struct Fnv(u64);
+pub(crate) struct Fnv(u64);
 
 impl Hasher for Fnv {
     fn finish(&self) -> u64 { self.0 }
@@ -26,21 +26,21 @@ impl Hasher for Fnv {
     }
 }
 
-type Map<V> = HashMap<&'static str, V, BuildHasherDefault<Fnv>>;
+pub(crate) type Map<V> = HashMap<&'static str, V, BuildHasherDefault<Fnv>>;
 
 type O<'py> = Bound<'py, PyAny>;
 
-struct Cache {
-    types: Map<Py<PyType>>,
-    keys: Map<Py<PyString>>,
-    singles: Map<Py<PyAny>>,
-    int: Py<PyAny>,
-    complex: Py<PyAny>,
+pub(crate) struct Cache {
+    pub(crate) types: Map<Py<PyType>>,
+    pub(crate) keys: Map<Py<PyString>>,
+    pub(crate) singles: Map<Py<PyAny>>,
+    pub(crate) int: Py<PyAny>,
+    pub(crate) complex: Py<PyAny>,
 }
 
 static CACHE: GILOnceCell<Cache> = GILOnceCell::new();
 
-const TYPES: &[&str] = &["Module", "FunctionDef", "AsyncFunctionDef", "ClassDef", "Return", "Delete", "Assign",
+pub(crate) const TYPES: &[&str] = &["Module", "FunctionDef", "AsyncFunctionDef", "ClassDef", "Return", "Delete", "Assign",
     "TypeAlias", "AugAssign", "AnnAssign", "For", "AsyncFor", "While", "If", "With", "AsyncWith", "Match", "Raise",
     "Try", "TryStar", "Assert", "Import", "ImportFrom", "Global", "Nonlocal", "Expr", "Pass", "Break", "Continue",
     "BoolOp", "NamedExpr", "BinOp", "UnaryOp", "Lambda", "IfExp", "Dict", "Set", "ListComp", "SetComp", "DictComp",
@@ -51,7 +51,7 @@ const TYPES: &[&str] = &["Module", "FunctionDef", "AsyncFunctionDef", "ClassDef"
 const SINGLES: &[&str] = &["Load", "Store", "Del", "And", "Or", "Add", "Sub", "Mult", "MatMult", "Div", "Mod", "Pow",
     "LShift", "RShift", "BitOr", "BitXor", "BitAnd", "FloorDiv", "Invert", "Not", "UAdd", "USub", "Eq", "NotEq", "Lt",
     "LtE", "Gt", "GtE", "Is", "IsNot", "In", "NotIn"];
-const KEYS: &[&str] = &["body", "type_ignores", "name", "args", "decorator_list", "returns", "type_comment",
+pub(crate) const KEYS: &[&str] = &["body", "type_ignores", "name", "args", "decorator_list", "returns", "type_comment",
     "type_params", "bases", "keywords", "value", "targets", "target", "op", "annotation", "simple", "iter", "orelse",
     "test", "items", "subject", "cases", "exc", "cause", "handlers", "finalbody", "msg", "names", "module", "level",
     "values", "left", "right", "operand", "keys", "elts", "elt", "generators", "key", "ops", "comparators", "func",
@@ -60,7 +60,7 @@ const KEYS: &[&str] = &["body", "type_ignores", "name", "args", "decorator_list"
     "context_expr", "optional_vars", "pattern", "guard", "patterns", "rest", "cls", "kwd_attrs", "kwd_patterns",
     "bound", "default_value", "lineno", "col_offset", "end_lineno", "end_col_offset"];
 
-fn cache(py: Python<'_>) -> PyResult<&Cache> {
+pub(crate) fn cache(py: Python<'_>) -> PyResult<&Cache> {
     CACHE.get_or_try_init(py, || {
         let ast = py.import("ast")?;
         let mut types = Map::default();
@@ -75,7 +75,7 @@ fn cache(py: Python<'_>) -> PyResult<&Cache> {
     })
 }
 
-struct Mk<'py, 'c> {
+pub(crate) struct Mk<'py, 'c> {
     py: Python<'py>,
     c: &'c Cache,
     src: Src,
@@ -148,23 +148,9 @@ impl<'py, 'c> Mk<'py, 'c> {
     fn bexpr(&self, v: &Option<Box<Expr>>) -> PyResult<O<'py>> { self.opt(v, |e| self.expr(e)) }
     fn ostr(&self, v: &Option<String>) -> PyResult<O<'py>> { self.opt(v, |s| Ok(self.s(s))) }
 
-    fn konst(&self, c: &Const) -> PyResult<O<'py>> {
-        let py = self.py;
-        Ok(match c {
-            Const::None => self.none(),
-            Const::True => true.into_pyobject(py)?.to_owned().into_any(),
-            Const::False => false.into_pyobject(py)?.to_owned().into_any(),
-            Const::Ellipsis => py.Ellipsis().into_bound(py),
-            Const::Int(v) => self.int(*v)?,
-            Const::BigInt(t) => self.c.int.bind(py).call1((t, 0))?,
-            Const::Float(v) => v.into_pyobject(py)?.into_any(),
-            Const::Complex(v) => self.c.complex.bind(py).call1((0.0, *v))?,
-            Const::Str(s) | Const::UStr(s) => self.s(s),
-            Const::Bytes(b) => PyBytes::new(py, b).into_any(),
-        })
-    }
+    fn konst(&self, c: &Const) -> PyResult<O<'py>> { konst(self.py, self.c, c) }
 
-    fn op(o: Op) -> &'static str {
+    pub(crate) fn op(o: Op) -> &'static str {
         match o {
             Op::Add => "Add", Op::Sub => "Sub", Op::Mult => "Mult", Op::MatMult => "MatMult", Op::Div => "Div",
             Op::Mod => "Mod", Op::Pow => "Pow", Op::LShift => "LShift", Op::RShift => "RShift", Op::BitOr => "BitOr",
@@ -333,4 +319,25 @@ pub fn py_parse<'py>(py: Python<'py>, src: &str) -> PyResult<Option<Bound<'py, P
     let m = Mk { py, c, src: Src::new(src), has_default, ints: RefCell::new(Vec::new()) };
     let tree = m.node("Module", vec![("body", m.body(&body)?), ("type_ignores", PyList::empty(py).into_any())], None)?;
     Ok(Some(tree))
+}
+
+/// a constant's value as `ast.parse` gives it
+pub(crate) fn konst<'py>(py: Python<'py>, k: &Cache, c: &Const) -> PyResult<O<'py>> {
+    Ok(match c {
+        Const::None => py.None().into_bound(py),
+        Const::True => true.into_pyobject(py)?.to_owned().into_any(),
+        Const::False => false.into_pyobject(py)?.to_owned().into_any(),
+        Const::Ellipsis => py.Ellipsis().into_bound(py),
+        Const::Int(v) => v.into_pyobject(py)?.into_any(),
+        Const::BigInt(t) => k.int.bind(py).call1((t, 0))?,
+        Const::Float(v) => v.into_pyobject(py)?.into_any(),
+        Const::Complex(v) => k.complex.bind(py).call1((0.0, *v))?,
+        Const::Str(s) | Const::UStr(s) => PyString::new(py, s).into_any(),
+        Const::Bytes(b) => PyBytes::new(py, b).into_any(),
+    })
+}
+
+/// whether this Python's TypeVar has default_value (3.13+)
+pub(crate) fn has_default(py: Python<'_>, c: &Cache) -> bool {
+    c.types.get("TypeVar").map(|t| t.bind(py).getattr("_fields").map(|f| f.contains("default_value").unwrap_or(false)).unwrap_or(false)).unwrap_or(false)
 }
