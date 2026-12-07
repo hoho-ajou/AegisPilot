@@ -32,7 +32,17 @@ _PIP_SECTIONS = ("global", "install", "download")
 
 
 def _is_pypi(url: str) -> bool:
-    return any(h in url for h in PYPI_HOSTS)
+    """The URL's host is PyPI itself: `https://pypi.org.example.net/simple` and `https://example.net/pypi.org/simple`
+    are other indexes, and so is test.pypi.org (anyone can upload there)."""
+    from urllib.parse import urlsplit
+    text = url.strip().strip("'\"")
+    if re.match(r"^[\w.-]+=\S", text):
+        text = text.split("=", 1)[1]                 # uv's named index: `--index pypi=https://pypi.org/simple`
+    try:
+        host = (urlsplit(text if "://" in text else "https://" + text).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host in PYPI_HOSTS
 
 
 def _read(path: Path) -> str | None:

@@ -2030,6 +2030,14 @@ class Interp:
         known = [c for c in cands(code) if isinstance(c.s(), str)]
         for c in known[:4]:
             src = c.s()
+            if isinstance(c.c, (bytes, bytearray)):
+                # bytes are read with their BOM / `# coding:` line, as exec and eval do (nested_python reports a codec
+                # that rewrites ASCII)
+                from . import decode_python
+                src = decode_python(bytes(c.c))[0]
+                if kind != "eval":
+                    self.ctx.nested_python(bytes(c.c), ph, self.file, self.line(node), self.depth + 1, env=sc.module().vars)
+                    continue
             if kind == "eval":
                 try:
                     tree = ast.parse(src.strip(), mode="eval")
