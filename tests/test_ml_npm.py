@@ -302,7 +302,7 @@ class NpmScan(unittest.TestCase):
         import scan_engine as se
         from sources import npm
         seen = {}
-        saved = (npm.metadata, npm.release_age_hours, npm.fetch, se.query_osv, se._ml_predict_npm)
+        saved = (npm.metadata, npm.release_age_hours, npm.fetch, se.query_osv, se._ml_predict_npm, npm.full_document)
 
         def fetch(name, spec, dest, meta=None, info=None):
             root = dest / "demo-1.0.0.tgz.unpacked"
@@ -310,8 +310,9 @@ class NpmScan(unittest.TestCase):
             info.update(artifact="demo-1.0.0.tgz", skipped=[], root=str(root))
             return "1.0.0", list(root.rglob("*"))
 
-        def ml(name, version, pkg_dir, stop=None):
+        def ml(name, version, pkg_dir, stop=None, packument=None):
             seen["dir"] = Path(pkg_dir).is_dir()
+            seen["packument"] = packument
             return {"ok": True, "ml_score": 0.8, "ml_score_exact": 0.8, "threshold": 0.3, "review_threshold": 0.3,
                     "alert": True, "level": "review", "model": "ml_npm_full", "code_analyzed": True,
                     "reasons": [{"feature": "auto_exec", "desc": "strings run as code as soon as it is installed or loaded (1)"}],
@@ -321,11 +322,14 @@ class NpmScan(unittest.TestCase):
         npm.fetch = fetch
         se.query_osv = lambda *a, **k: []
         se._ml_predict_npm = ml
+        npm.full_document = lambda name, timeout=None: b'{"name": "demo"}'
         try:
             v = se.scan_npm_package("demo")
         finally:
-            npm.metadata, npm.release_age_hours, npm.fetch, se.query_osv, se._ml_predict_npm = saved
+            npm.metadata, npm.release_age_hours, npm.fetch, se.query_osv, se._ml_predict_npm, npm.full_document = saved
         self.assertTrue(seen["dir"])                           # the folder still existed while the model read it
+        if se._ml_bridge().npm_wanted():
+            self.assertEqual(seen["packument"], b'{"name": "demo"}')   # the guard's document handed over
         self.assertEqual(v.verdict, "NEEDS_HUMAN_REVIEW")
         self.assertTrue(any(r.startswith("[ML review]") for r in v.reasons), v.reasons)
 

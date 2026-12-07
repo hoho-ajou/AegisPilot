@@ -11,6 +11,7 @@ dependencies = [
  "memchr",
  "pyo3",
  "regex",
+ "regex-automata",
  "regex-syntax",
 ]
 

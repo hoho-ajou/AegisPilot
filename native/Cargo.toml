@@ -13,6 +13,7 @@ pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }
 regex = "1"
 regex-syntax = "0.8"
 fancy-regex = "0.14"
+regex-automata = "0.4"
 aho-corasick = "1"
 memchr = "2"
 

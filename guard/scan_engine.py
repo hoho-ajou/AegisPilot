@@ -287,16 +287,32 @@ def _ml_predict(name, version, handoff=None, stop=None):
         return {"ok": False, "error": f"ml_bridge error: {type(e).__name__}: {e}"}
 
 
-def _ml_predict_npm(name, version, pkg_dir, stop=None):
+def _ml_bridge():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ml_bridge", Path(__file__).with_name("ml_bridge.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _npm_doc_for_ml(name):
+    """The registry's full document for the npm model, fetched while the package downloads (sources/npm.full_document,
+    shared with the publish times); None: not wanted or not read (the model then fetches it itself). Never raises."""
+    try:
+        if not Path(__file__).with_name("ml_bridge.py").exists() or not _ml_bridge().npm_wanted():
+            return None
+        from sources import npm
+        return npm.full_document(name)
+    except Exception:
+        return None
+
+
+def _ml_predict_npm(name, version, pkg_dir, stop=None, packument=None):
     """The npm model on an unpacked npm package (ml_bridge.ml_predict_npm). Never raises."""
     if not Path(__file__).with_name("ml_bridge.py").exists():
         return {"ok": False, "error": "no ML model installed"}
     try:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("ml_bridge", Path(__file__).with_name("ml_bridge.py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod.ml_predict_npm(name, version, pkg_dir, stop=stop)
+        return _ml_bridge().ml_predict_npm(name, version, pkg_dir, stop=stop, packument=packument)
     except Exception as e:
         return {"ok": False, "error": f"ml_bridge error: {type(e).__name__}: {e}"}
 
@@ -1026,10 +1042,13 @@ def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
         features.dependencies = [{"name": n, "spec": str(v), "extras": []} for n, v in sorted(deps.items())]
 
     def ml(art: dict, stop):
+        doc = _npm_doc_for_ml(name)               # beside the download: the model needs it once the files are there
         art["fetched"].wait(120)
         if stop.is_set() or not art.get("root"):
             return None                           # OSV already decided, or nothing unpacked: no model run
-        return _ml_predict_npm(name, version, art["root"], stop=stop)
+        if doc is None:
+            return _ml_predict_npm(name, version, art["root"], stop=stop)
+        return _ml_predict_npm(name, version, art["root"], stop=stop, packument=doc)
 
     def finish(vulns, ml_result) -> Verdict:
         features.osv_vulns = vulns
@@ -1043,6 +1062,7 @@ def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
         return hit
     verdict = _scan_release(features, "npm", version, fetch, release, ml, finish)
     _pick_alternative(features, verdict, "npm", meta, lambda: _npm_times(npm, name))
+    npm.drop_full_document(name)                      # its publish times stay (_TIMES)
     return _to_cache(ck, verdict)
 
 

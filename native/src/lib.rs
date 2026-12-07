@@ -466,9 +466,11 @@ mod pynames;
 mod pydump;
 mod pyobj;
 mod pytree;
+mod pycaps;
 mod rules;
 mod mlfeat;
 mod vdiff;
+mod mljs;
 
 #[pymodule]
 fn aegis_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -490,7 +492,10 @@ fn aegis_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pydump::py_parse_ok, m)?)?;
     m.add_function(wrap_pyfunction!(pyobj::py_parse, m)?)?;
     m.add_function(wrap_pyfunction!(pytree::py_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(pycaps::py_caps, m)?)?;
     m.add_function(wrap_pyfunction!(mlfeat::ml_file_features, m)?)?;
+    m.add_function(wrap_pyfunction!(mljs::ml_js_counts, m)?)?;
+    m.add_function(wrap_pyfunction!(mljs::ml_js_size, m)?)?;
     m.add_function(wrap_pyfunction!(vdiff::vd_import_time, m)?)?;
     m.add("UNIDATA", tables::UNIDATA)?;
     Ok(())

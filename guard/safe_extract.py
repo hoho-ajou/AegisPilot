@@ -61,10 +61,14 @@ def clean_member_name(name: str) -> tuple[Path | None, str | None]:
     return Path(*parts), None
 
 
-def _target(root: Path, rel: Path) -> Path | None:
+def _target(root: Path, rel: Path, checked: dict | None = None) -> Path | None:
     """root/rel when it stays inside root after resolving, else None. Defence in depth: we create no links, but the
-    directory may contain something unexpected."""
+    directory may contain something unexpected. checked: one archive's folders already made and found inside root
+    (each folder is resolved once, not once per file in it)."""
     target = root / rel
+    key = (str(root), str(target.parent))
+    if checked is not None and checked.get(key):
+        return target
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         base = os.path.realpath(root)
@@ -72,6 +76,8 @@ def _target(root: Path, rel: Path) -> Path | None:
             return None
     except (OSError, ValueError):
         return None
+    if checked is not None:
+        checked[key] = True
     return target
 
 
@@ -265,8 +271,9 @@ def extract_zip(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTED_
             raise ArchiveLimitError(f"archive limit exceeded: extracted files total more than {MAX_TOTAL_BYTES >> 20}MB")
         plan.append((i, rel, False))
     out: list[Path] = []
+    checked: dict = {}
     for i, rel, marker in plan:
-        target = _target(root if marker is not None else aside, rel)
+        target = _target(root if marker is not None else aside, rel, checked)
         if target is None:
             skipped.append((i.filename[:120], "resolves outside the extraction dir")); continue
         try:
@@ -341,6 +348,7 @@ def extract_targz(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTE
     """Extract the wanted members of a .tar.gz, streaming, with the stream limits of _BoundedGzip (suffixes, aside: see
     extract_zip)."""
     out: list[Path] = []
+    checked: dict = {}
     total = count = 0
     side = _Aside(aside)
     heads = _Heads(root)
@@ -370,7 +378,7 @@ def extract_targz(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTE
                     continue
             if policy == "marker":
                 heads.add(rel, m.size, lambda m=m: tf.extractfile(m).read(HEAD_BYTES))
-            target = _target(aside if policy == "aside" else root, rel)
+            target = _target(aside if policy == "aside" else root, rel, checked)
             if target is None:
                 skipped.append((m.name[:120], "resolves outside the extraction dir")); continue
             try:

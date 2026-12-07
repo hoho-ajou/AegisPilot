@@ -231,20 +231,44 @@ def _process_hits(code):
     return mods, [m.start() for m in PAT["process_call"].finditer(code)]
 
 
+def _native():
+    """The guard's compiled module (aegis_native.ml_js_counts: the same numbers), or None (code_features.native)."""
+    from code_features import native
+    n = native()
+    return n if n is not None and hasattr(n, "ml_js_counts") else None
+
+
 def size_counts(text):
     """The counts every file gets, even past the budget: one file, its lines, its longest line."""
+    n = _native()
+    if n is not None:
+        return n.ml_js_size(text)
+    return size_counts_py(text)
+
+
+def size_counts_py(text):
     lines = text.split("\n")
     return {"n_js": 1, "code_lines": len(lines) - (1 if lines and lines[-1] == "" else 0),
             "max_line_len": max((len(l.rstrip()) for l in lines), default=0)}
 
 
 def file_counts(text, install_time=False):
-    """The counts of one JavaScript file. install_time: an install script runs this file."""
+    """The counts of one JavaScript file. install_time: an install script runs this file. Computed by the compiled
+    module when it is there (a file it declines, and the reference: file_counts_py)."""
+    n = _native()
+    if n is not None:
+        got = n.ml_js_counts(text, install_time)
+        if got is not None:
+            return got
+    return file_counts_py(text, install_time)
+
+
+def file_counts_py(text, install_time=False):
     big = len(text) > STRUCT_LIMIT
     code, bodies = _scan(text, want_structure=not big)
     starts = [a for a, _ in bodies]
     c = {k: 0 for k in JS_CODE_FEATURES}
-    c.update(size_counts(text))
+    c.update(size_counts_py(text))
     c["max_line_len"] = max((len(l.rstrip()) for l in code.split("\n")), default=0)   # comments do not count
     c["minified_files"] = int(c["max_line_len"] > 1000 and c["code_lines"] < 50)
     has = lambda k: any(n in code for n in _NEEDS[k])   # noqa: E731

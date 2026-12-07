@@ -57,6 +57,18 @@ def network_target(value):
     return value
 
 
+def executable(target):
+    """The program of a command. Arguments/command bodies can contain secrets: only the executable is exported."""
+    found = target[0] if isinstance(target, list) and target else None
+    if isinstance(target, str):
+        try:
+            tokens = shlex.split(target)
+            found = tokens[0] if tokens and '=' not in tokens[0] else None
+        except ValueError:
+            pass
+    return found
+
+
 def literal(node):
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
@@ -70,6 +82,16 @@ _STORE_DEL = (ast.Store, ast.Del)
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
+_AST_TYPE: dict = {}
+
+
+def _ast_type(t):
+    """the ast class of a node type: the trees py_tree makes have their own subclasses of the ast classes"""
+    base = next((c for c in t.__mro__ if getattr(ast, c.__name__, None) is c), t)
+    _AST_TYPE[t] = base
+    return base
+
+
 def local_names(body):
     """Names local to this scope; do not descend into child lexical scopes (a def, class or lambda: its name only)."""
     names = set()
@@ -79,6 +101,7 @@ def local_names(body):
     while stack:
         node = pop()
         t = type(node)
+        t = _AST_TYPE.get(t) or _ast_type(t)
         if t is Name:
             if isinstance(node.ctx, _STORE_DEL):
                 names.add(node.id)
@@ -388,15 +411,7 @@ class Scanner(ast.NodeVisitor):
                       'os.spawnlp', 'os.spawnvp', 'os.startfile', 'pty.spawn'):
             shell = name in ('os.system', 'os.popen', 'subprocess.getoutput', 'subprocess.getstatusoutput') or \
                 (isinstance(keywords.get('shell'), ast.Constant) and keywords['shell'].value is True)
-            # Arguments/command bodies can contain secrets: only a list-form executable is exported.
-            executable = target[0] if isinstance(target, list) and target else None
-            if isinstance(target, str):
-                try:
-                    tokens = shlex.split(target)
-                    executable = tokens[0] if tokens and '=' not in tokens[0] else None
-                except ValueError:
-                    pass
-            self.emit('shell_execute' if shell else 'process_execute', node, executable,
+            self.emit('shell_execute' if shell else 'process_execute', node, executable(target),
                       shell_status='enabled' if shell else 'unknown' if 'shell' in keywords and not isinstance(keywords['shell'], ast.Constant) else 'disabled')
         elif isinstance(node.func, ast.Attribute):
             obj = self.object(node.func.value)
@@ -430,7 +445,42 @@ def analyze_tree(path, tree, file_hash, artifact_hash, phase, bindings):
     """analyze_file on a tree parsed already (the behavior analysis parses each file once for both). The tree is only
     read."""
     scanner = Scanner(path, file_hash, artifact_hash, phase, bindings)
-    scanner.scope(tree.body)
-    for node in tree.body:
-        scanner.visit(node)
+    if not _native_scan(scanner, tree):
+        scanner.scope(tree.body)
+        for node in tree.body:
+            scanner.visit(node)
     return scanner.capabilities, scanner.evidence, sorted(set(scanner.limits))
+
+
+USE_NATIVE = True       # tests compare the two walks
+
+
+class _At:
+    """the position of a finding, as the node's attributes Scanner.emit reads"""
+    __slots__ = ('lineno', 'col_offset', 'end_lineno', 'end_col_offset')
+
+    def __init__(self, lineno, col_offset, end_lineno, end_col_offset):
+        self.lineno, self.col_offset, self.end_lineno, self.end_col_offset = lineno, col_offset, end_lineno, end_col_offset
+
+
+def _native_scan(scanner, tree):
+    """The Scanner's walk by the compiled module (guard/aegis_native py_caps) on a tree it parsed (py_tree): the same
+    findings in the same order, made into records here. False: Python walks this tree (a tree from ast.parse, or a
+    file the compiled walk declines)."""
+    import sys
+    n = sys.modules.get('aegis_native')
+    if not USE_NATIVE or n is None or not hasattr(n, 'py_caps'):
+        return False
+    got = n.py_caps(tree, scanner.phase)
+    if got is None:
+        return False
+    found, limits = got
+    for kind, line, col, end_line, end_col, target, confidence, basis, extra, conditional, symbol, phase, special in found:
+        if special == 1:
+            target = network_target(target)
+        elif special == 2:
+            target = executable(target)
+        scanner.conditional, scanner.function, scanner.phase = conditional, symbol, phase
+        scanner.emit(kind, _At(line, col, end_line, end_col), target, confidence, basis, **extra)
+    scanner.limits.extend(limits)
+    return True
