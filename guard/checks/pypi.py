@@ -264,6 +264,7 @@ def _deps_stage(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None
                 malicious = transitive.osv_malicious(found)
             except Exception as e:
                 notes.append(f"OSV batch lookup of transitive dependencies failed: {type(e).__name__}")
+                out.dependency_osv_failed("pypi", len(found))    # not known to be clean: a REVIEW, not a silent pass
         todo = [r for r in found if (r["name"], r.get("version")) in malicious]
         # code that runs at install: pip builds these from source (setup.py), as npm runs a dependency's install script
         builds = [r for r in found if r.get("builds") and r not in todo] if cfg["max_build_scans"] else []

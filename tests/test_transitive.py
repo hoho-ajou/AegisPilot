@@ -99,8 +99,8 @@ class GuardCore(unittest.TestCase):
             transitive.walk, transitive.osv_malicious, se.scan_packages = saved
 
     def test_a_dependency_built_from_source_is_scanned(self):
-        # pip builds it from its sdist (its setup.py runs at install): not scanned by default (max_build_scans 0), and
-        # scanned like npm's install-script dependencies when max_build_scans is set
+        # pip builds it from its sdist (its setup.py runs at install): scanned whatever its age, like npm's install-script
+        # dependencies (owner's decision 2026-12-07), and not when max_build_scans is set to 0
         cfg = transitive.settings()
         saved = (transitive.walk, transitive.osv_malicious, se.scan_packages, cfg["max_build_scans"])
         try:
@@ -120,9 +120,11 @@ class GuardCore(unittest.TestCase):
 
             class P:
                 packages, lock_pins = [("app", "1")], {}
+            cfg["max_build_scans"] = 0
             check_pypi.transitive(P, [se.Verdict("ALLOW", 0.0, [], app)], True, Outcome())
-            self.assertEqual(asked, [])                              # off by default
-            cfg["max_build_scans"] = 15
+            self.assertEqual(asked, [])                              # turned off
+            cfg["max_build_scans"] = saved[3]
+            self.assertGreater(cfg["max_build_scans"], 0)            # on by default
             out = Outcome()
             check_pypi.transitive(P, [se.Verdict("ALLOW", 0.0, [], app)], True, out)
             self.assertEqual(asked, [("old-sdist", "0.1")])          # the wheel dependency (old, not malicious) is not

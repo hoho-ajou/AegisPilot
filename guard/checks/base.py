@@ -45,6 +45,20 @@ class Outcome:
         """A source the check could not read: a REVIEW that says so, never a silent pass."""
         self.add(unscanned_record({"kind": kind, "text": text, "reason": reason}), "NEEDS_HUMAN_REVIEW")
 
+    def dependency_osv_failed(self, ecosystem: str, count: int) -> None:
+        """OSV could not be asked (after its retry, osv_batch) whether the command's dependencies are known malicious
+        releases: one REVIEW for the command that says so, never a silent pass."""
+        rec = unscanned_record({"kind": "dependency_osv", "text": f"{count} dependencies", "ecosystem": ecosystem,
+                                "reason": "could not check the dependencies against OSV's malicious-package records"})
+        label = "dependency malware check failed"
+        rec.update({"path": "the packages this command pulls in could not be looked up in OSV's malicious-package records",
+                    "risk": "a dependency already known to be malicious may be installed",
+                    "reason": "OSV did not answer (after a retry), so the dependencies are not known to be clean",
+                    "benign_cases": "a temporary network or OSV outage: running the command again usually passes",
+                    "headline": label})
+        rec["evidence"][0]["label"] = label
+        self.add(rec, "NEEDS_HUMAN_REVIEW", dependency=True)
+
     def url_dependencies(self, name: str, version, features, via: str | None = None) -> None:
         """A PyPI package's own dependencies given as `dep @ <url>` outside PyPI (features.url_dependencies): pip
         installs what that address serves, so each is a REVIEW naming it - the same record as `pip install <url>`."""

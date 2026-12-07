@@ -791,27 +791,22 @@ def fetch(name: str, spec: str | None, dest: Path, meta: dict | None = None, inf
 
 # ------------------------------------------------------------------------------------------ the locked dependency tree
 
-OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
-OSV_BATCH_MAX = 1000
 
 
 def malicious_releases(pairs: list[tuple[str, str]]) -> dict[tuple[str, str], list[str]]:
     """{(name, version): [MAL- ids]} for the releases OSV's malicious-packages records name. One batch request per
-    1,000 releases; only the ids come back, which is enough (MAL- is the malicious-packages database)."""
+    1,000 releases, asked again in smaller pieces when it fails (osv_batch); raises when OSV still could not be asked.
+    Only the ids come back, which is enough (MAL- is the malicious-packages database)."""
+    import osv_batch
     import rule_engine
     prefixes = rule_engine.current().malicious_id_prefixes
     pairs = list(dict.fromkeys(pairs))
+    results = osv_batch.query([{"package": {"name": n, "ecosystem": "npm"}, "version": v} for n, v in pairs], TIMEOUT)
     out: dict = {}
-    for i in range(0, len(pairs), OSV_BATCH_MAX):
-        chunk = pairs[i:i + OSV_BATCH_MAX]
-        body = json.dumps({"queries": [{"package": {"name": n, "ecosystem": "npm"}, "version": v} for n, v in chunk]}).encode()
-        req = urllib.request.Request(OSV_BATCH_URL, data=body, headers={"Content-Type": "application/json"}, method="POST")
-        with net.urlopen(req, timeout=TIMEOUT) as resp:
-            results = json.loads(resp.read()).get("results", [])
-        for (n, v), r in zip(chunk, results):
-            ids = [x.get("id", "") for x in (r or {}).get("vulns", []) if str(x.get("id", "")).startswith(prefixes)]
-            if ids:
-                out[(n, v)] = ids
+    for (n, v), r in zip(pairs, results):
+        ids = [x.get("id", "") for x in (r or {}).get("vulns", []) if str(x.get("id", "")).startswith(prefixes)]
+        if ids:
+            out[(n, v)] = ids
     return out
 
 

@@ -24,15 +24,13 @@ NPM_RECENT_SECONDS = 15          # reading the publish times of recently changed
 def _lock_malicious(parsed) -> list:
     """[(name, version, Verdict)] for releases in package-lock.json that OSV calls malicious. npm installs (and runs the
     lifecycle scripts of) the whole locked tree, not only the direct dependencies scanned above; one batch query covers
-    all of it. The Verdict carries the OSV ids, so the record is built like any other (post rule known_malicious)."""
+    all of it. The Verdict carries the OSV ids, so the record is built like any other (post rule known_malicious).
+    Raises when OSV could not be asked (run_lock: a REVIEW saying so)."""
     if not getattr(parsed, "npm_lock", None):
         return []
-    try:
-        import scan_engine
-        from sources import npm
-        found = npm.malicious_releases(parsed.npm_lock)
-    except Exception:
-        return []
+    import scan_engine
+    from sources import npm
+    found = npm.malicious_releases(parsed.npm_lock)
     out = []
     for (name, version), ids in found.items():
         f = scan_engine.ScanFeatures(name=name, version=version, resolved_version=version, ecosystem="npm",
@@ -57,6 +55,7 @@ def _tree_malicious(ctx, out: Outcome, tree: list, skip: set, osv_ok: bool, note
         found = npm.malicious_releases(pairs)
     except Exception as e:
         notes.append(f"OSV batch lookup of the dependency tree failed: {type(e).__name__}")
+        out.dependency_osv_failed("npm", len(pairs))     # not known to be clean: a REVIEW, not a silent pass
         return set()
     via = {}
     for d in tree:
@@ -75,7 +74,12 @@ def _tree_malicious(ctx, out: Outcome, tree: list, skip: set, osv_ok: bool, note
 
 def run_lock(ctx) -> Outcome:
     out = Outcome()
-    for name, version, result in _lock_malicious(ctx.parsed):       # anywhere in the locked tree (not scanned above)
+    try:
+        found = _lock_malicious(ctx.parsed)
+    except Exception:
+        out.dependency_osv_failed("npm", len(ctx.parsed.npm_lock))     # not known to be clean: a REVIEW
+        return out
+    for name, version, result in found:       # anywhere in the locked tree (not scanned above)
         rec = package_record(name, version, result)
         rec["ecosystem"], rec["via"] = "npm", "package-lock.json"
         post_rules_into(rec, result, version, True, None, None)
@@ -100,40 +104,6 @@ def _off_registry_records(out: Outcome, off: list) -> None:
                                           f"npm registry: its code is not scanned"})
         rec["via"] = clean(" → ".join(x for x in dict.fromkeys((d.get("via"), d["of"], d["name"])) if x), 160)
         out.add(rec, "NEEDS_HUMAN_REVIEW", dependency=True)
-
-
-DEPENDENCY_ML_NOTE = ("[ML note] a dependency the command does not name: the ML review is recorded, not acted on "
-                      "(a severe install-time signal in a recent release still asks)")
-
-
-def dependency_ml_note_only(result, recent_days: float):
-    """The verdict of an npm dependency the person did not name (ML owner, 2026-12-05, question 1 (다)): an ML review
-    is recorded only; almost all of npm's ML false alarms were such dependencies. Kept as a review when the ML found a
-    severe signal that runs at install (download then run, decode then run, ...) in a release published within
-    recent_days - supply-chain attacks come in through dependencies, as fresh releases. Only a review the ML alone
-    raised changes: the verdict without the ML result must be ALLOW (rules, OSV and the post rules decide as before)."""
-    try:
-        import copy
-        import rule_engine
-        import scan_engine
-        f = result.features
-        ml = getattr(f, "ml", None)
-        if result.verdict != "NEEDS_HUMAN_REVIEW" or not (ml and ml.get("ok")) or rule_engine.ml_level(ml) != "review":
-            return result
-        age = getattr(f, "release_age_hours", None)
-        if any(t.get("severe") for t in ml.get("reasons") or []) and age is not None and age <= recent_days * 24:
-            return result
-        g = copy.copy(f)
-        g.ml = None
-        without = scan_engine.compute_verdict(g)
-        if without.verdict != "ALLOW":
-            return result
-        f.verdict_rules = []
-        f.ml_note_only = True
-        return scan_engine.Verdict("ALLOW", without.score,
-                                   without.reasons + [DEPENDENCY_ML_NOTE] + rule_engine.ml_reasons(ml), f)
-    except Exception:
-        return result
 
 
 def _git_spec(spec: str) -> bool:
@@ -200,7 +170,7 @@ def script_deps(ctx, out: Outcome) -> dict | None:
                                                                        and fut.result().verdict != "BLOCK"):
                     notes.append(f"{d['name']}@{d['version']} not checked")
                     continue                       # a BLOCK without the files (OSV lists it as malicious) is kept
-                result = dependency_ml_note_only(fut.result(), cfg["recent_days"])
+                result = fut.result()              # judged as a package the command names, the ML included
                 scanned += 1
                 rec = package_record(d["name"], d["version"], result)
                 rec["ecosystem"] = "npm"

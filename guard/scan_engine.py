@@ -144,6 +144,7 @@ class ScanFeatures:
     analysis_skipped: str | None = None          # why the code was not analyzed (OSV already lists the release as malicious)
     command_stopped: bool = False                # not finished: another package of the same command is a BLOCK
     from_cache: bool = False                     # an ALLOW reused for the same file within 6 hours (verdict_cache.py)
+    osv_failed: bool = False                     # OSV could not be asked about this release (post rule osv_unavailable)
     osv_max_severity: str | None = None
 
     maintainer_count: int | None = None
@@ -221,22 +222,36 @@ def typosquat_check(name: str, features: ScanFeatures) -> None:
 OSV_ECOSYSTEMS = {"pypi": "PyPI", "npm": "npm"}
 
 
+class OsvFailed(list):
+    """The empty answer of a lookup that failed: still a list (no records), but osv_failed() tells it from "OSV has
+    nothing on this release", so the package is held for review (post rule osv_unavailable)."""
+
+
+def osv_failed(vulns) -> bool:
+    return isinstance(vulns, OsvFailed)
+
+
+OSV_TRIES = 2                 # net.urlopen retries errors but not a timeout: one more try covers that too
+
+
 def query_osv(name: str, version: str | None, ecosystem: str = "pypi") -> list[dict]:
     payload: dict[str, Any] = {"package": {"name": name, "ecosystem": OSV_ECOSYSTEMS.get(ecosystem, ecosystem)}}
     if version:
         payload["version"] = version
-    req = urllib.request.Request(
-        OSV_QUERY_URL,
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with net.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read())
-        return data.get("vulns", [])
-    except Exception:
-        return []
+    for _ in range(OSV_TRIES):
+        req = urllib.request.Request(
+            OSV_QUERY_URL,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with net.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read())
+            return data.get("vulns", [])
+        except Exception:
+            continue
+    return OsvFailed()
 
 
 def _severity_rank(vulns: list[dict]) -> str | None:
@@ -691,11 +706,16 @@ def _from_cache(ck: str | None, features: ScanFeatures, ecosystem: str, version:
     if cached is None:
         return None
     vulns = query_osv(features.name, version, ecosystem)
+    failed = osv_failed(vulns)
     ids = lambda vs: sorted(str(v.get("id")) for v in vs or [] if isinstance(v, dict))   # noqa: E731
-    if ids(vulns) != ids(cached.features.osv_vulns):
+    if not failed and ids(vulns) != ids(cached.features.osv_vulns):
         return None                                   # OSV knows something new: scanned again (a BLOCK when malicious)
     f = cached.features
+    # OSV could not be asked now: the cached scan stands, held for review (post rule osv_unavailable) as a new scan
+    # would be; its old records are not shown as today's
+    vulns = [] if failed else vulns
     f.osv_vulns, f.osv_max_severity = vulns, _severity_rank(vulns)
+    f.osv_failed = failed
     f.release_age_hours = features.release_age_hours    # the hour-dependent facts of now, not of the cached scan
     f.from_cache = True
     if cached.verdict == "BLOCK":
@@ -772,6 +792,9 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
 
     def osv_task():
         vulns = query_osv(features.name, version, ecosystem)
+        if osv_failed(vulns):
+            features.osv_failed = True                # held for review by the post rule osv_unavailable
+            vulns = []
         try:
             from post_rules import malicious_ids
             if malicious_ids(vulns):

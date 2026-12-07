@@ -898,6 +898,7 @@ _UNSCANNED_WORDS = {
     "unparsed": "what gets installed could not be read in advance",
     "too_many_packages": "too many packages in one command (some not scanned)",
     "other_ecosystem": "a package manager the guard does not check",
+    "dependency_osv": "dependencies could not be checked against OSV's malware records",
 }
 _WHEN_WORDS = {"install": "when it is installed", "interpreter_start": "every time Python starts", "import": "when it is imported",
                "call": "only when code calls that part", "command": "when it is run as a command"}

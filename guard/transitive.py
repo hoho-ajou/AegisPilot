@@ -13,24 +13,20 @@ compromised release of one of those would pass. Scanning every dependency of eve
      always a fresh one (DataDog compromised set: all 29 within days of the attack), while the rest of a dependency
      tree is usually months or years old - so this covers the likely case for a few extra scans.
   4. Releases pip builds from source (no wheel fits: their setup.py / build backend runs at install time) are fully
-     scanned too, up to `max_build_scans` - the PyPI counterpart of npm's dependencies with install scripts.
+     scanned too, whatever their age, up to `max_build_scans` - the PyPI counterpart of npm's dependencies with
+     install scripts. Older releases without install-time code get the OSV check of step 2 only.
 
 Limits (depth, number of packages, number of full scans, time) are in guard/rules/post.json "transitive". Hitting a
 limit is recorded in the decision, never a silent pass of what was not looked at.
 """
 from __future__ import annotations
 
-import net
-import json
 import time
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import collect
 import rule_engine
-
-OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 
 
 def settings() -> dict:
@@ -198,17 +194,16 @@ def walk(direct: list[dict], fetch_meta, lock_pins: dict | None = None, now: dat
 
 
 def osv_malicious(found: list[dict], timeout: float = 15) -> dict[tuple[str, str], list[str]]:
-    """{(name, version): [MAL-... ids]} for every found release OSV lists as malicious, in one batch request."""
+    """{(name, version): [MAL-... ids]} for every found release OSV lists as malicious, in one batch request (asked
+    again in smaller pieces when it fails, osv_batch); raises when OSV still could not be asked."""
+    import osv_batch
     items = [r for r in found if r.get("version")]
     if not items:
         return {}
-    payload = {"queries": [{"package": {"name": r["name"], "ecosystem": "PyPI"}, "version": r["version"]} for r in items]}
-    req = urllib.request.Request(OSV_BATCH_URL, data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"}, method="POST")
-    with net.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read(8 * 1024 * 1024))
+    results = osv_batch.query([{"package": {"name": r["name"], "ecosystem": "PyPI"}, "version": r["version"]}
+                               for r in items], timeout)
     out = {}
-    for r, res in zip(items, data.get("results") or []):
+    for r, res in zip(items, results):
         ids = [v.get("id", "") for v in (res or {}).get("vulns") or [] if str(v.get("id", "")).startswith(
             rule_engine.current().malicious_id_prefixes)]
         if ids:
