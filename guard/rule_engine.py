@@ -254,6 +254,20 @@ class Ruleset:
             bp = vd["binary_py"]
             int(bp["head_lines"]), int(bp["max_replacement_chars"]), list(bp["contains"]), list(bp["starts_with"])
             int(vd["new_pth"]["detail_max"]), str(vd["new_pth"]["line_prefix"])
+            nv = vd["npm"]
+            self.vd_npm = {
+                "lifecycle": tuple(str(x) for x in nv["lifecycle"]),
+                "js_suffixes": tuple(str(x).lower() for x in nv["js_suffixes"]),
+                "install_target": rx("version_diff.npm.install_target", nv["install_target"]),
+                "install_inline": rx("version_diff.npm.install_inline", nv["install_inline"], re.DOTALL),
+                "install_behavior": {k: rx(f"version_diff.npm.install_behavior.{k}", v)
+                                     for k, v in nv["install_behavior"].items()},
+                "decode_exec": rx("version_diff.npm.decode_exec", nv["decode_exec"]),
+                "obf_ident": rx("version_diff.npm.obf_ident", nv["obf_ident"]),
+                "obf_min_count": int(nv["obf_min_count"]),
+                "skip_paths": rx("version_diff.npm.skip_paths", nv["skip_paths"]),
+                "detail_max": int(nv["detail_max"]),
+            }
             tr = post["transitive"]
             self.transitive = {k: int(tr[k]) for k in ("recent_days", "max_depth", "max_packages", "max_scans",
                                                         "max_build_scans", "max_npm_recent_scans", "workers", "budget_seconds")}
