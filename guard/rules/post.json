@@ -103,15 +103,16 @@
     }
   },
   "transitive": {
-    "about": "Dependencies pulled in by the packages the command installs directly (transitive dependencies). Followed using PyPI metadata only to pick the version pip would choose (the locked version for lock installs); all of them are sent to OSV in one query to find malicious releases, and the ones that can hide code get a full scan, judged like a package the command names (the ML included; owner's decision 2026-12-07): releases uploaded within recent_days (newest first, up to max_scans; npm: up to max_npm_recent_scans), because hijacked releases are almost always fresh uploads (one within post rule fresh_release's hours is held whatever the scan finds), and code that runs at install whatever its age: releases pip builds from source (no fitting wheel: their setup.py runs), up to max_build_scans, and npm dependencies with install scripts (always). Older releases without install-time code: OSV only.",
+    "about": "Dependencies pulled in by the packages the command installs directly (transitive dependencies). The tree is followed from registry metadata only (PyPI: the version pip would choose; npm: the registry's resolve or package-lock.json; the locked version for lock installs), and all of it is sent to OSV in one query to find malicious releases. all_ages 1 (owner's decision 2026-12-09, zero trust): every dependency found gets the full scan, judged exactly like a package the command names (the ML included, same threshold), whatever its age - an old, popular release OSV does not list is not trusted for that. They are scanned riskiest first, in case a limit is hit: code that runs at install (PyPI releases pip builds from source, npm dependencies with install scripts), then releases uploaded within recent_days (newest first), then the rest; up to max_scans per ecosystem within budget_seconds. A dependency not scanned in time is a review that says so; one past max_scans, max_packages or max_depth is named in the notes, never a silent pass. all_ages 0 (the rule before 2026-12-09): only code that runs at install (PyPI up to max_build_scans, npm up to 15) and releases uploaded within recent_days (up to max_scans; npm: max_npm_recent_scans) get the full scan, the rest OSV only.",
+    "all_ages": 1,
     "recent_days": 30,
-    "max_depth": 4,
-    "max_packages": 80,
-    "max_scans": 30,
+    "max_depth": 10,
+    "max_packages": 600,
+    "max_scans": 600,
     "max_build_scans": 20,
     "max_npm_recent_scans": 30,
     "workers": 8,
-    "budget_seconds": 120
+    "budget_seconds": 240
   },
   "late_file": {
     "about": "A file pip will install was added long after the release came out, and recently.",

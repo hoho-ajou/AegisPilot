@@ -72,7 +72,6 @@ def _look_back(results) -> dict:
     return dict(box)
 
 
-DEPS_WAIT_SECONDS = 190          # the dependency stage: tree (20 s) + OSV batch + publish times (15 s) + scans (120 s)
 
 
 def _npm_wanted(parsed) -> bool:
@@ -112,7 +111,7 @@ def run(ctx) -> Outcome:
         verdict = "ALLOW" if internal_package(rec, result, ctx.parsed) else result.verdict
         out.add(rec, ctx.policy(rec, name, result.features.version, verdict))
     if th is not None:
-        th.join(max(0.0, DEPS_WAIT_SECONDS - (time.monotonic() - started)))
+        th.join(max(0.0, npm_check.stage_seconds() - (time.monotonic() - started)))
         if th.is_alive():
             out.report["npm_dependency_scripts"] = {"notes": ["check of dependencies with install scripts did not finish in time"]}
         else:

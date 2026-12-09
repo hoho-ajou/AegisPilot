@@ -269,7 +269,7 @@ class Ruleset:
                 "detail_max": int(nv["detail_max"]),
             }
             tr = post["transitive"]
-            self.transitive = {k: int(tr[k]) for k in ("recent_days", "max_depth", "max_packages", "max_scans",
+            self.transitive = {k: int(tr[k]) for k in ("all_ages", "recent_days", "max_depth", "max_packages", "max_scans",
                                                         "max_build_scans", "max_npm_recent_scans", "workers", "budget_seconds")}
             if min(self.transitive.values()) < 0 or self.transitive["workers"] < 1:
                 raise ValueError("transitive values must be positive")

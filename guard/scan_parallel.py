@@ -51,7 +51,7 @@ def _scan_one(item, project_dir=None):
     """One package in a worker process. With the command's project folder it reads and adds to the same verdict cache
     as the parent (verdict_cache merges what parallel writers add)."""
     import scan_engine
-    name, version = item
+    name, version, *eco = item
     try:
         os.nice(WORKER_NICE)
     except (AttributeError, OSError):
@@ -64,13 +64,19 @@ def _scan_one(item, project_dir=None):
         except Exception:
             cache = None
     try:
-        return scan_engine.scan_package(name, version)
+        return scan_engine.scan_item(item)
     except Exception as e:                        # a crash is a finding, not a pass (same as the thread path)
-        f = scan_engine.ScanFeatures(name=name, version=version, fetch_error=f"scan error: {e}")
+        f = scan_engine.ScanFeatures(name=name, version=version, fetch_error=f"scan error: {e}", ecosystem=(eco or ["pypi"])[0])
         return scan_engine.Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"scan error: {e}"], f)
     finally:
         if cache is not None:
             cache.end()
+
+
+def _replaced_scanner(scan_engine) -> bool:
+    """A replaced scan_package / scan_npm_package (tests, patches) exists in this process only: threads use it."""
+    return any(getattr(getattr(scan_engine, f, None), "__module__", "scan_engine") != "scan_engine"
+               for f in ("scan_package", "scan_npm_package"))
 
 
 def _use_processes(items) -> bool:
@@ -83,7 +89,7 @@ def scan_packages(items, budget: float | None = None, workers: int | None = None
     workers = default_workers() if workers is None else workers
     if getattr(scan_engine.scan_packages, "__module__", "scan_engine") != "scan_engine":
         return scan_engine.scan_packages(items, budget=budget)      # a replaced scan_packages (tests, patches) is used as is
-    if not _use_processes(items):
+    if not _use_processes(items) or _replaced_scanner(scan_engine):
         return scan_engine.scan_packages(items, budget=budget, workers=workers)
     try:
         import multiprocessing as mp
@@ -133,17 +139,18 @@ def scan_packages(items, budget: float | None = None, workers: int | None = None
                 stopped = True
                 break
         out = []
-        for (name, version), fut in zip(items, futures):
+        for (name, version, *eco), fut in zip(items, futures):
+            eco = (eco or ["pypi"])[0]
             if fut.done() and not fut.cancelled() and fut.exception() is None:
                 out.append(fut.result())
             elif stopped and not fut.done():
-                out.append(scan_engine._command_stopped(scan_engine.ScanFeatures(name=name, version=version)))
+                out.append(scan_engine._command_stopped(scan_engine.ScanFeatures(name=name, version=version, ecosystem=eco)))
             elif fut.done() and fut.exception() is not None:
                 e = fut.exception()
-                f = scan_engine.ScanFeatures(name=name, version=version, fetch_error=f"scan error: {e}")
+                f = scan_engine.ScanFeatures(name=name, version=version, fetch_error=f"scan error: {e}", ecosystem=eco)
                 out.append(scan_engine.Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"scan error: {e}"], f))
             else:
-                f = scan_engine.ScanFeatures(name=name, version=version, fetch_error=f"scan timed out ({budget:.0f}s)")
+                f = scan_engine.ScanFeatures(name=name, version=version, fetch_error=f"scan timed out ({budget:.0f}s)", ecosystem=eco)
                 out.append(scan_engine.Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"scan timed out ({budget:.0f}s) - not checked"], f))
         return out
     finally:

@@ -100,7 +100,8 @@ class Parsed:
         self.bundles: list[dict] = []              # files on disk to scan as a bundle {label, kind, paths, texts}: an MCP
                                                    # server script, a plugin, a hook script (scan_engine.scan_bundle)
         self.direct_sources: list[dict] = []       # git / URL installs whose code is fetched and scanned (sources/direct.py)
-        self.npm_lock_scripts: list[dict] | None = None   # package-lock.json entries with install scripts (None: no lock read)
+        self.npm_lock_scripts: list[dict] | None = None   # package-lock.json entries to scan (None: no lock read): those
+                                                          # with install scripts, or every one (transitive all_ages)
 
     def add_package(self, name: str, version: str | None) -> None:
         item = (name, version)

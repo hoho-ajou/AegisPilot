@@ -1033,15 +1033,18 @@ def recent_releases(tree: list[dict], days: int, deadline: float, skip: set | No
     return out, notes
 
 
-def lock_install_scripts(lock: dict) -> list[dict]:
-    """[{name, version, via}] of package-lock.json (v2/v3) entries marked hasInstallScript."""
+def lock_install_scripts(lock: dict, every: bool = False) -> list[dict]:
+    """[{name, version, via}] of package-lock.json (v2/v3) entries marked hasInstallScript. every: all installed
+    entries instead (post.json transitive all_ages), each with "script": whether it has an install script."""
     out = []
     for path, info in (lock.get("packages") or {}).items():
-        if not (path.startswith("node_modules/") and isinstance(info, dict) and info.get("hasInstallScript")
-                and info.get("version") and not info.get("link")):
+        if not (path.startswith("node_modules/") and isinstance(info, dict) and (every or info.get("hasInstallScript"))
+                and info.get("version") and not info.get("link") and fits_platform(info)):
             continue
         parts = path.split("node_modules/")
         name = parts[-1].rstrip("/")
         via = parts[1].rstrip("/") if len(parts) > 2 else None
         out.append({"name": name, "version": str(info["version"]), "via": via})
+        if every:
+            out[-1]["script"] = bool(info.get("hasInstallScript"))
     return out

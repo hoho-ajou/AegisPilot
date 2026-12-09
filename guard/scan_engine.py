@@ -1218,10 +1218,18 @@ SCAN_BUDGET_SECONDS = 540     # whole-command budget; the hook's own timeout is 
 SCAN_WORKERS = 4
 
 
-def scan_packages(items: list[tuple[str, str | None]], budget: float = SCAN_BUDGET_SECONDS,
+def scan_item(item: tuple) -> Verdict:
+    """One item of scan_packages: (name, version) is a PyPI package, (name, version, "npm") an npm one."""
+    name, version, *eco = item
+    if eco and eco[0] == "npm":
+        return scan_npm_package(name, version)
+    return scan_package(name, version)
+
+
+def scan_packages(items: list[tuple], budget: float = SCAN_BUDGET_SECONDS,
                   workers: int = SCAN_WORKERS) -> list[Verdict]:
     """Scan several packages in parallel under one time budget (a requirements file can hold
-    dozens). A package not finished in time gets a NEEDS_HUMAN_REVIEW verdict saying so rather
+    dozens; items as scan_item takes them). A package not finished in time gets a NEEDS_HUMAN_REVIEW verdict saying so rather
     than being dropped: the hook is fail-open on timeout, so running out of time must be visible.
     Worker threads are daemons, so a stuck download never keeps the hook process alive."""
     import queue
@@ -1236,13 +1244,14 @@ def scan_packages(items: list[tuple[str, str | None]], budget: float = SCAN_BUDG
     def worker() -> None:
         while True:
             try:
-                idx, (name, version) = todo.get_nowait()
+                idx, item = todo.get_nowait()
             except queue.Empty:
                 return
+            name, version, *eco = item
             try:
-                results[idx] = scan_package(name, version)
+                results[idx] = scan_item(item)
             except Exception as e:  # a crash is a finding, not a pass
-                f = ScanFeatures(name=name, version=version, fetch_error=f"scan error: {e}")
+                f = ScanFeatures(name=name, version=version, fetch_error=f"scan error: {e}", ecosystem=(eco or ["pypi"])[0])
                 results[idx] = Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"scan error: {e}"], f)
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, min(workers, len(items))))]
@@ -1252,9 +1261,10 @@ def scan_packages(items: list[tuple[str, str | None]], budget: float = SCAN_BUDG
     for t in threads:
         t.join(max(0.0, deadline - time.monotonic()))
     out: list[Verdict] = []
-    for (name, version), r in zip(items, results):
+    for (name, version, *eco), r in zip(items, results):
         if r is None:
-            f = ScanFeatures(name=name, version=version, fetch_error=f"scan timed out ({budget:.0f}s)")
+            f = ScanFeatures(name=name, version=version, fetch_error=f"scan timed out ({budget:.0f}s)",
+                             ecosystem=(eco or ["pypi"])[0])
             r = Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"scan timed out ({budget:.0f}s) - not checked"], f)
         out.append(r)
     return out

@@ -3,9 +3,10 @@ AegisPilot - checks that only npm needs:
 
   lock_malicious   every release in package-lock.json against OSV's malicious-packages records (npm installs, and runs
                    the install scripts of, the whole locked tree)
-  script_deps      stage 7 (dependencies) of checks/ecosystems.py: the dependencies whose install scripts npm will run
-                   (package-lock.json's hasInstallScript, or the registry's for a fresh resolve), scanned like named
-                   packages and recorded with `via`; for a fresh
+  script_deps      stage 7 (dependencies) of checks/ecosystems.py: the dependency tree npm installs (the registry's
+                   resolve, or package-lock.json), scanned like named packages and recorded with `via`. With post.json
+                   transitive all_ages (zero trust, 2026-12-09) every dependency is scanned, those with install scripts
+                   first, then the recently published, then the rest; without it only the first two kinds. For a fresh
                    resolve the whole resolved tree also goes to OSV in one batch (what lock_malicious does for a lock)
 
 The named npm packages themselves are checks/ecosystems.py.
@@ -16,9 +17,21 @@ from checks.base import Check, Outcome, post_rules_into
 from review_report import clean, package_record, unscanned_record
 
 NPM_TREE_SECONDS = 20            # resolving an npm dependency tree from the registry
-NPM_SCRIPT_DEPS_MAX = 15         # dependencies with install scripts scanned per command
-NPM_SCRIPT_DEPS_SECONDS = 120
+NPM_SCRIPT_DEPS_MAX = 15         # without all_ages: dependencies with install scripts scanned per command
+NPM_SCRIPT_DEPS_SECONDS = 120    # without all_ages: their scan time (with it: transitive budget_seconds)
 NPM_RECENT_SECONDS = 15          # reading the publish times of recently changed dependencies
+NPM_OSV_SECONDS = 35             # the OSV batch of the tree, with its retry in pieces (osv_batch)
+
+
+def scan_seconds() -> float:
+    import transitive
+    cfg = transitive.settings()
+    return float(cfg["budget_seconds"]) if cfg["all_ages"] else float(NPM_SCRIPT_DEPS_SECONDS)
+
+
+def stage_seconds() -> float:
+    """How long checks/ecosystems.py waits for this stage: tree, OSV batch, publish times and the scans."""
+    return NPM_TREE_SECONDS + NPM_OSV_SECONDS + NPM_RECENT_SECONDS + scan_seconds()
 
 
 def _lock_malicious(parsed) -> list:
@@ -112,10 +125,12 @@ def _git_spec(spec: str) -> bool:
 
 
 def script_deps(ctx, out: Outcome) -> dict | None:
-    """npm runs the install scripts of every package in the tree: the dependencies that have one (package-lock.json's
-    hasInstallScript, or the registry's for a fresh resolve - sources/npm.install_script_deps) are scanned like the
-    packages the command names; their records carry `via`. Like _check_transitive, never raises and never turns a
-    lookup failure into a card: what could not be checked is noted in the record."""
+    """The dependencies npm installs, scanned like the packages the command names (the ML included); their records carry
+    `via`. With transitive all_ages every one of the tree (the registry's resolve) or of package-lock.json, riskiest
+    first: install scripts (hasInstallScript), then published within recent_days, then the rest - up to max_scans in
+    budget_seconds; a scan not finished in time is a review that says so. Without all_ages only those with install
+    scripts (up to NPM_SCRIPT_DEPS_MAX) and the recent ones (max_npm_recent_scans). Never raises: what could not be
+    checked is noted in the record."""
     parsed, osv_ok = ctx.parsed, ctx.osv_ok()
     names = [(n, s) for eco, n, s in getattr(parsed, "ecosystem_packages", []) if eco == "npm"]
     from_lock = getattr(parsed, "npm_lock_scripts", None)
@@ -123,66 +138,76 @@ def script_deps(ctx, out: Outcome) -> dict | None:
         return None
     try:
         import time as _t
-        from concurrent.futures import ThreadPoolExecutor, wait
         import scan_engine
+        import scan_parallel
+        import transitive
         from sources import npm
+        cfg = transitive.settings()
+        every = bool(cfg["all_ages"])
         skip = {n for n, _ in names}
         if scan_engine.COMMAND_STOP.is_set():
             return {"notes": [scan_engine.COMMAND_STOP_NOTE]}
         tree: list = []
         off: list = []
-        if from_lock is not None:
+        if from_lock is not None:          # with all_ages every locked entry, "script" saying which have install scripts
             found, notes = [d for d in from_lock if d["name"] not in skip], []
+            found.sort(key=lambda d: not d.get("script", True))           # install scripts first (a stable sort)
         else:
             found, notes = npm.install_script_deps(names, _t.monotonic() + NPM_TREE_SECONDS, skip, resolved=tree,
                                                    off_registry=off)
         _off_registry_records(out, off)
         malicious = _tree_malicious(ctx, out, tree, skip, osv_ok, notes)
         found = [d for d in found if (d["name"], d["version"]) not in malicious]      # already BLOCK: no scan needed
-        if len(found) > NPM_SCRIPT_DEPS_MAX:
+        with_script = sum(1 for d in found if d.get("script", True))
+        if not every and len(found) > NPM_SCRIPT_DEPS_MAX:
             notes.append(f"only {NPM_SCRIPT_DEPS_MAX} of {len(found)} dependencies with install scripts checked")
             found = found[:NPM_SCRIPT_DEPS_MAX]
-        with_script = len(found)
         # releases published within recent_days, as PyPI's dependencies get (transitive.py): a hijacked release is
         # almost always a fresh one, and its code runs on import with or without an install script
         recent: list = []
-        import transitive
-        cfg = transitive.settings()
-        if tree and cfg["max_npm_recent_scans"]:
+        if tree and (every or cfg["max_npm_recent_scans"]):
             have = {(d["name"], d["version"]) for d in found} | set(malicious)
             recent, rnotes = npm.recent_releases(tree, cfg["recent_days"], _t.monotonic() + NPM_RECENT_SECONDS, skip)
             notes += rnotes
             recent = [d for d in recent if (d["name"], d["version"]) not in have]
-            if len(recent) > cfg["max_npm_recent_scans"]:
+            if not every and len(recent) > cfg["max_npm_recent_scans"]:
                 notes.append(f"only {cfg['max_npm_recent_scans']} of {len(recent)} recently published dependencies checked")
                 recent = recent[:cfg["max_npm_recent_scans"]]
             for d in recent:
                 d["recent"] = True
             found = found + recent
+        if every:                          # zero trust: the rest of the tree too, whatever its age
+            have = {(d["name"], d["version"]) for d in found} | set(malicious)
+            for d in tree:
+                key = (d["name"], d["version"])
+                if d["name"] not in skip and key not in have:
+                    have.add(key)
+                    found.append({**d, "script": False})
+            if len(found) > cfg["max_scans"]:
+                notes.append(f"only {cfg['max_scans']} of {len(found)} dependencies checked: the rest got the OSV check only")
+                found = found[:cfg["max_scans"]]
         scanned = 0
-        if found:
-            ex = ThreadPoolExecutor(min(4, len(found)))
-            futures = [ex.submit(scan_engine.scan_npm_package, d["name"], d["version"]) for d in found]
-            wait(futures, timeout=NPM_SCRIPT_DEPS_SECONDS)
-            ex.shutdown(wait=False, cancel_futures=True)
-            for d, fut in zip(found, futures):
-                if not fut.done() or fut.exception() is not None or (not fut.result().features.fetch_ok
-                                                                       and fut.result().verdict != "BLOCK"):
+        if found:                          # processes, like PyPI's dependencies (scan_parallel)
+            results = scan_parallel.scan_packages([(d["name"], d["version"], "npm") for d in found], budget=scan_seconds())
+            for d, result in zip(found, results):
+                if not every and not result.features.fetch_ok and result.verdict != "BLOCK":
                     notes.append(f"{d['name']}@{d['version']} not checked")
                     continue                       # a BLOCK without the files (OSV lists it as malicious) is kept
-                result = fut.result()              # judged as a package the command names, the ML included
-                scanned += 1
-                rec = package_record(d["name"], d["version"], result)
+                scanned += result.features.fetch_ok  # judged as a package the command names, the ML included; with
+                rec = package_record(d["name"], d["version"], result)     # all_ages one not checked is a review
                 rec["ecosystem"] = "npm"
                 rec["via"] = clean(" → ".join(x for x in (d.get("via"), d["name"]) if x), 160)
-                if d.get("recent"):
-                    rec["recent_dependency"] = True
-                else:
+                if d.get("script", True) and not d.get("recent"):
                     rec["install_script_dependency"] = True
+                elif d.get("recent"):
+                    rec["recent_dependency"] = True
                 post_rules_into(rec, result, d["version"], osv_ok, None, None)
                 out.add(rec, ctx.policy(rec, d["name"], d["version"], rec.get("verdict") or result.verdict), dependency=True)
         info = {"with_install_script": with_script, "recent": len(recent), "scanned": scanned, "from": "package-lock.json" if from_lock is not None else "registry",
                 "notes": [clean(n, 160) for n in dict.fromkeys(notes)]}
+        if every:
+            info["all_ages"] = True
+            info["selected"] = len(found)
         if from_lock is None:
             info["tree_osv_checked"] = len({(d["name"], d["version"]) for d in tree if d["name"] not in skip}) if osv_ok else 0
             info["tree_malicious"] = len(malicious)

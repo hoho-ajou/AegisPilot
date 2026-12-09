@@ -1,20 +1,20 @@
 """
 AegisPilot - transitive dependencies.
 
-`pip install fastapi` also installs starlette, pydantic, anyio, ... and until now only fastapi was scanned. A
-compromised release of one of those would pass. Scanning every dependency of every install would be slow, so:
+`pip install fastapi` also installs starlette, pydantic, anyio, ... and a compromised release of one of those does
+its harm as surely as one the command names. So:
 
   1. The tree is walked from PyPI metadata alone (nothing is installed or built): each dependency gets the version pip
      would pick - the newest final release that satisfies the declared range - or, for a lock-file install, the
      version the lock pins.
   2. Every (name, version) found goes to OSV in ONE batch request: a release OSV lists as malicious (MAL-...) is
      reported however old it is.
-  3. Releases uploaded within `recent_days` are fully scanned like a direct package. A hijacked release is almost
-     always a fresh one (DataDog compromised set: all 29 within days of the attack), while the rest of a dependency
-     tree is usually months or years old - so this covers the likely case for a few extra scans.
-  4. Releases pip builds from source (no wheel fits: their setup.py / build backend runs at install time) are fully
-     scanned too, whatever their age, up to `max_build_scans` - the PyPI counterpart of npm's dependencies with
-     install scripts. Older releases without install-time code get the OSV check of step 2 only.
+  3. With `all_ages` (the default since 2026-12-09, zero trust) every dependency found is fully scanned like a package
+     the command names, the ML included: an old, popular release that OSV does not list is not trusted for that.
+     scan_targets orders them riskiest first, so a limit hit leaves the least likely ones: releases pip builds from
+     source (their setup.py runs at install, like an npm install script), then releases uploaded within
+     `recent_days` (newest first: hijacked releases are almost always fresh ones), then the rest.
+     Without `all_ages` (the rule before) only the first two kinds are scanned and the rest gets step 2 only.
 
 Limits (depth, number of packages, number of full scans, time) are in guard/rules/post.json "transitive". Hitting a
 limit is recorded in the decision, never a silent pass of what was not looked at.
@@ -191,6 +191,49 @@ def walk(direct: list[dict], fetch_meta, lock_pins: dict | None = None, now: dat
     for r in found:
         r.pop("dependencies", None)
     return found, notes
+
+
+def scan_targets(found: list[dict], malicious: dict, cfg: dict | None = None) -> tuple[list[dict], list[str]]:
+    """The dependencies of `found` (walk) that get the full scan, in scan order, and notes on the limits hit. Riskiest
+    first, so a limit hit leaves the least likely ones: OSV-listed malicious releases, releases built from source, those
+    uploaded within recent_days (newest first), then - with all_ages - every other one (newest first)."""
+    cfg = cfg or settings()
+    every = bool(cfg["all_ages"])
+    have = [r for r in found if r.get("version")]
+    picked: list[dict] = []
+    taken: set = set()
+
+    def newest_first(rs):
+        return sorted(rs, key=lambda r: r.get("uploaded_at") or "", reverse=True)
+
+    def take(rs):
+        for r in rs:
+            if id(r) not in taken:
+                taken.add(id(r))
+                picked.append(r)
+
+    take(r for r in have if (r["name"], r["version"]) in malicious)
+    notes: list[str] = []
+    builds = [r for r in have if r.get("builds") and id(r) not in taken]
+    if not every:
+        builds = builds if cfg["max_build_scans"] else []
+        if len(builds) > cfg["max_build_scans"]:
+            notes.append(f"only {cfg['max_build_scans']} of {len(builds)} dependencies built from source checked")
+            builds = builds[:cfg["max_build_scans"]]
+    take(builds)
+    recent = newest_first(r for r in have if r.get("recent") and id(r) not in taken)
+    if not every:
+        if len(recent) > cfg["max_scans"]:
+            notes.append(f"only {cfg['max_scans']} of {len(recent)} latest-version dependencies checked")
+            recent = recent[:cfg["max_scans"]]
+        take(recent)
+        return picked, notes
+    take(recent)
+    take(newest_first(r for r in have if id(r) not in taken))
+    if len(picked) > cfg["max_scans"]:
+        notes.append(f"only {cfg['max_scans']} of {len(picked)} dependencies checked: the rest got the OSV check only")
+        picked = picked[:cfg["max_scans"]]
+    return picked, notes
 
 
 def osv_malicious(found: list[dict], timeout: float = 15) -> dict[tuple[str, str], list[str]]:
