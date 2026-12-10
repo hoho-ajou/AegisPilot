@@ -171,6 +171,7 @@ class Verdict:
     score: float
     reasons: list
     features: ScanFeatures
+    vdiff: dict | None = None     # version_diff's finding for this release (dependencies: vdiff_run), else None
 
 
 def fetch_pypi_metadata(name: str) -> dict:
@@ -1226,10 +1227,23 @@ def scan_item(item: tuple) -> Verdict:
     return scan_package(name, version)
 
 
+def scan_item_diff(item: tuple) -> Verdict:
+    """scan_item, with the release compared with its previous one beside the scan (vdiff_run): the result's vdiff."""
+    import vdiff_run
+    job = vdiff_run.start(item)
+    v = scan_item(item)
+    try:
+        v.vdiff = vdiff_run.finish(job)
+    except Exception:                                      # noqa: BLE001 - no opinion
+        v.vdiff = None
+    return v
+
+
 def scan_packages(items: list[tuple], budget: float = SCAN_BUDGET_SECONDS,
-                  workers: int = SCAN_WORKERS) -> list[Verdict]:
+                  workers: int = SCAN_WORKERS, diff=None) -> list[Verdict]:
     """Scan several packages in parallel under one time budget (a requirements file can hold
-    dozens; items as scan_item takes them). A package not finished in time gets a NEEDS_HUMAN_REVIEW verdict saying so rather
+    dozens; items as scan_item takes them). diff: the items (name, version) also compared with their previous release
+    (scan_item_diff), or None. A package not finished in time gets a NEEDS_HUMAN_REVIEW verdict saying so rather
     than being dropped: the hook is fail-open on timeout, so running out of time must be visible.
     Worker threads are daemons, so a stuck download never keeps the hook process alive."""
     import queue
@@ -1249,7 +1263,7 @@ def scan_packages(items: list[tuple], budget: float = SCAN_BUDGET_SECONDS,
                 return
             name, version, *eco = item
             try:
-                results[idx] = scan_item(item)
+                results[idx] = scan_item_diff(item) if diff and (name, version) in diff else scan_item(item)
             except Exception as e:  # a crash is a finding, not a pass
                 f = ScanFeatures(name=name, version=version, fetch_error=f"scan error: {e}", ecosystem=(eco or ["pypi"])[0])
                 results[idx] = Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"scan error: {e}"], f)

@@ -75,6 +75,16 @@ def release_all() -> None:
         _SLOTS.clear()
 
 
+def forget(name: str, version: str | None, slot: dict) -> None:
+    """A comparison of this release is over: its slot (the release's code) is not kept for the rest of the command."""
+    with _LOCK:
+        if _SLOTS.get((name, version)) is slot:
+            del _SLOTS[(name, version)]
+        if slot.get("th") is None or not slot["th"].is_alive():
+            slot["code"] = None
+        slot["ev"].set()
+
+
 def wait(slot: dict):
     """The scan's code of the release (version_diff.code_of), or None: version_diff downloads it."""
     slot["ev"].wait()

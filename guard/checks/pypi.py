@@ -12,7 +12,7 @@ import threading
 import json
 import time
 
-from checks.base import POST_LABELS, Check, Outcome, _hours_text, check_replacements, internal_package, post_rules_into
+from checks.base import POST_LABELS, Check, Outcome, _hours_text, check_replacements, internal_package, post_rules_into, risky_code_into
 from review_report import clean, package_record
 
 VDIFF_MAX_PACKAGES = 20     # look-backs started per command (each downloads the release, and the previous one if needed)
@@ -269,7 +269,10 @@ def _deps_stage(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None
         notes += scan_notes
         budget = max(5.0, deadline - _t.monotonic())
         import scan_parallel                         # processes: dependency scans are CPU work (scan_parallel.py)
-        scanned = scan_parallel.scan_packages([(r["name"], r["version"]) for r in todo], budget=budget) if todo else []
+        # each one is also compared with its previous release in the same worker (vdiff_run: the scan's copy of the
+        # release is reused, only the previous one is downloaded); OSV-malicious ones are BLOCK without it
+        diff = {(r["name"], r["version"]) for r in todo if (r["name"], r["version"]) not in malicious}
+        scanned = scan_parallel.scan_packages([(r["name"], r["version"]) for r in todo], budget=budget, diff=diff) if todo else []
         from post_rules import apply as post_apply
         for r, result in zip(todo, scanned):
             rec = package_record(r["name"], r["version"], result)
@@ -277,7 +280,7 @@ def _deps_stage(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None
             if r.get("builds"):
                 rec["builds_from_source"] = True        # its setup.py runs when pip installs it
             try:
-                new_verdict, fired = post_apply(result, r["version"], osv_ok, None, None)
+                new_verdict, fired = post_apply(result, r["version"], osv_ok, getattr(result, "vdiff", None), None)
             except Exception:
                 new_verdict, fired = result.verdict, None
             if fired:
@@ -291,6 +294,11 @@ def _deps_stage(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None
                 rec["verdict_rules"] = [fired["rule"]]
                 if fired["rule"] == "known_malicious":
                     rec["malicious_ids"] = fired["ids"]
+                if fired["rule"] == "new_risky_code":
+                    risky_code_into(rec, fired)
+                    if fired.get("safe_version"):
+                        rec["advice"]["pin_ecosystem"] = "pypi"
+                        rec["advice"]["pin_dependency"] = True
                 settled = getattr(result.features, "settled_version", None)
                 if fired["rule"] == "fresh_release" and settled:
                     adv = rec.setdefault("advice", {})
