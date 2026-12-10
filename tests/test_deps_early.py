@@ -25,7 +25,7 @@ dep_scans = []
 
 
 def dep_scan(items, budget=None, workers=None):
-    """The dependency stage's scans (every dependency, transitive all_ages)."""
+    """The dependency stage's scans (none here: the dependency is old and has no install-time code)."""
     dep_scans.extend(items)
     return [se.Verdict("ALLOW", 0.0, [], se.ScanFeatures(name=n, version=v, resolved_version=v, fetch_ok=True))
             for n, v in items]
@@ -60,7 +60,7 @@ try:
     with tempfile.TemporaryDirectory() as d:
         r = guard_core.check_command("pip install app==1.0", d)
     assert r.action == "allow", r.action
-    assert dep_scans == [("lib", "2.0")], dep_scans                            # an old dependency is scanned too
+    assert dep_scans == [], dep_scans                                         # old, no install-time code: OSV only
     # the dependency walk started while the direct scan was still running
     assert events["walk_started"] < events["scan_done"], events
     assert events["direct"][0]["name"] == "app" and events["direct"][0]["dependencies"] == DEPS

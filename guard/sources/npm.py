@@ -949,8 +949,9 @@ def fits_platform(info: dict) -> bool:
     return _allowed(info.get("os"), osn) and _allowed(info.get("cpu"), cpu)
 
 
-RECENT_CHECK_WORKERS = 4
-RECENT_CHECK_MAX = 20             # full registry documents fetched per command to date candidate versions
+RECENT_CHECK_WORKERS = 8
+RECENT_CHECK_MAX = 200            # full registry documents fetched per command to date candidate versions (20 left
+                                  # most of a large tree undated: nuxt 159 candidates, 2026-12-09)
 RECENT_DOC_MAX_BYTES = 16 * 1024 * 1024   # larger ones (thousands of versions: old, popular packages) are not dated
                                           # here - noted; OSV still checks them
 

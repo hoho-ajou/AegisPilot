@@ -103,16 +103,16 @@
     }
   },
   "transitive": {
-    "about": "Dependencies pulled in by the packages the command installs directly (transitive dependencies). The tree is followed from registry metadata only (PyPI: the version pip would choose; npm: the registry's resolve or package-lock.json; the locked version for lock installs), and all of it is sent to OSV in one query to find malicious releases. all_ages 1 (owner's decision 2026-12-09, zero trust): every dependency found gets the full scan, judged exactly like a package the command names (the ML included, same threshold), whatever its age - an old, popular release OSV does not list is not trusted for that. They are scanned riskiest first, in case a limit is hit: code that runs at install (PyPI releases pip builds from source, npm dependencies with install scripts), then releases uploaded within recent_days (newest first), then the rest; up to max_scans per ecosystem within budget_seconds. A dependency not scanned in time is a review that says so; one past max_scans, max_packages or max_depth is named in the notes, never a silent pass. all_ages 0 (the rule before 2026-12-09): only code that runs at install (PyPI up to max_build_scans, npm up to 15) and releases uploaded within recent_days (up to max_scans; npm: max_npm_recent_scans) get the full scan, the rest OSV only.",
-    "all_ages": 1,
+    "about": "Dependencies pulled in by the packages the command installs directly (transitive dependencies). The tree is followed from registry metadata only (PyPI: the version pip would choose, up to max_depth levels and max_packages packages; npm: the registry's resolve or package-lock.json; the locked version for lock installs), and all of it is sent to OSV in one query to find malicious releases. A full scan, judged like a package the command names (the ML included, same threshold; owner's decision 2026-12-07, confirmed 2026-12-10), goes to the dependencies that can hide code: releases uploaded within recent_days (up to max_scans; npm: max_npm_recent_scans), because hijacked releases are almost always fresh uploads (one within post rule fresh_release's hours is held whatever the scan finds), and code that runs at install whatever its age: releases pip builds from source (up to max_build_scans) and npm dependencies with install scripts. Older releases without install-time code: OSV only. They are scanned riskiest first (malicious, install-time code, then the newest) within budget_seconds; a dependency not scanned in time is a review that says so, and one past a count limit is named in the notes. all_ages 1 (tried 2026-12-09, not the owner's choice) scans every dependency whatever its age.",
+    "all_ages": 0,
     "recent_days": 30,
     "max_depth": 10,
     "max_packages": 600,
-    "max_scans": 600,
+    "max_scans": 200,
     "max_build_scans": 20,
-    "max_npm_recent_scans": 30,
+    "max_npm_recent_scans": 200,
     "workers": 8,
-    "budget_seconds": 240
+    "budget_seconds": 120
   },
   "late_file": {
     "about": "A file pip will install was added long after the release came out, and recently.",

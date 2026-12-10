@@ -134,11 +134,12 @@ class GuardCore(unittest.TestCase):
             transitive.walk, transitive.osv_malicious, se.scan_packages, cfg["max_build_scans"], cfg["all_ages"] = saved
 
     def test_every_dependency_is_scanned_whatever_its_age(self):
-        # all_ages (owner's decision 2026-12-09, the default): an old wheel dependency OSV does not list is scanned too,
+        # all_ages 1 (tried 2026-12-09, off by default): an old wheel dependency OSV does not list is scanned too,
         # judged like a named package - its own verdict (here the ML's review) holds the command
         cfg = transitive.settings()
-        self.assertEqual(cfg["all_ages"], 1)
+        self.assertEqual(cfg["all_ages"], 0)                     # off by default (owner's decision 2026-12-10)
         saved = (transitive.walk, transitive.osv_malicious, se.scan_packages)
+        cfg["all_ages"] = 1
         try:
             transitive.walk = lambda direct, fetch, pins, deadline=None: (
                 [{"name": "old-wheel", "version": "2.0", "via": ["app"], "recent": False, "builds": False,
@@ -170,6 +171,7 @@ class GuardCore(unittest.TestCase):
             self.assertEqual(held[0]["via"], "app → old-wheel")
         finally:
             transitive.walk, transitive.osv_malicious, se.scan_packages = saved
+            cfg["all_ages"] = 0
 
     def test_scan_order_and_limits(self):
         found = [{"name": "old", "version": "1", "uploaded_at": "2019-01-01"},

@@ -86,34 +86,32 @@ with tempfile.TemporaryDirectory() as d:
     assert r.action == "refuse" and doc["verdict"] == "BLOCK", (r, doc["verdict"])
     evil = [p for p in doc["packages"] if p["package"] == "evil-native"][0]
     assert evil["via"] == "app → evil-native" and evil["install_script_dependency"], evil
-    # transitive all_ages (the default since 2026-12-09): the whole tree is scanned, lib (no install script) too
-    assert doc["npm_dependency_scripts"]["scanned"] == 4 and doc["npm_dependency_scripts"]["from"] == "registry"
-    assert doc["npm_dependency_scripts"]["tree_osv_checked"] == 4 and doc["npm_dependency_scripts"]["all_ages"]
-    lib = [p for p in doc["packages"] if p["package"] == "lib"][0]
-    assert lib["via"] == "app → lib" and not lib.get("install_script_dependency"), lib
+    # the default: the dependencies with install scripts (and recent ones) are scanned, lib (old, no script) is not
+    assert doc["npm_dependency_scripts"]["scanned"] == 3 and doc["npm_dependency_scripts"]["from"] == "registry"
+    assert doc["npm_dependency_scripts"]["tree_osv_checked"] == 4
+    assert not [p for p in doc["packages"] if p["package"] == "lib"]
 
-# the rule before (all_ages 0): only the dependencies with install scripts (and recent ones) are scanned
+# transitive all_ages 1 (off by default): the whole tree is scanned, lib (no install script) too
 import transitive  # noqa: E402
-transitive.settings()["all_ages"] = 0
-asked.clear()
+transitive.settings()["all_ages"] = 1
 with tempfile.TemporaryDirectory() as d:
     r = guard_core.check_command("npm install app", d)
     doc = json.loads(Path(d, ".aegis", "last_review.json").read_text())
-    assert r.action == "refuse" and doc["npm_dependency_scripts"]["scanned"] == 3, doc["npm_dependency_scripts"]
-    assert not [p for p in doc["packages"] if p["package"] == "lib"]
-transitive.settings()["all_ages"] = 1
+    assert r.action == "refuse" and doc["npm_dependency_scripts"]["scanned"] == 4 and doc["npm_dependency_scripts"]["all_ages"]
+    lib = [p for p in doc["packages"] if p["package"] == "lib"][0]
+    assert lib["via"] == "app → lib" and not lib.get("install_script_dependency"), lib
+transitive.settings()["all_ages"] = 0
 
-# a dependency scan not finished in time is a review that says so, never a silent pass
-import checks.npm as npm_check  # noqa: E402
+# a dependency scan not finished in time is a review that says so, never a silent pass (here one with an install script)
 keep_budget = transitive.settings()["budget_seconds"]
 transitive.settings()["budget_seconds"] = 1
-se.scan_npm_package = lambda name, spec=None: (time.sleep(3) if name == "lib" else None) or fake_scan(name, spec)
+se.scan_npm_package = lambda name, spec=None: (time.sleep(3) if name == "clean-native" else None) or fake_scan(name, spec)
 REG["lib"]["2.1.0"]["dependencies"] = {"clean-native": "1.x"}
 with tempfile.TemporaryDirectory() as d:
     r = guard_core.check_command("npm install app", d)
     doc = json.loads(Path(d, ".aegis", "last_review.json").read_text())
-    lib = [p for p in doc["packages"] if p["package"] == "lib"]
-    assert lib and lib[0]["verdict"] == "NEEDS_HUMAN_REVIEW" and r.action != "allow", (r, lib)
+    slow = [p for p in doc["packages"] if p["package"] == "clean-native"]
+    assert slow and slow[0]["verdict"] == "NEEDS_HUMAN_REVIEW" and r.action != "allow", (r, slow)
 REG["lib"]["2.1.0"]["dependencies"] = {"evil-native": "~1.0.0", "clean-native": "1.x"}
 transitive.settings()["budget_seconds"] = keep_budget
 se.scan_npm_package = fake_scan
@@ -152,17 +150,18 @@ with tempfile.TemporaryDirectory() as d:
     Path(d, "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {"": {}, "node_modules/lib": {"version": "2.0.0"}}}))
     assert guard_core.check_command("npm install", d).action == "allow"
 
-    # all_ages: a locked dependency without an install script is scanned too (here the fake finds a reverse shell)
+    # a locked dependency without an install script: not scanned by default; with all_ages 1 it is (here the fake
+    # finds a reverse shell)
     Path(d, "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {
         "": {}, "node_modules/lib": {"version": "2.0.0"},
         "node_modules/lib/node_modules/evil-native": {"version": "1.0.3"}}}))
+    assert guard_core.check_command("npm install", d).action == "allow"
+    transitive.settings()["all_ages"] = 1
     r = guard_core.check_command("npm install", d)
     doc = json.loads(Path(d, ".aegis", "last_review.json").read_text())
     evil = [p for p in doc["packages"] if p["package"] == "evil-native"]
     assert r.action == "refuse" and evil and evil[0]["via"] == "lib → evil-native", (r, evil)
-    transitive.settings()["all_ages"] = 0                     # the rule before: not scanned (no install script)
-    assert guard_core.check_command("npm install", d).action == "allow"
-    transitive.settings()["all_ages"] = 1
+    transitive.settings()["all_ages"] = 0
 
 # a package built for another OS / CPU is skipped, as npm skips it (and what it pulls in)
 here_os, here_cpu = npm._npm_platform()

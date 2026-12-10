@@ -2,19 +2,18 @@
 AegisPilot - transitive dependencies.
 
 `pip install fastapi` also installs starlette, pydantic, anyio, ... and a compromised release of one of those does
-its harm as surely as one the command names. So:
+its harm as surely as one the command names. Scanning every dependency of every install would be slow, so:
 
   1. The tree is walked from PyPI metadata alone (nothing is installed or built): each dependency gets the version pip
      would pick - the newest final release that satisfies the declared range - or, for a lock-file install, the
      version the lock pins.
   2. Every (name, version) found goes to OSV in ONE batch request: a release OSV lists as malicious (MAL-...) is
      reported however old it is.
-  3. With `all_ages` (the default since 2026-12-09, zero trust) every dependency found is fully scanned like a package
-     the command names, the ML included: an old, popular release that OSV does not list is not trusted for that.
-     scan_targets orders them riskiest first, so a limit hit leaves the least likely ones: releases pip builds from
-     source (their setup.py runs at install, like an npm install script), then releases uploaded within
-     `recent_days` (newest first: hijacked releases are almost always fresh ones), then the rest.
-     Without `all_ages` (the rule before) only the first two kinds are scanned and the rest gets step 2 only.
+  3. The dependencies that can hide code are fully scanned like a package the command names, the ML included
+     (scan_targets, riskiest first): releases pip builds from source (their setup.py runs at install, like an npm
+     install script), whatever their age, then releases uploaded within `recent_days`, newest first - a hijacked
+     release is almost always a fresh one (DataDog compromised set: all 29 within days of the attack). Older releases
+     without install-time code get step 2 only. `all_ages` 1 (tried 2026-12-09, not the default) scans the rest too.
 
 Limits (depth, number of packages, number of full scans, time) are in guard/rules/post.json "transitive". Hitting a
 limit is recorded in the decision, never a silent pass of what was not looked at.

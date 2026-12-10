@@ -3,11 +3,11 @@ AegisPilot - checks that only npm needs:
 
   lock_malicious   every release in package-lock.json against OSV's malicious-packages records (npm installs, and runs
                    the install scripts of, the whole locked tree)
-  script_deps      stage 7 (dependencies) of checks/ecosystems.py: the dependency tree npm installs (the registry's
-                   resolve, or package-lock.json), scanned like named packages and recorded with `via`. With post.json
-                   transitive all_ages (zero trust, 2026-12-09) every dependency is scanned, those with install scripts
-                   first, then the recently published, then the rest; without it only the first two kinds. For a fresh
-                   resolve the whole resolved tree also goes to OSV in one batch (what lock_malicious does for a lock)
+  script_deps      stage 7 (dependencies) of checks/ecosystems.py: the dependencies of the tree npm installs (the
+                   registry's resolve, or package-lock.json) that can hide code - those with install scripts, and those
+                   published within transitive recent_days - scanned like named packages and recorded with `via`
+                   (post.json transitive all_ages 1 scans the whole tree instead). For a fresh resolve the whole
+                   resolved tree also goes to OSV in one batch (what lock_malicious does for a lock)
 
 The named npm packages themselves are checks/ecosystems.py.
 """
@@ -18,15 +18,14 @@ from review_report import clean, package_record, unscanned_record
 
 NPM_TREE_SECONDS = 20            # resolving an npm dependency tree from the registry
 NPM_SCRIPT_DEPS_MAX = 15         # without all_ages: dependencies with install scripts scanned per command
-NPM_SCRIPT_DEPS_SECONDS = 120    # without all_ages: their scan time (with it: transitive budget_seconds)
-NPM_RECENT_SECONDS = 15          # reading the publish times of recently changed dependencies
+NPM_RECENT_SECONDS = 30          # reading the publish times of recently changed dependencies
 NPM_OSV_SECONDS = 35             # the OSV batch of the tree, with its retry in pieces (osv_batch)
 
 
 def scan_seconds() -> float:
     import transitive
     cfg = transitive.settings()
-    return float(cfg["budget_seconds"]) if cfg["all_ages"] else float(NPM_SCRIPT_DEPS_SECONDS)
+    return float(cfg["budget_seconds"])
 
 
 def stage_seconds() -> float:
@@ -126,11 +125,11 @@ def _git_spec(spec: str) -> bool:
 
 def script_deps(ctx, out: Outcome) -> dict | None:
     """The dependencies npm installs, scanned like the packages the command names (the ML included); their records carry
-    `via`. With transitive all_ages every one of the tree (the registry's resolve) or of package-lock.json, riskiest
-    first: install scripts (hasInstallScript), then published within recent_days, then the rest - up to max_scans in
-    budget_seconds; a scan not finished in time is a review that says so. Without all_ages only those with install
-    scripts (up to NPM_SCRIPT_DEPS_MAX) and the recent ones (max_npm_recent_scans). Never raises: what could not be
-    checked is noted in the record."""
+    `via`: those with install scripts (package-lock.json's hasInstallScript, or the registry's; up to
+    NPM_SCRIPT_DEPS_MAX), then those published within recent_days (newest first, up to max_npm_recent_scans), in
+    budget_seconds. With transitive all_ages every one of the tree or of package-lock.json, the rest after those, up
+    to max_scans. A scan not finished in time is a review that says so. Never raises: what could not be checked is
+    noted in the record."""
     parsed, osv_ok = ctx.parsed, ctx.osv_ok()
     names = [(n, s) for eco, n, s in getattr(parsed, "ecosystem_packages", []) if eco == "npm"]
     from_lock = getattr(parsed, "npm_lock_scripts", None)
@@ -190,11 +189,12 @@ def script_deps(ctx, out: Outcome) -> dict | None:
         if found:                          # processes, like PyPI's dependencies (scan_parallel)
             results = scan_parallel.scan_packages([(d["name"], d["version"], "npm") for d in found], budget=scan_seconds())
             for d, result in zip(found, results):
-                if not every and not result.features.fetch_ok and result.verdict != "BLOCK":
+                timed_out = str(result.features.fetch_error or "").startswith("scan timed out")
+                if not every and not result.features.fetch_ok and result.verdict != "BLOCK" and not timed_out:
                     notes.append(f"{d['name']}@{d['version']} not checked")
                     continue                       # a BLOCK without the files (OSV lists it as malicious) is kept
-                scanned += result.features.fetch_ok  # judged as a package the command names, the ML included; with
-                rec = package_record(d["name"], d["version"], result)     # all_ages one not checked is a review
+                scanned += result.features.fetch_ok  # judged as a package the command names, the ML included; one
+                rec = package_record(d["name"], d["version"], result)     # not scanned in time is a review
                 rec["ecosystem"] = "npm"
                 rec["via"] = clean(" → ".join(x for x in (d.get("via"), d["name"]) if x), 160)
                 if d.get("script", True) and not d.get("recent"):
