@@ -1,0 +1,16 @@
+{
+  "about": "Behavior facts of two benign npm releases, recorded 2026-12-10 by scanning their registry tarballs offline (nothing run) with commit a3fe61d, where both were BLOCK. Each fact: [finding, phase, file, line, snippet]. Since then a behavior is never a BLOCK: the same facts give a REVIEW (tests/test_block_scope.py).",
+  "recorded_with": "a3fe61d",
+  "packages": [
+    {"package": "webpack-dev-server", "version": "5.2.7", "ecosystem": "npm", "verdict_then": "BLOCK",
+     "verdict_rules_then": ["decode_exec@import"],
+     "facts": [["decode_exec", "import", "client/index.js", 71, "new Function(\"message\", \"var callback = \".concat(overlayFilterFunctionString, \"\\n return callback(me"]]},
+    {"package": "vite", "version": "2.9.18", "ecosystem": "npm", "verdict_then": "BLOCK",
+     "verdict_rules_then": ["download_exec@import"],
+     "facts": [["download_exec", "import", "dist/client/client.mjs", 448, "const newMod = await import("],
+               ["decode_exec", "call", "dist/node/chunks/dep-0a035c79.js", 21318, "function w(A){try{return (0, eval)(A)}catch(A){}}"],
+               ["install_process", "call", "dist/node/chunks/dep-0a035c79.js", 47851, "const output = childProcess$2.execSync('ps x').toString();"],
+               ["install_process", "call", "dist/node/chunks/dep-0a035c79.js", 47861, ".execSync('powershell -Command \"Get-Process | Select-Object Path\"', {"],
+               ["install_process", "call", "dist/node/chunks/dep-0a035c79.js", 47884, ".execSync('ps x --no-heading -o comm --sort=comm')"]]}
+  ]
+}

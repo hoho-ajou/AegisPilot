@@ -63,7 +63,8 @@ with tempfile.TemporaryDirectory() as d:
     assert sorted(f.name for f in out) == ["package.json#postinstall.js", "package.json#postinstall.sh"], out
     f = se.ScanFeatures(name="x", version="1.0.0", ecosystem="npm")
     v = se.scan_files(list(Path(d).rglob("*")) + out, f)
-    assert v.verdict == "BLOCK" and any(e["file"] == "package.json#postinstall.js" for e in f.evidence), f.evidence
+    assert v.verdict == "NEEDS_HUMAN_REVIEW" and any(e["file"] == "package.json#postinstall.js" for e in f.evidence), f.evidence
+    assert any(r.endswith("@install") for r in f.verdict_rules), f.verdict_rules      # a behavior never blocks
 
 # ---- what the install scripts run is followed as npm and the shell would run it (review 2026-10-30: each was ALLOW)
 import io  # noqa: E402
@@ -117,7 +118,7 @@ for label, members in {
         ".gypi included by the gyp file": {"package.json": pj({}), "binding.gyp": json.dumps({"includes": ["c.gypi"]}),
                                            "c.gypi": GYP},
 }.items():
-    assert scan_tarball(members) == "BLOCK", label
+    assert scan_tarball(members) == "NEEDS_HUMAN_REVIEW", label          # read and held (a behavior never blocks)
 for label, members in {
         "node scripts/setup": {"package.json": pj({"postinstall": "node scripts/setup"}), "scripts/setup.js": "console.log(1)\n"},
         "node-gyp with node -p expansion": {"package.json": pj({"install": "node-gyp rebuild"}), "binding.gyp": json.dumps(

@@ -141,8 +141,8 @@ def apply_module(docs: dict, mod: dict) -> dict:
             if not isinstance(change, dict) or set(change) - {"auto", "call", "label", "text", "phases"}:
                 raise ModuleError(f"findings.{name}: only auto, call, label, text, phases can be changed")
             for k in ("auto", "call"):
-                if k in change and change[k] not in ("block", "review", None):
-                    raise ModuleError(f"findings.{name}.{k}: must be block, review or null")
+                if k in change and change[k] not in ("review", None):
+                    raise ModuleError(f"findings.{name}.{k}: must be review or null (a behavior never blocks)")
             base[name].update(copy.deepcopy(change))
         done["findings"] = len(mod["findings"])
     for dotted, value in (mod.get("set") or {}).items():

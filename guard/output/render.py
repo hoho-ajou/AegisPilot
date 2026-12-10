@@ -392,7 +392,7 @@ def fix_offers(records: list) -> list:
 
 
 _SAFE_NAME = re.compile(r"^(@[A-Za-z0-9._-]{1,40}/)?[A-Za-z0-9._-]{1,60}$")   # PyPI name, or npm @scope/name
-_BLOCK_CODE_RULES = {"decode_then_exec", "download_then_execute"}   # the rules that block by themselves
+_BLOCK_CODE_RULES = {"decode_then_exec", "download_then_execute"}   # code chains: the advice is about the code
 _LOCAL_PATH = re.compile(r"^(?:\.{1,2}/|/|~/)[^\s;|&`$<>'\"\\]{0,300}$")
 _FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,79}$")
 
@@ -421,8 +421,6 @@ def _advice_case(rec: dict) -> str:
     if (rec.get("policy") or {}).get("action") == "deny":
         return "policy"
     beh = _behavior_names(rec)
-    if str(rec.get("verdict")) == "BLOCK" and any(ph in _AUTO_PHASES for _f, ph in beh):
-        return "behavior_block"
     if any(e.get("rule") == "new_risky_code" for e in rec.get("evidence") or []):
         return "diff"
     if any(e.get("rule") == "late_file" for e in rec.get("evidence") or []):

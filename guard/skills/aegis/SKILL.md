@@ -32,7 +32,9 @@ Every decision is written to the project directory of the session:
    `evidence` lists the other signals, strongest first. For a record whose top-level `kind` is not `install` (for
    example `protected_path`, `mcp_server`, `index_config`), `path`, `risk`, `reason` and `benign_cases` are at the top
    level. `integrity_findings` lists changed guard files.
-3. State the verdict as it is: `BLOCK` means do not install. `NEEDS_HUMAN_REVIEW` is the person's decision in user mode;
+3. State the verdict as it is: `BLOCK` means do not install; it comes only from a release OSV/GHSA lists as malicious
+   or from the deny list. Dangerous code (also code that runs at install or import) is a `NEEDS_HUMAN_REVIEW` with its
+   evidence, never a BLOCK: say what the evidence shows, not that the package is malware. `NEEDS_HUMAN_REVIEW` is the person's decision in user mode;
    in auto mode the guard's message already told you how to decide. Never re-run or rewrite the command to get around a
    verdict. A record with `"always_ask": true` is an action on the guard
    itself; only the user can approve it.

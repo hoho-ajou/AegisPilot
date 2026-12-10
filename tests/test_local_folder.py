@@ -27,13 +27,14 @@ with tempfile.TemporaryDirectory() as d:
     packed = guard_core.check_command("pip install ./dlpkg-0.1.tar.gz", str(proj))
     folder = guard_core.check_command("pip install ./dlpkg-0.1", str(proj))
     cd = guard_core.check_command("cd dlpkg-0.1 && pip install .", str(proj))
-    assert packed.action == "refuse", (packed.action, packed.reason[:300])
-    assert folder.action == "refuse" and "download_exec" in folder.reason, (folder.action, folder.reason[:300])
-    assert cd.action == "refuse", (cd.action, cd.reason[:300])
+    # download-and-run at install: a REVIEW with its evidence (a behavior never blocks), asked in user mode
+    assert packed.action == "confirm" and "download_exec@install" in packed.reason, (packed.action, packed.reason[:300])
+    assert folder.action == "confirm" and "download_exec" in folder.reason, (folder.action, folder.reason[:300])
+    assert cd.action == "confirm" and "download_exec" in cd.reason, (cd.action, cd.reason[:300])
     # one hold per local archive: no second "(name omitted)" record for its unknown dependencies
     assert "name omitted" not in packed.reason and "with without" not in packed.reason, packed.reason[:600]
-    assert "leave out" in packed.reason, packed.reason[:600]
+    assert "If approved" in packed.reason, packed.reason[:600]                     # asked, not refused
     # the project's own folder: the person's code, not scanned (its unreadable setup.py dependencies are still asked)
     own = guard_core.check_command("pip install .", str(pkg))
-    assert own.action != "refuse" and "download_exec" not in own.reason, (own.action, own.reason[:300])
+    assert "download_exec" not in own.reason, (own.action, own.reason[:300])
 print("local folders: all cases passed")

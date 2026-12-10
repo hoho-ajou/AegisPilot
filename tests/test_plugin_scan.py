@@ -77,7 +77,7 @@ try:
         dec = guard_core.check_command("claude plugin install evil@acme", proj)
         assert dec.action in ("refuse", "confirm") and "evil" in dec.reason, dec
         rec = json.loads(Path(proj, ".aegis", "last_review.json").read_text())
-        assert any(r.get("bundle") == "plugin" and r["verdict"] == "BLOCK" for r in rec["packages"]), rec["packages"]
+        assert any(r.get("bundle") == "plugin" and r["verdict"] == "NEEDS_HUMAN_REVIEW" for r in rec["packages"]), rec["packages"]
         dec = guard_core.check_command("claude plugin install good@acme", proj)       # clean, but not an official marketplace
         assert dec.action == "confirm" and "good@acme" in dec.reason, dec
         se.ECOSYSTEM_SCANNERS["npm"] = fake("BLOCK")

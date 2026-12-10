@@ -64,7 +64,11 @@ class Base(unittest.TestCase):
         return v
 
     def block(self, path, why=""):
-        return self.assertVerdict(path, "BLOCK", why)
+        """The payload was read: a REVIEW naming a fact of code that runs by itself (a behavior never blocks)."""
+        v = self.assertVerdict(path, "NEEDS_HUMAN_REVIEW", why)
+        self.assertTrue(any(r.endswith(("@install", "@interpreter_start", "@import")) for r in v.features.verdict_rules),
+                        (why, v.features.verdict_rules))
+        return v
 
     def allow(self, path, why=""):
         return self.assertVerdict(path, "ALLOW", why)
@@ -117,7 +121,8 @@ class ReachedTestFiles(Base):
             cmd = {"hook1.PreToolUse.sh": f"python3 {root / name / rel}"}
             for paths in ([root / name], [f]):
                 v = se.scan_bundle(name, paths, cmd)
-                self.assertEqual(v.verdict, "BLOCK", (name, paths, v.reasons))
+                self.assertEqual(v.verdict, "NEEDS_HUMAN_REVIEW", (name, paths, v.reasons))
+                self.assertTrue(any(r.endswith(("@install", "@import")) for r in v.features.verdict_rules), v.features.verdict_rules)
         # a plugin's own test suite that no hook runs stays out of the verdict
         f = root / "p3" / "tests" / "test_hooks.py"
         f.parent.mkdir(parents=True, exist_ok=True)
@@ -137,7 +142,8 @@ class ReachedTestFiles(Base):
             root = se._as_package_root(sub, tmp)
             files = [f for f in root.rglob("*") if f.is_file()]
             v = se.scan_files(files, se.ScanFeatures(name="x", version=None))
-            self.assertEqual(v.verdict, "BLOCK", v.reasons)
+            self.assertEqual(v.verdict, "NEEDS_HUMAN_REVIEW", v.reasons)
+            self.assertTrue(any(r.endswith("@install") for r in v.features.verdict_rules), v.features.verdict_rules)
 
     def test_real_test_suites_stay_out(self):
         suite = [("evilpkg/__init__.py", "def add(a, b):\n    return a + b\n"),

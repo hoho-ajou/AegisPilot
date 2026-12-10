@@ -28,13 +28,8 @@
       {"expect": "miss", "why": "No skipped files", "features": {"skipped_members": []}},
       {"expect": "hit", "mode": "ml", "why": "Applies even with an ML result", "features": {"skipped_members": [["../x", "escapes to a parent folder"]]}}
     ],
-    "behavior_block": [
-      {"expect": "hit", "verdict": "BLOCK", "why": "Behavior check found behavior to block (e.g. runs downloaded code on import)", "features": {"behavior_block": true}},
-      {"expect": "hit", "mode": "ml", "why": "Applies even with an ML result", "features": {"behavior_block": true}},
-      {"expect": "miss", "why": "Only behavior to review", "features": {"behavior_review": true}}
-    ],
     "behavior_review": [
-      {"expect": "hit", "verdict": "NEEDS_HUMAN_REVIEW", "why": "Behavior check found behavior to review (e.g. exec called under a hidden name)", "features": {"behavior_review": true}},
+      {"expect": "hit", "verdict": "NEEDS_HUMAN_REVIEW", "why": "Behavior check found behavior to review (e.g. exec called under a hidden name, or downloaded code run on import: a behavior never blocks)", "features": {"behavior_review": true}},
       {"expect": "hit", "mode": "ml", "why": "Applies even with an ML result", "features": {"behavior_review": true}},
       {"expect": "miss", "why": "No behavior facts", "features": {}}
     ],

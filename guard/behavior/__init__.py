@@ -12,8 +12,9 @@ Each fact carries the phase it runs at:
   import             module top level, and the functions it calls (JavaScript: outside functions, IIFEs, called ones)
   call               code that runs only if something calls it
   command            a script run by hand: a shell script, a package's __main__.py, an `if __name__ == "__main__"` block
-rules/behavior.json "findings" maps (finding, phase) to block / review / null. Evidence is kept for every fact; the two
-features `behavior_block` / `behavior_review` carry the verdict to the hard rules (rules/scoring.json).
+rules/behavior.json "findings" maps (finding, phase) to review / null. Evidence is kept for every fact; the feature
+`behavior_review` carries the verdict to the hard rules (rules/scoring.json). A behavior never blocks: BLOCK comes only
+from a release OSV/GHSA lists as malicious or from the deny list.
 
 Test and maintenance files (rules/signals.json paths) are held back, not dropped: one that code running at install,
 interpreter start or import reaches (an import, a .pth line, setup.py, the in-tree build backend of pyproject.toml, a
@@ -35,7 +36,7 @@ from pathlib import Path
 
 from .values import norm_path, policy
 
-ACTION_ORDER = {"block": 0, "review": 1, None: 2}
+ACTION_ORDER = {"review": 0, None: 1}
 SHELL_SUFFIXES = (".sh", ".bash")
 PH_PY, PH_JS = "XUNKX", "\x00"           # the front ends' placeholder for an unknown part of a string (python.py, js.py)
 
@@ -860,7 +861,7 @@ def _js_file(ctx: Context, text: str, rel: str, phase: str, cache: bool) -> None
 
 def analyze(files: list[Path], features, stop=None) -> None:
     """Behavior facts of the unpacked package into `features`: evidence (rule = finding id, with phase and label),
-    behavior_block / behavior_review from the policy table, behavior_not_analyzed for files over a limit."""
+    behavior_review from the policy table, behavior_not_analyzed for files over a limit."""
     import rule_engine
     rs = rule_engine.current()
     try:
@@ -872,12 +873,10 @@ def analyze(files: list[Path], features, stop=None) -> None:
     rows = []
     for (finding, phase, file, line), detail in ctx.facts.items():
         rows.append((ACTION_ORDER.get(pol.action(finding, phase), 2), finding, phase, file, line, detail))
-    rows.sort()                                             # block facts first: the per-rule evidence cap keeps them
+    rows.sort()                                             # review facts first: the per-rule evidence cap keeps them
     for rank, finding, phase, file, line, detail in rows:
         action = pol.action(finding, phase)
-        if action == "block":
-            features.behavior_block = True
-        elif action == "review":
+        if action == "review":
             features.behavior_review = True
         if sum(1 for e in features.evidence if e["rule"] == finding) >= rs.max_evidence:
             continue
