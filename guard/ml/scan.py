@@ -55,7 +55,13 @@ def _load(kind):
     """The forest of `kind`, loaded once, after its SHA-256 check (ModelError otherwise)."""
     if kind not in _cache:
         m = model_entry(kind)
-        _cache[kind] = forest.load(Path(MODELS_DIR) / m["file"], m["sha256"])
+        model = forest.load(Path(MODELS_DIR) / m["file"], m["sha256"])
+        if kind.startswith("npm_"):
+            import npm_features as NF
+            used = [f for f in NF.NOT_MODEL_INPUTS if f in model.features]
+            if used:
+                raise forest.ModelError(f"{m['file']}: reads {', '.join(used)}, which are not npm model inputs")
+        _cache[kind] = model
     return _cache[kind]
 
 

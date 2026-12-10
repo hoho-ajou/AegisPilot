@@ -334,5 +334,81 @@ class NpmScan(unittest.TestCase):
         self.assertTrue(any(r.startswith("[ML review]") for r in v.reasons), v.reasons)
 
 
+class NotModelInputs(unittest.TestCase):
+    """age_days, n_versions and script_len are measured but never read by the npm model (2026-12-10)."""
+    EXCLUDED = {"age_days", "n_versions", "script_len"}
+
+    def setUp(self):
+        import scan
+        self.scan = scan
+        self.saved = (dict(scan._cache), scan.SPEC, scan.MODELS_DIR)
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.scan._cache.clear()
+        self.scan._cache.update(self.saved[0])
+        self.scan.SPEC, self.scan.MODELS_DIR = self.saved[1], self.saved[2]
+        self.tmp.cleanup()
+
+    def test_list_and_models_json(self):
+        self.assertEqual(set(NF.NOT_MODEL_INPUTS), self.EXCLUDED)
+        self.assertTrue(self.EXCLUDED <= set(NF.NPM_FEATURES))           # still measured
+        spec = json.loads((ML / "models.json").read_text())["npm"]
+        self.assertEqual(spec["trained"]["features"], len(NF.NPM_FEATURES) - len(self.EXCLUDED))
+
+    def write_model(self, feats):
+        d = forest_json(feats, [tree(feats.index("n_js"), 0.5, 0.0, 0.9)], 0.3, 0.3)
+        data = gz(d)
+        (Path(self.tmp.name) / "m.json.gz").write_bytes(data)
+        self.scan.MODELS_DIR = Path(self.tmp.name)
+        self.scan.SPEC = {**self.saved[1], "npm": {"models": {"npm_full": {
+            "file": "m.json.gz", "sha256": hashlib.sha256(data).hexdigest()}}}}
+        self.scan._cache.pop("npm_full", None)
+
+    def run_full(self, files, doc, now):
+        root = Path(self.tmp.name) / "p.tgz.unpacked"
+        shutil.rmtree(root, ignore_errors=True)
+        unpack(tgz(files), root)
+        pp = Path(self.tmp.name) / "doc.json"
+        pp.write_text(json.dumps(doc))
+        return self.scan.scan_npm("demo", "1.0.0", str(root), pp, now=now, offline=True)
+
+    def test_model_reading_one_is_refused(self):
+        for f in sorted(self.EXCLUDED):
+            self.write_model(["n_js", f])
+            with self.assertRaises(forest.ModelError):
+                self.scan._load("npm_full")
+
+    def test_score_ignores_them(self):
+        """Same code, different age, version count and script length: the same vector and score."""
+        feats = [f for f in NF.NPM_FEATURES if f not in self.EXCLUDED]
+        self.write_model(feats)
+        model = self.scan._load("npm_full")
+        self.assertEqual(set(model.features) & self.EXCLUDED, set())
+        young = {"time": {"created": "2026-01-01T00:00:00Z", "1.0.0": "2026-01-01T00:00:00Z"}, "maintainers": []}
+        old = {"time": {"created": "2020-01-01T00:00:00Z", **{f"0.{i}.0": "2021-01-01T00:00:00Z" for i in range(40)},
+                        "1.0.0": "2026-01-01T00:00:00Z"}, "maintainers": []}
+        long_script = {**MALICIOUS, "package.json": pj(scripts={"preinstall": "node index.js" + " " * 300 + "--x"})}
+        now = datetime.datetime(2026, 1, 2, tzinfo=UTC)
+        a = self.run_full(MALICIOUS, young, now)
+        b = self.run_full(long_script, old, now + datetime.timedelta(days=400))
+        ra = NF.compute_from_dir(Path(self.tmp.name) / "p.tgz.unpacked", old, "1.0.0", now)["raw"]
+        self.assertGreater(ra["n_versions"], 1)
+        self.assertEqual((a["model"], b["model"]), ("ml_npm_full", "ml_npm_full"))
+        self.assertEqual(a["ml_score_exact"], b["ml_score_exact"])
+        self.assertEqual(a["level"], b["level"])
+
+    def test_installed_model_if_present(self):
+        """The model the guard would load (AEGIS_ML_DIR or ~/.aegis/ml), when it is installed and its hash matches."""
+        import ml_bridge
+        spec = json.loads((ML / "models.json").read_text())["npm"]["models"]["npm_full"]
+        path = ml_bridge.ml_dir() / spec["file"]
+        if not path.exists():
+            self.skipTest("npm model not installed")
+        m = forest.load(path, spec["sha256"])
+        self.assertEqual(set(m.features) & self.EXCLUDED, set())
+        self.assertEqual(len(m.features), len(NF.NPM_FEATURES) - len(self.EXCLUDED))
+
+
 if __name__ == "__main__":
     unittest.main()
