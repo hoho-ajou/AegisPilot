@@ -34,6 +34,8 @@ Archives are unpacked into a temporary folder that is deleted afterwards. Only t
 
 Dependencies pulled in by the package are resolved from registry metadata alone (PyPI up to 10 levels and 600 packages; npm the whole tree npm would install, or `package-lock.json`). All of them are sent to OSV in one query to find known malicious releases. The same full scan as a package the command names, the ML model included, goes to dependencies whose code runs at install whatever their age (npm install scripts, PyPI releases pip builds from source) and to releases uploaded in the last 30 days, in that order. Older dependencies without install-time code get the OSV check only. A dependency not scanned within the time budget is a REVIEW that says so. These limits are in `guard/rules/post.json` (`transitive`).
 
+An npm dependency that is not on the registry - a tarball URL, or a git repository on any host, github.com, gitlab.com and bitbucket.org included (`github:owner/repo`, `owner/repo#ref`, `git+https://...`) - is installed by npm with its install scripts, but its code cannot be scanned from the registry. Such a dependency gets a REVIEW that names it and the package that pulls it in.
+
 ### 3. Analyze
 
 - **Static rules** look for patterns in the files: decode then execute, download then execute, install-time hooks in `setup.py`, code in `.pth` files that runs at every interpreter start, obfuscated blobs, text that tries to steer an AI agent, commands that shadow common command names, and more. The rules are JSON files in `guard/rules/`; see [guard/rules/README.md](../guard/rules/README.md).

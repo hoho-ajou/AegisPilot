@@ -100,10 +100,11 @@ def run_lock(ctx) -> Outcome:
 
 
 def _off_registry_records(out: Outcome, off: list) -> None:
-    """A dependency given as a tarball URL or a git repository outside github / gitlab / bitbucket (sources/npm
-    off_registry_source): npm downloads and installs it - its install scripts too - but it is not on the registry, so
-    nothing here scans it. A REVIEW naming it (dependency-confusion stubs hide the payload this way:
-    `"ltidisafe": "https://<bucket>/ltidisafe-3.6.5.tgz"`)."""
+    """A dependency given as a tarball URL or a git repository, on github / gitlab / bitbucket too (sources/npm
+    off_registry_source, hosted_git_source): npm downloads and installs it - its install scripts too - but it is not on
+    the registry, so nothing here scans it. A REVIEW naming it (dependency-confusion stubs hide the payload this way:
+    `"ltidisafe": "https://<bucket>/ltidisafe-3.6.5.tgz"`; taken-over packages added an optional dependency on a
+    GitHub commit)."""
     seen = set()
     for d in off:
         key = (d["of"], d["name"], d["spec"])
@@ -120,7 +121,9 @@ def _off_registry_records(out: Outcome, off: list) -> None:
 
 def _git_spec(spec: str) -> bool:
     low = str(spec).lower()
-    return low.startswith(("git+", "git://")) or ("@" in low.split("/", 1)[0] and ":" in low)
+    from sources import npm
+    return (low.startswith(("git+", "git://", "github:", "gitlab:", "bitbucket:", "gist:"))
+            or ("@" in low.split("/", 1)[0] and ":" in low) or bool(npm._GH_SHORTHAND.match(str(spec).strip())))
 
 
 def script_deps(ctx, out: Outcome) -> dict | None:

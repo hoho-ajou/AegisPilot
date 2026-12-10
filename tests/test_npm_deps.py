@@ -194,15 +194,24 @@ recent, rnotes = npm.recent_releases(tree, 30, time.monotonic() + 10, skip={"app
 assert [d["name"] for d in recent] == ["fresh"], recent
 assert sorted(dated) == ["changed-old-version", "fresh"], dated          # "stale" never fetched, "app" skipped
 
-# a dependency given as a tarball URL or a git repository off the big git hosts is installed by npm but never on the
-# registry: a REVIEW naming it (dependency-confusion stubs: "ltidisafe": "https://<bucket>/ltidisafe-3.6.5.tgz").
-# git dependencies on github / gitlab / bitbucket and local paths stay out of it
+# a dependency given as a tarball URL or a git repository is installed by npm but never on the registry: a REVIEW
+# naming it (dependency-confusion stubs: "ltidisafe": "https://<bucket>/ltidisafe-3.6.5.tgz"). Since 2026-12-08 also
+# on github / gitlab / bitbucket: taken-over packages added an optional dependency on a GitHub commit
+# ("@antv/setup": "github:<owner>/<repo>#<commit>"), which the walk skipped without a word. Local paths stay out.
 assert npm.off_registry_source("https://bucket.example.net/stub-1.0.0.tgz") == "bucket.example.net"
 assert npm.off_registry_source("git+ssh://git@git.example.org:team/x.git") == "git.example.org"
 assert npm.off_registry_source("git@git.example.org:team/x.git") == "git.example.org"
 for spec in ("^1.2.0", "latest", "npm:other@1", "file:../x", "github:o/r", "o/r", "git+https://github.com/o/r.git",
              "git+ssh://git@gitlab.com:o/r.git", "https://bitbucket.org/o/r/get/v1.tar.gz", "workspace:*"):
     assert npm.off_registry_source(spec) is None, spec
+for spec, host in (("github:o/r", "github.com"), ("github:o/r#7cb42f5", "github.com"), ("o/r", "github.com"),
+                   ("o/r#v1.2", "github.com"), ("gitlab:o/r", "gitlab.com"), ("bitbucket:o/r", "bitbucket.org"),
+                   ("git+https://github.com/o/r.git", "github.com"), ("git+ssh://git@gitlab.com:o/r.git", "gitlab.com"),
+                   ("https://bitbucket.org/o/r/get/v1.tar.gz", "bitbucket.org"), ("git://github.com/o/r", "github.com")):
+    assert npm.hosted_git_source(spec) == host, (spec, npm.hosted_git_source(spec))
+for spec in ("^1.2.0", "latest", "1.x", "npm:other@1", "file:../x", "link:../y", "workspace:*", "@scope/pkg",
+             "https://bucket.example.net/stub.tgz", ">=1 <2", "1.0.0 - 2.0.0"):
+    assert npm.hosted_git_source(spec) is None, spec
 REG["stubapp"] = {"99.9.1": {"dependencies": {"stub": "https://bucket.example.net/stub-1.0.0.tgz",
                                               "gh": "git+https://github.com/o/gh.git"},
                              "optionalDependencies": {"gitdep": "git+https://git.example.org/team/gitdep.git"}},
@@ -212,21 +221,35 @@ npm.malicious_releases = lambda pairs: {}
 off: list = []
 npm.install_script_deps([("stubapp", "99.9.1")], time.monotonic() + 10, skip={"stubapp"}, off_registry=off)
 assert sorted((d["name"], d["host"], d["of"]) for d in off) == [
-    ("gitdep", "git.example.org", "stubapp"), ("stub", "bucket.example.net", "stubapp")], off
+    ("gh", "github.com", "stubapp"), ("gitdep", "git.example.org", "stubapp"),
+    ("stub", "bucket.example.net", "stubapp")], off
 from output import text_format  # noqa: E402
 d = tempfile.mkdtemp()                                   # not removed: a background record write may still run
 r = guard_core.check_command("npm install stubapp@99.9.1", d)
 doc = json.loads(Path(d, ".aegis", "last_review.json").read_text())
 urls = [p for p in doc["packages"] if (p.get("source") or {}).get("kind") == "vcs_or_url"]
-assert sorted(p["evidence"][0]["snippet"] for p in urls) == ["gitdep@git+https://git.example.org/team/gitdep.git",
+assert sorted(p["evidence"][0]["snippet"] for p in urls) == ["gh@git+https://github.com/o/gh.git",
+                                                             "gitdep@git+https://git.example.org/team/gitdep.git",
                                                              "stub@https://bucket.example.net/stub-1.0.0.tgz"], urls
 stub = [p for p in urls if p["source"]["name"] == "stub"][0]
 assert stub["verdict"] == "NEEDS_HUMAN_REVIEW" and stub["via"] == "stubapp → stub" and stub["ecosystem"] == "npm", stub
 assert "npm registry" in stub["other_reasons"][0] and "PyPI" not in json.dumps(stub), stub
+assert "tarball URL" in stub["other_reasons"][0], stub
+gh = [p for p in urls if p["source"]["name"] == "gh"][0]
+assert gh["verdict"] == "NEEDS_HUMAN_REVIEW" and "git repository on github.com" in gh["other_reasons"][0], gh
 line = text_format.popup_line(stub)
 assert "source outside npm" in line and "dependency of: stubapp" in line, line
 assert doc["verdict"] == "NEEDS_HUMAN_REVIEW" and r.action != "allow", (r, doc["verdict"])
-assert not [p for p in doc["packages"] if "gh" == (p.get("source") or {}).get("name")]
-# the next release dropped them (a github shorthand is not one): nothing to review
-assert guard_core.check_command("npm install stubapp@99.9.2", tempfile.mkdtemp()).action == "allow"
+# a github shorthand is held too ("github:o/gh"); a release with registry dependencies only is not
+d2 = tempfile.mkdtemp()
+r2 = guard_core.check_command("npm install stubapp@99.9.2", d2)
+doc2 = json.loads(Path(d2, ".aegis", "last_review.json").read_text())
+gh2 = [p for p in doc2["packages"] if (p.get("source") or {}).get("name") == "gh"]
+assert r2.action != "allow" and gh2 and "git repository on github.com" in gh2[0]["other_reasons"][0], (r2, gh2)
+# a package.json that starts with a UTF-8 byte order mark: npm strips it and runs the install scripts, so the guard
+# must read them too (it used to see an empty document and no scripts at all)
+bom = Path(tempfile.mkdtemp()) / "package.json"
+bom.write_bytes(b"\xef\xbb\xbf" + json.dumps({"name": "b", "version": "1.0.0", "main": "lib/x.js",
+                                                "scripts": {"preinstall": "node setup.js"}}).encode())
+assert npm.lifecycle_scripts(bom) == {"preinstall": "node setup.js"}, npm.lifecycle_scripts(bom)
 print("npm_deps: all cases passed")
