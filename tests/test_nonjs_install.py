@@ -44,7 +44,7 @@ class Starts(unittest.TestCase):
             self.assertIsNotNone(shell.nonjs_start(shell._argv(cmd)) or shell.nonjs_start(shell._argv(cmd)[2:]), cmd)
         for cmd in ("node install.js", "node-gyp rebuild", "prebuild-install || node-gyp rebuild", "sh ./configure",
                     "sh -c 'echo hi'", "python -m pip --version", "python -c 'print(1)'", "husky install",
-                    "cmd.exe /c echo hi", "node.exe x.js", "curl.exe -s https://example.invalid", "make", "tsc -p ."):
+                    "cmd.exe /c echo hi", "node.exe x.js", "node-gyp.cmd rebuild", "npm.cmd run build", "curl.exe -s https://example.invalid", "make", "tsc -p ."):
             self.assertIsNone(shell.nonjs_start(shell._argv(cmd)), cmd)
 
 
@@ -88,6 +88,16 @@ class Install(unittest.TestCase):
             self.assertNotIn(HIT, npm_facts(files, scripts), (files, scripts))
         got = npm_facts({"run.sh": "echo 1\n"}, {}, {"bin": {"x": "run.sh"}})
         self.assertNotIn(HIT, got)
+
+    def test_build_only_script(self):
+        """A shipped script that only compiles (found in final4: `cd gps_simulator && ./compile.sh` running gcc) is a
+        native build; the same script doing anything more is held."""
+        build = "#!/bin/bash\nmkdir -p out\ngcc main.c \\\n    ./svc/svc.c \\\n    -o out/sim.out\necho done\n"
+        self.assertNotIn(HIT, npm_facts({"sim/compile.sh": build}, {"postinstall": "cd sim && ./compile.sh"}))
+        self.assertNotIn(HIT, npm_facts({"build.sh": build}, {"install": "bash build.sh"}))
+        more = build + "curl -s https://example.invalid/x -o out/x\n"
+        self.assertIn(HIT, npm_facts({"build.sh": more}, {"install": "bash build.sh"}))
+        self.assertIn(HIT, npm_facts({"build.sh": "echo hi\n"}, {"install": "bash build.sh"}))   # no compiler at all
 
     def test_npm_only(self):
         got = py_facts({"setup.py": "import subprocess\nsubprocess.check_call(['bash', 'build.sh'])\n"

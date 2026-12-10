@@ -204,6 +204,45 @@ SYSTEM_EXE = {"cmd", "powershell", "pwsh", "cscript", "wscript", "mshta", "msiex
               "reg", "schtasks", "sc", "net", "certutil", "bitsadmin", "curl", "wget", "tar", "taskkill", "xcopy", "robocopy"}
 # a Makefile or the command expansions of node-gyp's .gyp files (sources/npm.run_texts names them so): a native build
 BUILD_TEXT = re.compile(r"~gyp\.sh$|~(?:[^/]*__)?(?:GNUmakefile|makefile|Makefile)\.sh$")
+BUILD_WRAPPERS = {"node-gyp", "node-gyp-build", "node-pre-gyp", "prebuild", "prebuild-install", "cmake-js", "npm", "npx",
+                  "yarn", "pnpm"}
+# commands a build script may run around the compiler without being more than a build
+BUILD_SCRIPT_CHORES = {"echo", "printf", "cd", "pushd", "popd", "mkdir", "cp", "mv", "rm", "ln", "touch", "ls", "pwd", "set",
+                       "export", "exit", "true", "false", "test", "[", "[[", "dirname", "basename", "chmod", "strip", "ar",
+                       "ranlib", "install", "node-gyp", "node-gyp-build", "prebuild-install"}
+
+
+def build_only_script(ctx, target: str) -> bool:
+    """The shell script `target` names is one file the package ships whose commands are a native build only: a compiler
+    or build tool (behavior.json build_tools), with nothing but chores around it (cd, mkdir, cp, echo ...). Such a
+    script is left to the ML model, like node-gyp. `./compile.sh` after a `cd` is found by its tail."""
+    if not hasattr(ctx, "bundled"):
+        return False
+    t = target.strip("'\"").replace("\\", "/")
+    status, path = ctx.bundled(t)
+    if path is None:
+        found = ctx.bundled_tail(t.lstrip("./")) if hasattr(ctx, "bundled_tail") else []
+        if len(found) != 1:
+            return False
+        path = found[0][1]
+    try:
+        if path.stat().st_size > 64 * 1024:
+            return False
+        text = path.read_text(errors="replace")
+    except OSError:
+        return False
+    tools = policy().build_tools | {"make", "gmake", "cmake", "ninja", "meson"}
+    text = re.sub(r"\\\r?\n", " ", text)                       # continued lines: one command
+    text = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    progs = set()
+    for pipeline in _split_commands(text):
+        for cmd in pipeline:
+            argv = _argv(cmd)
+            if not argv or argv[0] in CLOSERS or argv[0] in ("for", "case", "select", "if", "while", "until"):
+                continue
+            progs.add(_prog(argv))
+    progs.discard("")
+    return bool(progs & tools) and progs <= tools | BUILD_SCRIPT_CHORES
 
 
 def _suffix(t: str) -> str:
@@ -221,7 +260,9 @@ def nonjs_start(args: list[str]) -> str | None:
         return None
     p = args[0].strip("'\"").replace("\\", "/")
     base = p.rsplit("/", 1)[-1].lower()
-    name = base[:-4] if base.endswith(".exe") else base
+    name = base[:-4] if base.endswith((".exe", ".cmd", ".bat")) else base
+    if name in BUILD_WRAPPERS:                       # node-gyp.cmd, npm.cmd: Windows wrappers of the toolchain
+        return None
     rest = [a.strip("'\"") for a in args[1:]]
 
     def first(skip: tuple = ()) -> str | None:
@@ -388,6 +429,8 @@ def analyze(text: str, ctx, phase: str, file: str, line: int, depth: int = 0, ta
             # an npm install that starts a script or a program that is not JavaScript (native builds left out)
             if phase in pol.findings["install_runs_nonjs"].get("phases", ()) and not BUILD_TEXT.search(file or ""):
                 what = nonjs_start(args)
+                if what and what.startswith("shell script ") and build_only_script(ctx, what[len("shell script "):]):
+                    what = None                             # a script that only compiles: a native build
                 if what:
                     ctx.impure = True                       # depends on the ecosystem, not on this text alone
                 if what and getattr(ctx, "ecosystem", None) == "npm":
