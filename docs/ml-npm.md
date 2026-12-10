@@ -2,24 +2,30 @@
 
 The PyPI model ([ml.md](ml.md)) reads PyPI data and Python code. This page explains why npm got its own models instead of one model for both, which features they read, and how they are trained, measured and switched on.
 
-**Status (2026-11-17):** the code is in place (features, scoring, guard hook, training scripts, tests) and model v2 is trained and measured (below). `guard/ml/models.json` carries its `npm` block (npm_full only). The model file `aegis-ml-npm-full-2.json.gz` is on the GitHub release `ml-models-npm-2`: the guard downloads it on the first npm check and checks its SHA-256. Until it can be downloaded, npm packages are checked by the rules alone (a failed automatic download is tried again after 6 hours, or at once with `guard_cli.py ml-install`).
+**Status (2026-12-10):** model 7 (`aegis-ml-npm-full-7.json.gz`, 41 features, threshold 0.4442) is in `guard/ml/models.json` (npm_full only). The guard downloads it from the GitHub release `ml-models-npm-7` on the first npm check and checks its SHA-256. Until it can be downloaded, npm packages are checked by the rules alone (a failed automatic download is tried again after 6 hours, or at once with `guard_cli.py ml-install`).
 
-## Results (model v2)
+**What the model can do:** raise a REVIEW, never a BLOCK. A score at or above 0.4442 becomes a REVIEW only when the package's code shows a behavior signal (two stages, below); package profile alone (no README, a free e-mail address, few keywords) never does. Install is blocked only for a release OSV/GHSA lists as malicious and for the deny list.
 
-Trained with [training/npm](../training/npm/README.md) (`--mal-all-ages --model-version 2`): 23,481 malicious samples (DataDog, found 2024–2026; those found on or after 2026-03-01 are the test set), 4,500 benign packages (1,500 popular, 1,500 long tail, 1,500 created in the last 30 days), and a separate final set of 660 benign packages measured once.
+## Results (model 7)
 
-| | npm_full v2 |
-| --- | --- |
-| Threshold | 0.2716 |
-| Malicious REVIEW, installed 0 / 7 / 30 days after publishing | 82.2% / 82.1% / 82.0% |
-| Benign REVIEW, all packages | 4.1–4.7% (goal 5%) |
-| Goal missed | final set, packages created in the last 30 days, at 0–1 day: 21 of 252 (8.33%, goal 8%) |
-| Pure-Python forest vs scikit-learn | largest score difference 1.1e-16 |
+Trained with [training/npm](../training/npm/README.md): 17,203 malicious samples (DataDog, found before 2026-03-01; `compromised_lib` left out, since a hijacked release of a real library is the version-diff check's job) and 4,554 benign rows (popular, long tail, created in the last 30 days, and their dependencies). The threshold is the lowest one meeting every goal (all install commands 3%, popular / long tail / new 4% false REVIEW) on 5-fold out-of-fold scores grouped by package name, chosen before the final set was looked at.
 
-- Model v1 (malicious rows only at the ages they were installable, i.e. mostly day 0) leaned on the package's age: 79.7% at day 0, 74.0% at day 30. v2 trains every malicious row at every install age, as the PyPI model R3f does.
-- Weak spot: malicious versions that stayed on the registry a week or more get REVIEW in 3–13% of cases; their scores are high (80–92% alert), but their code shows no behavior signal, so the second stage keeps them at "note".
-- **Only npm_full is released.** npm_pkg (no registry document) raised false alarms in v2 (5.24% overall, 2.88% popular, 8.92% long tail), so a version whose registry document cannot be read (over 16 MB, no answer) gets no ML verdict and no ML line; the rules still check it.
-- One model for both ecosystems: about the same on npm (AUC 0.965 vs 0.967), worse on PyPI (88.9% vs 91.5% detection at 2% false alarms) — separate models stay.
+Final set (final4, 2026-12-09): 607 benign install commands with their dependency trees, and the malicious samples found on or after 2026-03-01 that the rules miss. Dependencies count as the guard scans them: the command's packages, plus dependencies released within 30 days or with an install script.
+
+| | model 7 | model 5 (reference) |
+| --- | --- | --- |
+| Threshold | 0.4442 | 0.2403 |
+| False REVIEW, all / popular / long tail / new | 1.85% / 0% / 2.67% / 2.22% | 4.55% / 1.97% / 7.25% / 2.78% |
+| Same, whole dependency tree scanned | 3.23% / 1.32% / 4.65% / 2.81% | 6.80% / 3.29% / 9.69% / 5.62% |
+| Rule-missed malicious caught: two or more kinds of behavior | 77.0% | 82.0% |
+| one kind of behavior | 55.5% | 64.1% |
+| payload outside JavaScript | 40.3% | 31.5% |
+| REVIEW from package profile alone (behavior zeroed) | 0 | 0 |
+
+- **Not model inputs:** `age_days`, `n_versions` and `script_len` are still measured (the rules and reports use them) but the model does not read them. Newness is the rules' and the version diff's job (fresh releases are held, releases are compared with the previous one), and the script length had come to outweigh what the code does. `ml/scan.py` refuses an npm model that reads one of them.
+- Weak spot: an empty or near-empty package whose payload is fetched later, and a payload in a binary or a non-JavaScript script: the code shows little, so the second stage keeps most of them at "note". The rule for install scripts that start a non-JavaScript program covers part of the second case.
+- **Only npm_full is released.** A version whose registry document cannot be read (over 16 MB, no answer) gets no ML verdict and no ML line; the rules still check it.
+- Model 2 (0.1.3, 44 features, threshold 0.2716) read the age, the version count and the script length; it is replaced.
 
 ## One model or two?
 
@@ -46,12 +52,12 @@ About two thirds of the ideas carry over, but not the numbers behind them. A sin
 
 `guard/ml/npm_features.py` and `guard/ml/js_code_features.py`, standard library only. The same code computes the training data and the guard's input, from a tarball/sample zip or from the guard's unpacked folder (a test checks they agree).
 
-- **Registry (4):** `n_versions` (published up to this version), `age_days` (whole days since the package was created, at scan time, as for PyPI), `n_maintainers`, `maint_free_email`. From the registry's full document, which `ml/scan.py` fetches (up to 16 MB, 15 seconds; otherwise `npm_pkg` is used). The malicious samples of the DataDog dataset carry that document as it was when they were found (`package_info-*.json`).
-- **Package (18):** package.json (dependencies, license, homepage, description, keywords, author/e-mail, bin, version major), file list (files, size, README, binding.gyp) and the lifecycle scripts (present, length, network commands, `node -e`).
+- **Registry (4 measured, 2 read by the model):** `n_maintainers`, `maint_free_email`; `n_versions` (published up to this version) and `age_days` (whole days since the package was created) are measured but not model inputs. From the registry's full document, which `ml/scan.py` fetches (up to 16 MB, 15 seconds; otherwise `npm_pkg` is used). The malicious samples of the DataDog dataset carry that document as it was when they were found (`package_info-*.json`).
+- **Package (18):** package.json (dependencies, license, homepage, description, keywords, author/e-mail, bin, version major), file list (files, size, README, binding.gyp) and the lifecycle scripts (present, network commands, `node -e`; the length is measured but not a model input).
 - **Code (22):** counts over the JavaScript files, the install-time versions of them (`install_*`: the files the lifecycle scripts run, followed through `npm run`, `sh`, `node -e`), and top-level calls (`auto_*`; a function called in place — `(function(){…})()` — counts as top level). Comments are removed first; a top-level `require('https')` alone is not a network call.
 - **Time budget:** install-time files are always read in full; the others smallest first until 8 million characters, then only counted and measured (a malicious CLI sample carried 58 MB of bundles). The slowest of 750 samples took 13 s including zip decryption.
 
-Two models are trained: `npm_full` (all 44) and `npm_pkg` (without the registry 4, for a version whose registry document cannot be read). A release may ship `npm_full` alone; without `npm_pkg` such a version gets no ML verdict.
+The released model `npm_full` reads 41 of the 44 (`npm_features.NOT_MODEL_INPUTS` lists the three left out). `npm_pkg` (without the registry features, for a version whose registry document cannot be read) is not released; without it such a version gets no ML verdict.
 
 ### Two stages
 
@@ -64,10 +70,10 @@ Line length and minified files are package profile in npm, not behavior.
 
 ## In the guard
 
-npm packages go through the same per-package pipeline as PyPI (`scan_engine._scan_release`): the download, rules and behavior analysis, the dependency list, OSV and the ML model run at the same time, then the verdict. Once the version is unpacked, `ml_bridge.ml_predict_npm` runs `ml/scan.py --ecosystem npm --dir <unpacked>` in a separate process (45 s limit). When OSV lists the version as malicious, the model process is stopped, or not started if OSV answers first (the verdict is BLOCK either way). The result is used exactly like the PyPI one. Model files of the npm group are downloaded on the first npm check, apart from the PyPI ones (`ml_install`, group `npm`); a failure is remembered for npm only. `AEGIS_ML=0` and `ml-uninstall` turn off both. `guard_cli.py verify` shows an `ML (npm)` line.
+npm packages go through the same per-package pipeline as PyPI (`scan_engine._scan_release`): the download, rules and behavior analysis, the dependency list, OSV and the ML model run at the same time, then the verdict. Once the version is unpacked, `ml_bridge.ml_predict_npm` runs `ml/scan.py --ecosystem npm --dir <unpacked>` in a separate process (45 s limit). When OSV lists the version as malicious, the model process is stopped, or not started if OSV answers first (the verdict is BLOCK either way). The result is used like the PyPI one: a model REVIEW can raise the verdict to REVIEW, never to BLOCK, and never lowers what the rules decided. Model files of the npm group are downloaded on the first npm check, apart from the PyPI ones (`ml_install`, group `npm`); a failure is remembered for npm only. `AEGIS_ML=0` and `ml-uninstall` turn off both. `guard_cli.py verify` shows an `ML (npm)` line.
 
-Dependencies: those with install scripts that the guard scans (checks/npm.py, up to 15 per command) get the model too, as PyPI dependencies do. Not covered: npm packages installed from git or a URL (no registry history), and the other dependencies (OSV still checks the whole tree for malicious releases).
+Dependencies: a dependency released within the last 30 days, or one whose code runs at install (an install script), gets the full scan with the model included, at the same threshold, and is compared with its previous release; one released within a day is held for review. Every other dependency is checked against OSV only. Not covered by the model: npm packages installed from git or a URL (no registry history; the guard holds them for review).
 
 ## Training and measurement
 
-See [training/npm/README.md](../training/npm/README.md). In short: malicious samples from the DataDog dataset (about 26,700 npm samples found 2024–2026, `malicious_intent` and `compromised_lib`), split by the day they were found; benign packages in three groups (popular, long tail, created in the last 30 days); names of the benchmark sets left out so the benchmark stays independent; identical malicious copies capped at three; the threshold chosen from out-of-fold predictions on the training benign packages; the test sets measured once.
+See [training/npm/README.md](../training/npm/README.md). In short: malicious samples from the DataDog dataset (about 26,700 npm samples found 2024–2026, `malicious_intent` and `compromised_lib`), split by the day they were found; benign packages in three groups (popular, long tail, created in the last 30 days); names of the benchmark sets left out so the benchmark stays independent; identical malicious copies capped at three; `compromised_lib` left out of training; the threshold chosen from out-of-fold predictions on the training rows; the test sets measured once.
