@@ -88,11 +88,22 @@ class Scanner(unittest.TestCase):
     def test_crafted_input_is_scanned_in_linear_time(self):
         import time
         head = "exec(base64.b64decode(x))\n"
-        for body in ('"\\' * 480_000, '"\\\n' * 320_000, ("\'\'\'a\"\"\"b" * 100_000), '"' + '\\"' * 450_000 + '"'):
-            t = head + body
-            start = time.time()
-            self.assertTrue(chain(t, "decode"))
-            self.assertLess(time.time() - start, 5.0, body[:12])      # the regex version never finished on the first one
+
+        def took(body):  # the faster of two runs, so one slow moment of a shared CI machine does not count
+            best = None
+            for _ in range(2):
+                start = time.perf_counter()
+                self.assertTrue(chain(head + body, "decode"))
+                best = min(best or 1e9, time.perf_counter() - start)
+            return best
+
+        # linear time: the full input takes about twice the half, on a fast or a slow machine; a fixed number of
+        # seconds failed on slow CI runners. The regex version never finished on the first one.
+        for make, n in ((lambda k: '"\\' * k, 480_000), (lambda k: '"\\\n' * k, 320_000),
+                        (lambda k: "\'\'\'a\"\"\"b" * k, 100_000), (lambda k: '"' + '\\"' * k + '"', 450_000)):
+            half, full = took(make(n // 2)), took(make(n))
+            self.assertLess(full, 3 * half + 0.5, (make(2)[:12], half, full))
+            self.assertLess(full, 60.0, make(2)[:12])
 
     def test_oversized_files_skip_the_literal_rule(self):
         big = 'f"eval(): {a}"\nv = base64.b64decode(y)\n' + "# pad\n" * 400_000
