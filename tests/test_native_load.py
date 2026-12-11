@@ -114,7 +114,7 @@ with tempfile.TemporaryDirectory() as t:
     name = write_list(d, sha="0" * 64)
     (d / "release" / name).write_bytes(RAW)
     r = case(d)
-    assert "missing" in r and "SHA-256 differs" in r["missing"] and len(r["calls"]) == 1, r
+    assert "missing" in r and "(its SHA-256 differs from native.json)" in r["missing"] and len(r["calls"]) == 1, r
     assert not (d / "native" / "models" / name).exists()
     assert "build_native" not in r["missing"] and "native-install" in r["missing"], r
     r = case(d)
@@ -132,7 +132,7 @@ with tempfile.TemporaryDirectory() as t:
     d.mkdir()
     write_list(d)
     r = case(d, system="plan9-mips")
-    assert "missing" in r and r["calls"] == [] and "no build for this system (plan9-mips" in r["missing"], r
+    assert "missing" in r and r["calls"] == [] and "no build for this system (plan9-mips)" in r["missing"], r
     assert native_load.system() in r["missing"]
     r = case(d, system="haiku-x86_64")
     assert "missing" in r and r["calls"] == [] and "haiku-x86_64" in r["missing"], r
@@ -154,8 +154,10 @@ real_import = builtins.__import__
 
 def failing_import(name, *a, **k):
     if name == "scan_engine":
-        raise native_load.NativeMissing("aegis_native, the compiled part of the guard, could not be downloaded for "
-                                        "linux-x86_64 (offline), so installs cannot be checked")
+        raise native_load.NativeMissing("the guard's compiled part (aegis_native) for linux-x86_64 could not be "
+                                        "downloaded (no network), so installs cannot be checked. Run guard_cli.py "
+                                        "native-install, or it is tried again in 10 minutes. [URLError: offline]",
+                                        short="download failed: no network")
     return real_import(name, *a, **k)
 
 
@@ -170,9 +172,11 @@ with tempfile.TemporaryDirectory() as proj:
             sys.modules["scan_engine"] = saved
     text = json.dumps(dec.__dict__, default=str)
     assert dec.action == guard_core.CONFIRM, dec
-    assert "could not be downloaded" in text and "build_native" not in text, text
+    assert "build_native" not in text, text
+    assert len(dec.reason) <= 200 and "(download failed: no network)" in dec.reason and "native-install" in dec.reason, dec
     last = json.loads((Path(proj) / ".aegis" / "last_review.json").read_text())
     assert last["kind"] == "native_missing" and any("native-install" in c for c in last["commands"]), last
+    assert "could not be downloaded" in last["error"] and "build_native" not in json.dumps(last), last
 
 # the agent running native-install is a change to the guard's install: asked about first
 import guard_paths  # noqa: E402

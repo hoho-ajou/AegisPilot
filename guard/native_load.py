@@ -27,7 +27,12 @@ RETRY_SECONDS = 600                  # a failed automatic download: tried again 
 
 
 class NativeMissing(ImportError):
-    """No usable aegis_native for this machine; the message says why and what to do."""
+    """No usable aegis_native for this machine; the message says why and what to do, `short` the reason in a few words
+    (for the hook's one-line popup)."""
+
+    def __init__(self, msg: str, short: str = ""):
+        super().__init__(msg)
+        self.short = short
 
 
 def system() -> str:
@@ -133,22 +138,30 @@ def load(download: bool = True):
     e = entry(s)
     if e is None:
         listed = sorted(k for k, v in (s.get("files") or {}).items() if isinstance(v, dict) and v.get("sha256"))
-        raise NativeMissing(f"aegis_native, the compiled part of the guard, has no build for this system ({system()}; "
-                            f"built for: {', '.join(listed) or 'none yet'}), so installs cannot be checked")
+        raise NativeMissing(f"the guard's compiled part (aegis_native) has no build for this system ({system()}), so "
+                            f"installs cannot be checked. Built for: {', '.join(listed) or 'none yet'}",
+                            short=f"no build for {system()}")
     f = downloaded()
     if f is None and download:
         import ml_install                                # the ML files' download and hash check, group "native"
         why = ml_install.auto_install(native_dir(), group="native")
         f = downloaded()
         if f is None:
-            raise NativeMissing(f"aegis_native, the compiled part of the guard, could not be downloaded for "
-                                f"{system()} ({why or 'SHA-256 differs from native.json'}), so installs cannot be "
-                                f"checked. It is tried again in {RETRY_SECONDS // 60} minutes, or at once with "
-                                f"guard_cli.py native-install")
+            why = why or "SHA-256 differs from native.json"
+            short = ("its SHA-256 differs from native.json" if "SHA-256 differs" in why else
+                     "not found on the release (404)" if "404" in why else
+                     "a download is already running" if "another check" in why else
+                     "no network" if "URLError" in why or "timed out" in why else "the download failed")
+            # what to do first: the hook's popup keeps only the start of this text
+            raise NativeMissing(f"the guard's compiled part (aegis_native) for {system()} could not be downloaded "
+                                f"({short}), so installs cannot be checked. Run guard_cli.py native-install, or it is "
+                                f"tried again in {RETRY_SECONDS // 60} minutes. [{why}]", short="download failed: " + ("SHA-256 mismatch" if "SHA-256" in short else short))
     if f is None:
-        raise NativeMissing(f"aegis_native, the compiled part of the guard, is not downloaded for {system()} yet")
+        raise NativeMissing(f"the guard's compiled part (aegis_native) is not downloaded for {system()} yet: run "
+                            f"guard_cli.py native-install", short="not downloaded yet")
     _PATH = f
     try:
         return _load_file(f)
     except ImportError as err:
-        raise NativeMissing(f"aegis_native for {system()} could not be loaded ({err}), so installs cannot be checked")
+        raise NativeMissing(f"the guard's compiled part (aegis_native) for {system()} could not be loaded, so installs "
+                            f"cannot be checked. [{err}]", short="could not be loaded")
