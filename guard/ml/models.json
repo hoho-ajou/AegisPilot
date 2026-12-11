@@ -48,28 +48,31 @@
   },
   "npm": {
     "about": "npm model (docs/ml-npm.md): npm_full only; a version whose registry document cannot be read gets no ML verdict. Downloaded on the first npm check, apart from the PyPI models.",
-    "version": 2,
-    "release_url": "https://github.com/hoho-ajou/AegisPilot/releases/download/ml-models-npm-2/",
+    "version": 7,
+    "release_url": "https://github.com/hoho-ajou/AegisPilot/releases/download/ml-models-npm-7/",
     "models": {
       "npm_full": {
-        "file": "aegis-ml-npm-full-2.json.gz",
-        "size": 4519697,
-        "sha256": "021809335534f2ad5fd9175cd146a0576a5e698d52bd361a181eb79d74d27527"
+        "file": "aegis-ml-npm-full-7.json.gz",
+        "size": 5786367,
+        "sha256": "384028dfba7b6bd7801cfebb9f15443b76622695b49c28455bb9418808c16046"
       }
     },
     "thresholds": {
       "npm_full": {
-        "alert": 0.2716,
-        "review": 0.2716,
+        "alert": 0.4442,
+        "review": 0.4442,
         "review_rule": "alert and a code behavior signal (npm_features.SEVERE present, or another npm_features.BEHAVIOR feature present with a positive SHAP contribution); an alert without one is a note"
       }
     },
     "trained": {
-      "algorithm": "random forest (scikit-learn 1.9.1, 300 trees, min_samples_leaf=2), converted to JSON (ml/convert.py)",
-      "features": 44,
-      "malicious": "23,481 DataDog npm samples, test = found on or after 2026-03-01",
-      "benign": "1,500 popular + 1,500 long tail + 1,500 created in the last 30 days; final set 660",
-      "install_ages": "malicious and new benign rows at 0/1/3/7/14/30 days (--mal-all-ages)"
+      "algorithm": "random forest (scikit-learn 1.8.0, 300 trees, min_samples_leaf=2), converted to JSON (ml/convert.py)",
+      "features": 41,
+      "not_inputs": "age_days, n_versions, script_len (newness and script length are not model inputs; the rules and vdiff cover them)",
+      "malicious": "DataDog npm samples found before 2026-03-01, compromised_lib removed (17,203 after dedupe)",
+      "benign": "4,554 rows: popular, long tail and new packages and their dependencies",
+      "threshold_rule": "lowest threshold meeting every goal (all <= 3%, top/longtail/new <= 4% false alarms per install command) on 5-fold GroupKFold out-of-fold scores of the training rows",
+      "final_check": "final4, code-clean install commands, dependencies in scope (released <= 30 days before install or with an install script): REVIEW all 1.85%, top 0%, longtail 2.67%, new 2.22%; rule-missed malicious caught: C 77.0%, S 55.5%, X 40.3%",
+      "trained_at": "2026-12-10"
     }
   }
 }

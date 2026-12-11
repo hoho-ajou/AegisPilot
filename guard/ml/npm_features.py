@@ -49,6 +49,10 @@ META_FEATURES = ["n_deps", "has_license", "has_home", "summary_len", "n_keywords
 REGISTRY_FEATURES = ["n_versions", "age_days", "n_maintainers", "maint_free_email"]
 PKG_FEATURES = META_FEATURES + JS_CODE_FEATURES             # npm_pkg
 NPM_FEATURES = REGISTRY_FEATURES + PKG_FEATURES             # npm_full
+# Measured for analysis and for the rules, never read by the npm model (2026-12-10): newness (age_days, n_versions)
+# belongs to the rules and vdiff, and script_len was a profile signal that overrode the code. scan.py refuses a model
+# that reads one of them.
+NOT_MODEL_INPUTS = ["age_days", "n_versions", "script_len"]
 # Two stages, as for PyPI (ml/scan.py): an alert becomes REVIEW only with a code behavior signal - a SEVERE feature
 # present, or another BEHAVIOR feature present that raised the score. A minified line is normal in npm, so line length
 # is package profile here, not behavior.
