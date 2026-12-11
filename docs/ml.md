@@ -37,9 +37,9 @@ When the agent runs `ml-install` or `ml-uninstall`, AegisPilot asks you first, i
 
 ## What it changes
 
-Only PyPI packages are scored. npm, git/URL installs, MCP servers, plugins and hooks are checked by the rules alone. npm has its own models, built the same way ([ml-npm.md](ml-npm.md)); they are used once they are released (an `npm` block in `models.json`).
+PyPI and npm packages from the registry are scored; npm has its own model, built the same way ([ml-npm.md](ml-npm.md)). git/URL installs, MCP servers, plugins and hooks are checked by the rules alone.
 
-With the ML model installed, a PyPI package gets a second score next to the rules: the vulnerability score (OSV), the typosquat score and the ML score. The verdict is the stricter of the two, so installing the ML model never lowers a verdict. Everything that blocks on its own stays: known malicious releases, the behavior check, the deny list.
+With the ML model installed, a PyPI package gets a second score next to the rules: the vulnerability score (OSV), the typosquat score and the ML score. The verdict is the stricter of the two, so installing the ML model never lowers a verdict. The model can raise a REVIEW, never a BLOCK: only a release OSV lists as malicious and the deny list block.
 
 ### Two stages: REVIEW or note
 
@@ -78,7 +78,7 @@ The metadata model (used only when the code cannot be read) reaches REVIEW on ab
 Limits:
 
 - **Taken-over packages** (a malicious release of an old, popular project) look like the project's history: the model rarely flags them.
-- **Dependency attacks**: only the package being installed is scored, not what it pulls in (the rules check dependencies for known vulnerabilities and malicious versions).
+- **Dependency attacks**: dependencies are scored only when they get the full scan (released within the last 30 days, or with code that runs at install); the others are checked against OSV for known vulnerabilities and malicious versions.
 - **Agent-facing text** (instructions hidden in a README or docstring for a coding agent) is not a feature of the model.
 - Packages installed on the day of their first upload get many more notes (1 in 5 new packages in the check above); most of them stay notes because no risky behavior is found.
 
