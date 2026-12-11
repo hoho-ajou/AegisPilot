@@ -1,6 +1,6 @@
 # ML model
 
-AegisPilot works without it. The ML model adds a learned score for PyPI packages, next to the rules: it looks at how a release was published and at what its code does when it is installed or imported, and it scores how much the release looks like known malicious packages.
+AegisPilot works without it. The ML model adds a learned score for PyPI packages, next to the rules (npm packages have their own model: [ml-npm.md](ml-npm.md)): it looks at how a release was published and at what its code does when it is installed or imported, and it scores how much the release looks like known malicious packages.
 
 It is on by default. Version 2 runs with the Python standard library only (no scikit-learn, numpy or other packages), so nothing is installed for it: the guard downloads two model files (about 9 MB) on its first PyPI check, checks their SHA-256 and uses them from then on. It runs wherever the guard runs (Linux, macOS, WSL, Windows).
 

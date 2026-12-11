@@ -39,7 +39,7 @@ Each message starts with `[AegisPilot ...]` and ends with its decision id (for e
 
 ## Modes: user and auto
 
-The default is `user` mode: you decide on every REVIEW and BLOCK. `auto` mode is for runs where nobody is watching, and you turn it on yourself.
+The default is `user` mode: you decide on every REVIEW, and a BLOCK is refused. `auto` mode is for runs where nobody is watching, and you turn it on yourself.
 
 | | `user` (default) | `auto` |
 | --- | --- | --- |

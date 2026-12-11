@@ -11,9 +11,9 @@ claude plugin marketplace add hoho-ajou/AegisPilot
 claude plugin install aegis-pilot@hoho-ajou
 ```
 
-Start a new Claude Code session after installing. Requires Python 3.11 or later as `python3`. Nothing else is installed: AegisPilot uses the Python standard library and bundles one small library ([packaging](guard/_vendor/README.md)). Other install methods (manual, Codex, system-wide) are in [docs/install.md](docs/install.md).
+Start a new Claude Code session after installing. Requires Python 3.11 or later as `python3`. No Python packages are installed: AegisPilot uses the Python standard library and bundles one small library ([packaging](guard/_vendor/README.md)). On its first check it downloads its compiled part for your system (about 8 MB, hash-checked; see [docs/install.md](docs/install.md#the-compiled-module)). Other install methods (manual, Codex, system-wide) are in [docs/install.md](docs/install.md).
 
-An ML model adds a learned score for PyPI packages. The guard downloads it (two hash-checked files, about 9 MB) on its first PyPI check; `AEGIS_ML=0` turns it off. See [docs/ml.md](docs/ml.md).
+ML models add a learned score for PyPI and npm packages. The guard downloads them on first use (PyPI: two files, about 9 MB, on the first PyPI check; npm: one file, about 6 MB, on the first npm check), checks their SHA-256, and uses them next to the rules: a model can raise a REVIEW, never a BLOCK. `AEGIS_ML=0` turns them off. See [docs/ml.md](docs/ml.md) and [docs/ml-npm.md](docs/ml-npm.md).
 
 ## Feedback
 
@@ -71,6 +71,8 @@ AegisPilot runs in **user mode** by default: every REVIEW is decided by you, and
 | --- | --- |
 | `guard/` | The plugin: hooks, decision engine, rules. This folder is what gets installed. |
 | `docs/` | User documentation |
+| `native/` | Rust source of the compiled part (`aegis_native`); released builds are downloaded, not shipped |
+| `training/` | How the npm ML model is trained |
 | `tests/` | Tests. Run with `python3 scripts/run_tests.py` |
 | `benchmark/` | Measurement scripts and results against public malware datasets and GuardDog |
 | `scripts/` | `run_tests.py`, and `build_dist.py` for builds and release tags |
