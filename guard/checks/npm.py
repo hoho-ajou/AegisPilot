@@ -187,7 +187,9 @@ def script_deps(ctx, out: Outcome) -> dict | None:
                 found = found[:cfg["max_scans"]]
         scanned = 0
         if found:                          # processes, like PyPI's dependencies (scan_parallel)
-            results = scan_parallel.scan_packages([(d["name"], d["version"], "npm") for d in found], budget=scan_seconds())
+            # each also compared with its previous release in the same worker (vdiff_run, npm_version_diff)
+            results = scan_parallel.scan_packages([(d["name"], d["version"], "npm") for d in found], budget=scan_seconds(),
+                                                  diff={(d["name"], d["version"]) for d in found})
             for d, result in zip(found, results):
                 timed_out = str(result.features.fetch_error or "").startswith("scan timed out")
                 if not every and not result.features.fetch_ok and result.verdict != "BLOCK" and not timed_out:
@@ -201,7 +203,10 @@ def script_deps(ctx, out: Outcome) -> dict | None:
                     rec["install_script_dependency"] = True
                 elif d.get("recent"):
                     rec["recent_dependency"] = True
-                post_rules_into(rec, result, d["version"], osv_ok, None, None)
+                post_rules_into(rec, result, d["version"], osv_ok, getattr(result, "vdiff", None), None)
+                if rec.get("new_risky_code") and (rec.get("advice") or {}).get("pin_version"):
+                    rec["advice"]["pin_ecosystem"] = "npm"
+                    rec["advice"]["pin_dependency"] = True      # not in the command: added to it
                 out.add(rec, ctx.policy(rec, d["name"], d["version"], rec.get("verdict") or result.verdict), dependency=True)
         info = {"with_install_script": with_script, "recent": len(recent), "scanned": scanned, "from": "package-lock.json" if from_lock is not None else "registry",
                 "notes": [clean(n, 160) for n in dict.fromkeys(notes)]}

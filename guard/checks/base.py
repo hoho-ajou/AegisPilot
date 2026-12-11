@@ -158,6 +158,23 @@ def _hours_text(h) -> str:
     return "less than an hour" if h < 1 else f"{int(h)} hour{'s' if int(h) != 1 else ''}"
 
 
+def risky_code_into(rec: dict, fired: dict) -> None:
+    """Evidence, headline and advice of post rule new_risky_code (a named package or a dependency)."""
+    first = fired["signals"][0]
+    where = f"{first['file']} ({first['detail']})"
+    since = fired.get("since")
+    rec["evidence"] = [{"rule": "new_risky_code", "label": "risky code new in this version",
+                        "location": clean(where, 120),
+                        "snippet": clean(f"not in the previous version {fired['previous']}" if not since else
+                                         f"present since {since['version']} ({since['days']} days ago)", 80),
+                        "count": len(fired["signals"])}] + [e for e in rec["evidence"] if e.get("rule") != "score"]
+    rec["headline"] = "risky code new in this version"
+    if fired.get("safe_version"):
+        rec.setdefault("advice", {})["pin_version"] = clean(str(fired["safe_version"]), 40)
+    rec["new_risky_code"] = {"previous": fired["previous"], "since": since, "safe_version": fired.get("safe_version"),
+                             "signals": [{k: clean(str(h[k]), 120) for k in ("kind", "file", "detail")} for h in fired["signals"][:5]]}
+
+
 def post_rules_into(rec: dict, result, version, osv_ok: bool, vdiff, late) -> None:
     """The rules applied after the scan (post_rules.py, only ever ALLOW -> REVIEW) and their evidence in the record."""
     try:                                       # rules applied after the scan (post_rules.py): only ever ALLOW -> REVIEW
@@ -183,19 +200,7 @@ def post_rules_into(rec: dict, result, version, osv_ok: bool, vdiff, late) -> No
                 rec["evidence"] = [{"rule": "typosquat", "label": "possible typosquatting", "location": f"name similar to '{fired['of']}'",
                                     "snippet": "", "count": 1}] + rec["evidence"]
         if fired["rule"] == "new_risky_code":
-            first = fired["signals"][0]
-            where = f"{first['file']} ({first['detail']})"
-            since = fired.get("since")
-            rec["evidence"] = [{"rule": "new_risky_code", "label": "risky code new in this version",
-                                "location": clean(where, 120),
-                                "snippet": clean(f"not in the previous version {fired['previous']}" if not since else
-                                                 f"present since {since['version']} ({since['days']} days ago)", 80),
-                                "count": len(fired["signals"])}] + [e for e in rec["evidence"] if e.get("rule") != "score"]
-            rec["headline"] = "risky code new in this version"
-            if fired.get("safe_version"):
-                rec.setdefault("advice", {})["pin_version"] = clean(str(fired["safe_version"]), 40)
-            rec["new_risky_code"] = {"previous": fired["previous"], "since": since, "safe_version": fired.get("safe_version"),
-                                     "signals": [{k: clean(str(h[k]), 120) for k in ("kind", "file", "detail")} for h in fired["signals"][:5]]}
+            risky_code_into(rec, fired)
         if fired["rule"] == "late_file":
             rec["evidence"] = [{"rule": "late_file", "label": "file recently added to an old version",
                                 "location": clean(fired["file"], 120),

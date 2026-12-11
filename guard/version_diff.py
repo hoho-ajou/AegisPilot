@@ -10,7 +10,7 @@ in the release showed the payload in 24, 12 of them missed by the single-version
 Only signals that ordinary releases almost never add are used (378 updates of 63 popular packages: see the log):
   import_time      a dangerous call that runs when the module is imported (module level, also inside a top-level
                    if/try/with/for; not inside a function) and was not there before: subprocess/os.system/socket/
-                   urlopen/requests/ctypes/marshal/exec/eval of a non-constant ...
+                   urlopen/requests/ctypes loading or calling a library/marshal/exec/eval of a non-constant ...
   binary_py        a .py file that is really a binary (num2words 0.5.15 shipped a Windows executable as _build.py)
   new_pth          a new .pth file with an import line (runs at every interpreter start: elementary-data, gpsea, ...)
   encoded_payload  a long encoded string added together with code that decodes, writes or runs something

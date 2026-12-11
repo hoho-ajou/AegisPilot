@@ -54,14 +54,20 @@
     "skip_paths": "(^|/)(tests?|testing|docs?|examples?|benchmarks?)/|(^|/)test_[^/]*\\.py$|_test\\.py$",
     "prerelease": "(a|b|rc|dev|alpha|beta)\\d*",
     "import_time": {
-      "about": "Dangerous calls that run when the module is imported (outside functions). builtins.* calls are skipped when the first argument is a constant string.",
+      "about": "Dangerous calls that run when the module is imported (outside functions). builtins.* calls, and ctypes loading a library, are skipped when the first argument is a constant string (exec of a fixed import line; loading a system library by name). ctypes counts only loading a library or calling into one or into memory: its type declarations (POINTER, c_void_p, Structure) run nothing (filelock 4.4.1 declares Windows API types at import: as a dependency of many commands it held 12 of 389 ordinary installs, measured 2026-12-10).",
       "danger_prefixes": [
         "subprocess.", "os.system", "os.popen", "os.exec", "os.spawn", "os.fork", "os.startfile", "pty.spawn",
         "socket.", "urllib.request.urlopen", "urllib.request.urlretrieve", "requests.get", "requests.post",
-        "httpx.get", "httpx.post", "ctypes.", "marshal.loads", "builtins.exec", "builtins.eval",
+        "httpx.get", "httpx.post",
+        "ctypes.CDLL", "ctypes.WinDLL", "ctypes.OleDLL", "ctypes.PyDLL",
+        "ctypes.cdll.LoadLibrary", "ctypes.windll.LoadLibrary", "ctypes.oledll.LoadLibrary", "ctypes.pydll.LoadLibrary",
+        "ctypes.cdll.", "ctypes.windll.", "ctypes.oledll.", "ctypes.pydll.", "ctypes.pythonapi.",
+        "ctypes.memmove", "ctypes.memset", "ctypes.string_at", "ctypes.wstring_at",
+        "marshal.loads", "builtins.exec", "builtins.eval",
         "builtins.compile", "webbrowser.open"
       ],
-      "constant_arg_ok_prefixes": ["builtins."],
+      "constant_arg_ok_prefixes": ["builtins.", "ctypes.CDLL", "ctypes.WinDLL", "ctypes.OleDLL", "ctypes.PyDLL",
+                                   "ctypes.cdll.LoadLibrary", "ctypes.windll.LoadLibrary", "ctypes.oledll.LoadLibrary", "ctypes.pydll.LoadLibrary"],
       "builtin_names": {"exec": "builtins.exec", "eval": "builtins.eval", "compile": "builtins.compile"},
       "quick": "subprocess|system\\s*\\(|popen|spawn|fork|startfile|socket|urlopen|urlretrieve|requests|httpx|ctypes|marshal|exec|eval|compile|webbrowser|Popen",
       "quick_added_extra": "|\\brun\\s*\\(|\\bcall\\s*\\(|check_output|getoutput"

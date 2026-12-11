@@ -47,7 +47,7 @@ def default_workers() -> int:
     return max(MIN_WORKERS, min(MAX_WORKERS, usable_cpus() - 1))
 
 
-def _scan_one(item, project_dir=None):
+def _scan_one(item, project_dir=None, diff=False):
     """One package in a worker process. With the command's project folder it reads and adds to the same verdict cache
     as the parent (verdict_cache merges what parallel writers add)."""
     import scan_engine
@@ -64,7 +64,7 @@ def _scan_one(item, project_dir=None):
         except Exception:
             cache = None
     try:
-        return scan_engine.scan_item(item)
+        return scan_engine.scan_item_diff(item) if diff else scan_engine.scan_item(item)
     except Exception as e:                        # a crash is a finding, not a pass (same as the thread path)
         f = scan_engine.ScanFeatures(name=name, version=version, fetch_error=f"scan error: {e}", ecosystem=(eco or ["pypi"])[0])
         return scan_engine.Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"scan error: {e}"], f)
@@ -83,14 +83,15 @@ def _use_processes(items) -> bool:
     return len(items) >= PROCESS_MIN_PACKAGES and os.environ.get("AEGIS_SCAN_PROCESSES", "1") != "0"
 
 
-def scan_packages(items, budget: float | None = None, workers: int | None = None):
+def scan_packages(items, budget: float | None = None, workers: int | None = None, diff=None):
+    """diff: the items (name, version) also compared with their previous release in the same worker (vdiff_run), or None."""
     import scan_engine
     budget = scan_engine.SCAN_BUDGET_SECONDS if budget is None else budget
     workers = default_workers() if workers is None else workers
     if getattr(scan_engine.scan_packages, "__module__", "scan_engine") != "scan_engine":
         return scan_engine.scan_packages(items, budget=budget)      # a replaced scan_packages (tests, patches) is used as is
     if not _use_processes(items) or _replaced_scanner(scan_engine):
-        return scan_engine.scan_packages(items, budget=budget, workers=workers)
+        return scan_engine.scan_packages(items, budget=budget, workers=workers, diff=diff)
     try:
         import multiprocessing as mp
         from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
@@ -98,7 +99,7 @@ def scan_packages(items, budget: float | None = None, workers: int | None = None
         ctx.set_forkserver_preload(["scan_engine", "scan_parallel"])
         ex = ProcessPoolExecutor(max(1, min(workers, len(items))), mp_context=ctx)
     except Exception:
-        return scan_engine.scan_packages(items, budget=budget, workers=workers)
+        return scan_engine.scan_packages(items, budget=budget, workers=workers, diff=diff)
     started = time.monotonic()
     futures = []
     try:
@@ -117,7 +118,7 @@ def scan_packages(items, budget: float | None = None, workers: int | None = None
                 project_dir = verdict_cache.current_dir()
             except Exception:
                 pass
-            futures = [ex.submit(_scan_one, item, project_dir) for item in items]
+            futures = [ex.submit(_scan_one, item, project_dir, bool(diff) and tuple(item[:2]) in diff) for item in items]
         finally:
             if main_file is not None:
                 main.__file__ = main_file
