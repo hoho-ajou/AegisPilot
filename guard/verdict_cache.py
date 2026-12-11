@@ -56,17 +56,38 @@ def fingerprint() -> str:
     except Exception:
         parts.append("rules?")
     guard = Path(__file__).resolve().parent
-    for rel in ("ml/models.json", "scan_engine.py", "behavior/__init__.py"):
+    for rel in ("ml/models.json",):
         try:
             parts.append(hashlib.sha256((guard / rel).read_bytes()).hexdigest()[:16])
         except OSError:
             parts.append(rel + "?")
+    parts.append(code_version(guard))
     try:
         import ml_bridge
         parts.append("ml-on" if ml_bridge.ml_enabled() else "ml-off")
     except Exception:
         parts.append("ml?")
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:20]
+
+
+def code_version(guard: Path) -> str:
+    """The guard's analysis code: every module that reads, unpacks or judges a package (a fix in any of them must not
+    leave old verdicts in use), and the compiled module by size and time (it is rebuilt, not edited)."""
+    import hashlib
+    h = hashlib.sha256()
+    for pattern in ("*.py", "behavior/*.py", "checks/*.py", "sources/*.py", "profile/*.py"):
+        for f in sorted(guard.glob(pattern)):
+            try:
+                h.update(str(f.relative_to(guard)).encode() + b"\0" + f.read_bytes())
+            except OSError:
+                h.update(str(f.relative_to(guard)).encode() + b"?")
+    for f in sorted(guard.glob("aegis_native*")):
+        try:
+            st = f.stat()
+            h.update(f"{f.name}:{st.st_size}:{st.st_mtime_ns}".encode())
+        except OSError:
+            h.update(f.name.encode() + b"?")
+    return h.hexdigest()[:16]
 
 
 def user_base() -> Path:
@@ -205,6 +226,9 @@ def put(k: str | None, verdict) -> None:
     f = getattr(verdict, "features", None)
     if f is None or getattr(f, "fetch_error", None) or getattr(f, "command_stopped", False):
         return
+    ml = getattr(f, "ml", None)
+    if isinstance(ml, dict) and not ml.get("ok") and not (ml.get("disabled") or ml.get("not_installed") or ml.get("skipped")):
+        return                                         # the model was wanted but gave no result (timeout, busy): not kept
     try:
         v = dataclasses.asdict(verdict)
         json.dumps(v)                                  # only what JSON can hold
@@ -224,7 +248,9 @@ def held_key(rec: dict) -> str | None:
     name, version = str(rec.get("package") or ""), str(rec.get("version") or "")
     if not name or not version:
         return None
-    return f"{rec.get('ecosystem') or 'pypi'}:{re.sub(r'[-_.]+', '-', name).lower()}=={version}"
+    eco = rec.get("ecosystem") or "pypi"
+    # PyPI names are compared normalized (PEP 503); npm's `foo.bar`, `foo_bar` and `foo-bar` are different packages
+    return f"{eco}:{re.sub(r'[-_.]+', '-', name).lower() if eco == 'pypi' else name}=={version}"
 
 
 def held_before(keys: list) -> bool:

@@ -22,11 +22,15 @@ const HARD_KW: &[&str] = &["False", "None", "True", "and", "as", "assert", "asyn
     "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is",
     "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"];
 const MAX_DEPTH: u32 = 200;
+/// Links of left-nested chains (`a+a+...`, `a.b.c...`, `f()()...`, `elif` ...) along one path of the tree. Each link is one
+/// level of the tree the walkers recurse over; past this the file is declined (Python reads it, with its own recursion
+/// limit) instead of a tree deep enough to overflow the stack.
+const MAX_CHAIN: u32 = 3000;
 
 /// Parse a whole file.
 pub fn parse_module(src: &str) -> R<Vec<Stmt>> {
     let lx = lex(src, 0, src.len(), false)?;
-    let mut p = Parser { src, t: lx.toks, norm: lx.norm, i: 0, prev_e: 0, depth: 0 };
+    let mut p = Parser { src, t: lx.toks, norm: lx.norm, i: 0, prev_e: 0, depth: 0, chain: 0 };
     let mut body = Vec::new();
     while p.tok().k != K::End {
         if p.tok().k == K::Newline { p.bump(); continue; }
@@ -43,6 +47,7 @@ pub struct Parser<'a> {
     i: usize,
     prev_e: u32,
     depth: u32,
+    chain: u32,
 }
 
 fn bx(e: Expr) -> Box<Expr> { Box::new(e) }
@@ -84,6 +89,11 @@ impl<'a> Parser<'a> {
     fn mk(&self, k: E, s: u32) -> Expr { Expr { k, s, e: self.prev_e } }
     fn save(&self) -> (usize, u32) { (self.i, self.prev_e) }
     fn restore(&mut self, s: (usize, u32)) { self.i = s.0; self.prev_e = s.1; }
+    fn link(&mut self) -> R<()> {
+        self.chain += 1;
+        if self.chain > MAX_CHAIN { return self.err("chain too long for the compiled parser"); }
+        Ok(())
+    }
     fn enter(&mut self) -> R<()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH { return self.err("too many nested parentheses or blocks"); }
@@ -476,6 +486,14 @@ impl<'a> Parser<'a> {
     }
 
     fn if_stmt(&mut self) -> R<Stmt> {
+        let base = self.chain;
+        let r = self.if_stmt_();
+        self.chain = base;
+        r
+    }
+
+    fn if_stmt_(&mut self) -> R<Stmt> {
+        self.link()?;
         let s = self.bump().s; // if / elif
         let test = self.named_expression()?;
         self.expect_op(":")?;
@@ -958,6 +976,13 @@ impl<'a> Parser<'a> {
     }
 
     fn binary(&mut self, level: u8) -> R<Expr> {
+        let base = self.chain;
+        let r = self.binary_(level);
+        self.chain = base;
+        r
+    }
+
+    fn binary_(&mut self, level: u8) -> R<Expr> {
         let s = self.tok().s;
         let mut l = if level == 5 { self.factor()? } else { self.binary(level + 1)? };
         loop {
@@ -970,6 +995,7 @@ impl<'a> Parser<'a> {
                 (5, "@") => Op::MatMult, _ => break,
             };
             self.bump();
+            self.link()?;
             let r = if level == 5 { self.factor()? } else { self.binary(level + 1)? };
             l = self.mk(E::BinOp(bx(l), op, bx(r)), s);
         }
@@ -1008,9 +1034,17 @@ impl<'a> Parser<'a> {
     }
 
     fn primary(&mut self) -> R<Expr> {
+        let base = self.chain;
+        let r = self.primary_();
+        self.chain = base;
+        r
+    }
+
+    fn primary_(&mut self) -> R<Expr> {
         let s = self.tok().s;
         let mut e = self.atom()?;
         loop {
+            if self.is_op(".") || self.is_op("(") || self.is_op("[") { self.link()?; }
             if self.eat_op(".") {
                 let (n, _) = self.name()?;
                 e = self.mk(E::Attribute(bx(e), n, Ctx::Load), s);
@@ -1394,7 +1428,7 @@ impl<'a> Parser<'a> {
     /// the expression of an f-string's replacement field, src[s..e]
     fn sub_expr(&mut self, s: u32, e: u32) -> R<Expr> {
         let lx = lex(self.src, s as usize, e as usize, true)?;
-        let mut p = Parser { src: self.src, t: lx.toks, norm: lx.norm, i: 0, prev_e: s, depth: self.depth + 1 };
+        let mut p = Parser { src: self.src, t: lx.toks, norm: lx.norm, i: 0, prev_e: s, depth: self.depth + 1, chain: self.chain };
         if p.tok().k == K::End { return Err(PErr { pos: s, msg: "f-string: valid expression required before '}'".into() }); }
         let x = if p.is_kw("yield") { p.yield_expr()? } else { p.star_expressions()? };
         if p.tok().k != K::End { return p.err("f-string: expecting '}'"); }

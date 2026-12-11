@@ -195,6 +195,10 @@ def _run(cmd: list, stop=None) -> dict:
                 return {"ok": False, "error": f"exceeded {timeout()}s"}
         except Exception as e:
             p.kill()
+            try:
+                p.wait(timeout=5)                      # reaped, not left as a zombie
+            except Exception:                          # noqa: BLE001
+                pass
             return {"ok": False, "error": f"run failed: {type(e).__name__}: {e}"}
     return _parse(out, err)
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import io
 import os
+import posixpath
 import re
 import tarfile
 import zipfile
@@ -343,65 +344,108 @@ class _BoundedGzip(io.RawIOBase):
         return n
 
 
+def _place_link(m, written: dict, members: set, place, skipped: list, suffixes: tuple) -> None:
+    """A hard or symbolic link member: placed as a copy of the member it names, when that one was written. A link to
+    no file of the archive (dangling, or to a folder) runs nothing and is left out."""
+    if m.issym():
+        if m.linkname.startswith(("/", "\\")):
+            return                                         # pip refuses a link out of the archive: nothing installs
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(m.name), m.linkname))
+    else:
+        target = m.linkname
+    tgt, _why = clean_member_name(target)
+    src = written.get(tgt.as_posix()) if tgt is not None else None
+    if src is None:
+        if posixpath.normpath(target) in members and member_policy(m.name, 0, suffixes) is not None:
+            skipped.append((m.name[:120], "link to a file that was not unpacked"))
+        return
+    try:
+        size = src.stat().st_size
+    except OSError:
+        return
+    place(m.name, size, lambda: open(src, "rb"))
+
+
 def extract_targz(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTED_SUFFIXES,
                   aside: Path | None = None) -> list[Path]:
     """Extract the wanted members of a .tar.gz, streaming, with the stream limits of _BoundedGzip (suffixes, aside: see
     extract_zip)."""
     out: list[Path] = []
     checked: dict = {}
+    written: dict[str, Path] = {}                  # member path -> where its bytes were written (root or aside)
+    links: list = []
+    members: set[str] = set()                      # names of the regular members, as written in the archive
     total = count = 0
     side = _Aside(aside)
     heads = _Heads(root)
-    try:
-        tf = tarfile.open(fileobj=io.BufferedReader(_BoundedGzip(raw), _CHUNK), mode="r|")
-        for m in tf:
-            count += 1
-            if count > MAX_MEMBERS:
-                raise ArchiveLimitError(f"archive limit exceeded: more than {MAX_MEMBERS} files")
-            if not m.isreg():
-                continue                                   # dirs are created on demand; links/devices are never created
-            policy = member_policy(m.name, m.size, suffixes)
-            rel, why = clean_member_name(m.name)
-            if policy is None and aside is None:
-                if rel is not None:
-                    heads.add(rel, m.size, lambda m=m: tf.extractfile(m).read(HEAD_BYTES))
-                continue
-            if rel is None:
-                if policy is not None:
-                    skipped.append((m.name[:120], why))
-                continue
-            if policy is None:
-                if side.wants(rel, m.size):
-                    policy = "aside"
-                else:
-                    heads.add(rel, m.size, lambda m=m: tf.extractfile(m).read(HEAD_BYTES))
-                    continue
+
+    def place(name: str, size: int, opener) -> None:
+        nonlocal total
+        policy = member_policy(name, size, suffixes)
+        rel, why = clean_member_name(name)
+        if policy is None and aside is None:
+            if rel is not None:
+                heads.add(rel, size, lambda: opener().read(HEAD_BYTES))
+            return
+        if rel is None:
+            if policy is not None:
+                skipped.append((name[:120], why))
+            return
+        if policy is None:
+            if side.wants(rel, size):
+                policy = "aside"
+            else:
+                heads.add(rel, size, lambda: opener().read(HEAD_BYTES))
+                return
+        if policy == "marker":
+            heads.add(rel, size, lambda: opener().read(HEAD_BYTES))
+        target = _target(aside if policy == "aside" else root, rel, checked)
+        if target is None:
+            skipped.append((name[:120], "resolves outside the extraction dir"))
+            return
+        try:
             if policy == "marker":
-                heads.add(rel, m.size, lambda m=m: tf.extractfile(m).read(HEAD_BYTES))
-            target = _target(aside if policy == "aside" else root, rel, checked)
-            if target is None:
-                skipped.append((m.name[:120], "resolves outside the extraction dir")); continue
-            try:
-                if policy == "marker":
-                    target.touch()
-                else:
-                    check_member(m.name, m.size, None)
-                    total += m.size
-                    if total > MAX_TOTAL_BYTES:
-                        raise ArchiveLimitError(f"archive limit exceeded: extracted files total more than {MAX_TOTAL_BYTES >> 20}MB")
-                    src = tf.extractfile(m)
+                target.touch()
+            else:
+                check_member(name, size, None)
+                total += size
+                if total > MAX_TOTAL_BYTES:
+                    raise ArchiveLimitError(f"archive limit exceeded: extracted files total more than {MAX_TOTAL_BYTES >> 20}MB")
+                src = opener()
+                try:
                     with open(target, "wb") as dst:
                         while True:
                             chunk = src.read(_CHUNK)
                             if not chunk:
                                 break
                             dst.write(chunk)
-                if policy != "aside":
-                    out.append(target)
-            except OSError as e:
-                skipped.append((m.name[:120], f"unwritable: {type(e).__name__}"))
+                finally:
+                    src.close()
+                written[rel.as_posix()] = target
+            if policy != "aside":
+                out.append(target)
+        except OSError as e:
+            skipped.append((name[:120], f"unwritable: {type(e).__name__}"))
+
+    try:
+        tf = tarfile.open(fileobj=io.BufferedReader(_BoundedGzip(raw), _CHUNK), mode="r|")
+        for m in tf:
+            count += 1
+            if count > MAX_MEMBERS:
+                raise ArchiveLimitError(f"archive limit exceeded: more than {MAX_MEMBERS} files")
+            if m.islnk() or m.issym():
+                links.append(m)                            # placed after the stream, from the file it names
+                continue
+            if not m.isreg():
+                continue                                   # dirs are created on demand; devices are never created
+            members.add(posixpath.normpath(m.name))
+            place(m.name, m.size, lambda m=m: tf.extractfile(m))
     except tarfile.TarError as e:
         raise ValueError(f"could not read tar: {e}") from e
+    # pip unpacks a link inside the archive as the file it names (a hardlink `setup.py` -> `notes.dat` gives a setup.py
+    # with the payload): the link is placed here as a copy of that file, never as a link
+    for m in links:
+        _place_link(m, written, members, place, skipped, suffixes)
     side.close()
     heads.close()
     return out

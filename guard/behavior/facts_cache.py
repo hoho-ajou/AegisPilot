@@ -60,6 +60,12 @@ def _analyzer_hash() -> str:
         h = hashlib.sha256()
         for f in sorted(Path(__file__).parent.glob("*.py")):
             h.update(f.name.encode() + b"\0" + f.read_bytes())
+        for f in sorted(Path(__file__).parent.parent.glob("aegis_native*")):     # the compiled walks run here too
+            try:
+                st = f.stat()
+                h.update(f"{f.name}:{st.st_size}:{st.st_mtime_ns}".encode())
+            except OSError:
+                pass
         _code_hash = h.hexdigest()[:16]
     return _code_hash
 

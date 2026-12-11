@@ -382,3 +382,34 @@ with tempfile.TemporaryDirectory() as d:
 p = parse_install_command("npm install http://example.com/foo.tgz", "/tmp")
 assert p.unscanned and all(u.get("ecosystem") == "npm" for u in p.unscanned), p.unscanned
 print("local folders and npm unscanned items: ok")
+
+# shapes that read as no install at all (2026-12-07 review): an apostrophe in a comment or heredoc text, options before
+# the subcommand, wrappers, backticks, line continuation, attached option values in requirements files
+check("pip install evil # don't", [("evil", None)])
+check("cat > NOTES.md <<'EOF'\nDon't forget\nEOF\npip install evil", [("evil", None)])
+check("pip -q install evil", [("evil", None)])
+check("pip --no-cache-dir install evil", [("evil", None)])
+check("python3 -m pip -q install evil", [("evil", None)])
+check("uv --quiet pip install evil", [("evil", None)])
+check("pip --use-feature truststore install evil", [("evil", None)])
+check("doas pip install evil", [("evil", None)])
+check("setsid pip install evil", [("evil", None)])
+check("flock /tmp/l pip install evil", [("evil", None)])
+check("su -c 'pip install evil'", [("evil", None)])
+check("sudo -iu root pip install evil", [("evil", None)])
+check("echo `pip install evil`", [("evil", None)])
+check("pip " + chr(92) + "\ninstall evil", [("evil", None)])       # backslash-newline: one line to the shell
+check("echo hi # it's fine", [])
+check("git commit -m \"don't\" && pip install ok", [("ok", None)])
+p = parse_install_command("npm --silent install evil", "/tmp")
+assert p.ecosystem_packages == [("npm", "evil", None)], p.ecosystem_packages
+# the index host is compared exactly: a look-alike host or a path naming pypi.org is another index
+check("pip install -i https://pypi.org.evil.example/simple requests", [("requests", None)], ["custom_index"])
+check("pip install -i https://evil.example/pypi.org/simple requests", [("requests", None)], ["custom_index"])
+check("pip install -i https://pypi.org/simple requests", [("requests", None)])
+check("uv add --index pypi=https://pypi.org/simple requests", [("requests", None)])
+with tempfile.TemporaryDirectory() as d:
+    (Path(d) / "r.txt").write_text("-rmore.txt\n-ihttps://evil.example/simple\nfoo\n")
+    (Path(d) / "more.txt").write_text("nestedpkg\n")
+    check("pip install -r r.txt", [("nestedpkg", None), ("foo", None)], ["custom_index"], cwd=d)
+print("review 2026-12-07 shapes: ok")

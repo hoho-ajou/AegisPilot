@@ -311,6 +311,16 @@ def _scope_registry_flags(rest: list[str], registries: _Registries) -> list[str]
     return out
 
 
+def _subcommand_first(rest: list[str]) -> list[str]:
+    """Options written before the subcommand moved after it; unchanged when there is no subcommand (bare `yarn --x`)."""
+    i = 0
+    while i < len(rest) and rest[i].startswith("-") and rest[i] not in ("-", "--"):
+        i += 2 if rest[i] in _VALUE_FLAGS else 1
+    if i == 0 or i >= len(rest) or rest[i] == "--":
+        return rest
+    return [rest[i]] + rest[:i] + rest[i + 1:]
+
+
 def handle(toks: list[str], parsed, cwd: Path | None, home: Path | None = None, env: dict | None = None,
            session_env: dict | None = None) -> bool:
     """True if `toks` is an npm-family install (parsed is filled in), False otherwise. env: variables the command sets
@@ -330,6 +340,8 @@ def handle(toks: list[str], parsed, cwd: Path | None, home: Path | None = None, 
         registries.set("", reg, "command")
     for cfg in _flag_value(rest, _CONFIG_FILE_FLAGS):
         parsed.add_unscanned("custom_index", f"npm config file {cfg}"[:160], "another npm config file can change where packages come from")
+    if head not in _RUNNERS:
+        rest = _subcommand_first(rest)               # `npm --silent install x` is `npm install --silent x`
     if head in _RUNNERS or (rest and rest[0] in _RUN_SUBS.get(tool, ())):
         args = rest if head in _RUNNERS else rest[1:]
         pkgs = _flag_value(args, _PACKAGE_FLAGS)

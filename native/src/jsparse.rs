@@ -165,7 +165,13 @@ struct Pp<'a, 'py> {
     m: HashMap<usize, usize>,
     rd: usize,
     c: &'a Ctx<'py>,
+    chain: usize,
 }
+
+/// Links of left-nested chains (`a+a+...`, `a.b.c...`, `f()()...`) along one path of the tree. The loop that reads a chain
+/// does not recurse, but each link is one level of the tree the walkers recurse over: past this the file is given back
+/// (Er::Bail) instead of a tree deep enough to overflow the stack (a 20 KB file crashed a 2 MB thread).
+const MAX_CHAIN: usize = 2500;
 
 macro_rules! enter {
     ($s:ident) => {
@@ -191,7 +197,7 @@ impl<'a, 'py> Pp<'a, 'py> {
                 if oi == ci { m.insert(o, k); } else { stack.clear(); }
             }
         }
-        Pp { toks, i: 0, no_in: false, depth: 0, m, rd, c }
+        Pp { toks, i: 0, no_in: false, depth: 0, m, rd, c, chain: 0 }
     }
     fn cx(&self) -> &'a Ctx<'py> { self.c }
     fn tok(&self) -> R<&'a PT> { self.toks.get(self.i).ok_or(Er::Index) }
@@ -873,6 +879,19 @@ impl<'a, 'py> Pp<'a, 'py> {
     }
 
     fn binary(&mut self, min_prec: i64) -> R<P> {
+        let base = self.chain;
+        let r = self.binary_(min_prec);
+        self.chain = base;
+        r
+    }
+
+    fn link(&mut self) -> R<()> {
+        self.chain += 1;
+        if self.chain > MAX_CHAIN { return Err(Er::Bail); }
+        Ok(())
+    }
+
+    fn binary_(&mut self, min_prec: i64) -> R<P> {
         enter!(self);
         let mut left = self.unary()?;
         loop {
@@ -885,6 +904,7 @@ impl<'a, 'py> Pp<'a, 'py> {
             if o == "in" && self.no_in { break; }
             let p = match binary_prec(o) { Some(p) if p >= min_prec => p, _ => break };
             self.i += 1;
+            self.link()?;
             let right = self.binary(if o == "**" { p } else { p + 1 })?;
             left = if o == "&&" || o == "||" || o == "??" {
                 rc(N::Logic(t.pos, op(o), left, right))?
@@ -948,6 +968,13 @@ impl<'a, 'py> Pp<'a, 'py> {
     }
 
     fn lhs(&mut self, no_call: bool) -> R<P> {
+        let base = self.chain;
+        let r = self.lhs_(no_call);
+        self.chain = base;
+        r
+    }
+
+    fn lhs_(&mut self, no_call: bool) -> R<P> {
         enter!(self);
         let c = self.cx();
         let t = self.tok()?;
@@ -966,6 +993,7 @@ impl<'a, 'py> Pp<'a, 'py> {
             e = self.primary()?;
         }
         loop {
+            self.link()?;
             let t = self.tok()?;
             let v = Self::sv(t).unwrap_or("\u{0}");
             if t.t == "punc" && (v == "." || v == "?.") {

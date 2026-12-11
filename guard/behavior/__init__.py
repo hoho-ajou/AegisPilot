@@ -257,7 +257,11 @@ class Context:
         from . import python
         self.impure = True                                  # Python code can import the package's other modules
         if isinstance(code, (bytes, bytearray)):
-            code = bytes(code).decode("utf-8", "replace")
+            # exec/compile of bytes reads a BOM and a `# coding:` line as a file does: `exec(b"# coding: utf-7\n...")`
+            # runs code that plain UTF-8 shows as a comment
+            code, codec = decode_python(bytes(code))
+            if codec:
+                self.emit("encoded_source", phase, file, line, f"code run from bytes declares the encoding {codec}")
         if not isinstance(code, str) or depth > self.limits["max_depth"]:
             return
         python.analyze_source(self, code, file, phase, depth=depth, line_base=line, env=env)

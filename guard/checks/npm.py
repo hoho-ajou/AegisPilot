@@ -196,9 +196,10 @@ def script_deps(ctx, out: Outcome) -> dict | None:
             wait(futures, timeout=NPM_SCRIPT_DEPS_SECONDS)
             ex.shutdown(wait=False, cancel_futures=True)
             for d, fut in zip(found, futures):
-                if not fut.done() or fut.exception() is not None or not fut.result().features.fetch_ok:
+                if not fut.done() or fut.exception() is not None or (not fut.result().features.fetch_ok
+                                                                       and fut.result().verdict != "BLOCK"):
                     notes.append(f"{d['name']}@{d['version']} not checked")
-                    continue
+                    continue                       # a BLOCK without the files (OSV lists it as malicious) is kept
                 result = dependency_ml_note_only(fut.result(), cfg["recent_days"])
                 scanned += 1
                 rec = package_record(d["name"], d["version"], result)

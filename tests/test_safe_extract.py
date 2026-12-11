@@ -195,5 +195,36 @@ class Verdict(unittest.TestCase):
         self.assertEqual(E.compute_verdict(E.ScanFeatures(name="p", version="1")).verdict, "ALLOW")
 
 
+class Links(unittest.TestCase):
+    """pip unpacks a link of an sdist as the file it names: the code that runs is read here too."""
+
+    def _tar(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            data = b"import os" + bytes([10])
+            ti = tarfile.TarInfo("p-1.0/notes.dat"); ti.size = len(data); tf.addfile(ti, io.BytesIO(data))
+            hl = tarfile.TarInfo("p-1.0/setup.py"); hl.type = tarfile.LNKTYPE; hl.linkname = "p-1.0/notes.dat"; tf.addfile(hl)
+            sl = tarfile.TarInfo("p-1.0/p/__init__.py"); sl.type = tarfile.SYMTYPE; sl.linkname = "../notes.dat"; tf.addfile(sl)
+            dg = tarfile.TarInfo("p-1.0/p/gone.py"); dg.type = tarfile.SYMTYPE; dg.linkname = "../missing.py"; tf.addfile(dg)
+        return buf.getvalue()
+
+    def test_links_are_copies_of_their_file(self):
+        with tempfile.TemporaryDirectory() as r, tempfile.TemporaryDirectory() as a:
+            skipped = []
+            out = SE.extract_targz(self._tar(), Path(r), skipped, aside=Path(a))
+            names = sorted(p.relative_to(r).as_posix() for p in out)
+            self.assertEqual(names, ["p-1.0/p/__init__.py", "p-1.0/setup.py"])
+            for p in out:
+                self.assertFalse(p.is_symlink())
+                self.assertEqual(p.read_bytes(), b"import os" + bytes([10]))
+            self.assertEqual(skipped, [])               # a dangling link runs nothing
+
+    def test_link_to_a_file_left_in_the_archive_is_reported(self):
+        with tempfile.TemporaryDirectory() as r:
+            skipped = []
+            SE.extract_targz(self._tar(), Path(r), skipped)
+            self.assertEqual(sorted(n for n, _ in skipped), ["p-1.0/p/__init__.py", "p-1.0/setup.py"])
+
+
 if __name__ == "__main__":
     unittest.main()

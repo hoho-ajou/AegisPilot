@@ -44,6 +44,11 @@ MAX_PACKAGES_PER_COMMAND = 200
 
 _PYPI_HOSTS = ("pypi.org", "files.pythonhosted.org")
 
+
+def _is_pypi(url: str) -> bool:
+    """The URL's host is PyPI itself (`https://pypi.org.example.net/...` and `https://example.net/pypi.org/` are not)."""
+    return index_config._is_pypi(url)
+
 # options of `pip install` that consume the next token as a value
 _VALUE_FLAGS = {
     "-r", "--requirement", "-c", "--constraint", "-e", "--editable", "-i", "--index-url",
@@ -145,13 +150,15 @@ def _segments(command: str, written: list | None = None) -> list[list[str]]:
     """Split a shell command into simple commands (&&, ||, ;, | ...), dropping redirections.
     written: if given, gets the targets of `>`/`>>` redirections."""
     command = re.sub(r"(?<=\s)\d+(?=[<>])", "", command)   # fd prefix of 2>&1, 2>/dev/null
+    command = command.replace("\\\n", "")                  # `pip \<newline> install x` is one line to the shell
     # a newline separates commands like `;` (a heredoc writing requirements.txt, then `pip install -r requirements.txt` on
     # the next line used to read as one `cat` command). Quoted newlines stay inside their token.
-    lex = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
+    lex = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n`")
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
-    tokens = ["\n" if set(tok) == {"\n"} else tok for tok in lex]
+    # `pip install x` in backticks runs like $(...): a backtick separates commands
+    tokens = ["\n" if set(tok) == {"\n"} else ";" if set(tok) == {"`"} else tok for tok in lex]
     segs: list[list[str]] = [[]]
     skip_next = False
     for tok in tokens:
@@ -175,6 +182,61 @@ def _segments(command: str, written: list | None = None) -> list[list[str]]:
     return [s for s in segs if s]
 
 
+def _strip_comments(command: str) -> str:
+    """The command without its shell comments: `#` at the start of a word, outside quotes, to the end of the line."""
+    out, i, n, quote = [], 0, len(command), ""
+    while i < n:
+        c = command[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < n:
+                out.append(command[i:i + 2])
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c == "\\" and i + 1 < n:
+            out.append(command[i:i + 2])
+            i += 2
+            continue
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
+            end = command.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+_TOLERANT_MAX_LINES = 2000
+_TOLERANT_SPAN = 20
+
+
+def _segments_tolerant(command: str, written: list, parsed: "Parsed") -> list[list[str]]:
+    """The commands of a command that cannot be read as a whole, line by line. Lines that cannot be read on their own or
+    with the lines after them (heredoc text with an apostrophe) are skipped."""
+    text = _strip_comments(command.replace("\\\n", ""))
+    try:
+        return _segments(text, written)            # only a comment was in the way
+    except ValueError:
+        pass
+    lines = text.split("\n")[:_TOLERANT_MAX_LINES]
+    segs: list[list[str]] = []
+    i = 0
+    while i < len(lines):
+        for j in range(i + 1, min(len(lines), i + _TOLERANT_SPAN) + 1):
+            try:
+                segs += _segments("\n".join(lines[i:j]), written)
+            except ValueError:
+                continue
+            i = j
+            break
+        else:
+            i += 1             # text the shell does not run either (heredoc text), or a quote the shell refuses too
+    return segs
+
+
 # commands that run the rest of the line as another command. `timeout 60 pip install ...` and `env pip install ...` would
 # otherwise pass unseen. value: options that take a value.
 _WRAPPERS = {
@@ -183,8 +245,9 @@ _WRAPPERS = {
     "ionice": {"-c", "-n", "-p", "-P", "-u"}, "stdbuf": {"-i", "-o", "-e"}, "chrt": set(), "taskset": set(),
     "timeout": {"-s", "--signal", "-k", "--kill-after"}, "xargs": {"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"},
     "corepack": set(),                   # `corepack pnpm add x` runs pnpm (`corepack enable` leaves no command)
+    "doas": {"-u", "-C"}, "setsid": set(), "flock": {"-w", "--timeout", "-E", "--conflict-exit-code"},
 }
-_NEEDS_OPERAND = {"timeout": 1, "chrt": 1, "taskset": 1}     # `timeout 60 cmd`: the duration comes before the command
+_NEEDS_OPERAND = {"timeout": 1, "chrt": 1, "taskset": 1, "flock": 1}    # `flock /tmp/lock cmd`: the lock file first     # `timeout 60 cmd`: the duration comes before the command
 # `uv run pip install x`, `poetry run pip install x`: the tool's environment runs pip
 _RUNNERS = {("uv", "run"), ("poetry", "run"), ("pdm", "run"), ("pipenv", "run"), ("hatch", "run"), ("rye", "run"),
             ("conda", "run"), ("mamba", "run"), ("micromamba", "run"), ("pixi", "run")}
@@ -204,7 +267,7 @@ def index_env_findings(assignments: dict, parsed: "Parsed", origin: str = "comma
             parsed.add_unscanned("find_links", f"{key}={value}", "find-links source set by an environment variable is not scanned")
         elif key in ("PIP_CONFIG_FILE", "UV_CONFIG_FILE", "PIP_PROXY"):
             parsed.add_unscanned("custom_index", f"{key}={value}", "a config file or proxy set by an environment variable can change where packages come from")
-        elif not any(h in value for h in _PYPI_HOSTS):
+        elif not _is_pypi(value):
             parsed.add_unscanned("custom_index", f"{key}={value}", "installs from a non-PyPI index set by an environment variable",
                                  url=value, origin=origin)
 
@@ -226,7 +289,9 @@ def _strip_wrappers(seg: list[str], env: dict | None = None) -> list[str]:
             toks.pop(0)
             while toks and toks[0].startswith("-") and toks[0] != "--":
                 opt = toks.pop(0)
-                if opt in _WRAPPERS[head] and toks:
+                # `-u root`, and a value option at the end of combined short options (`sudo -iu root`)
+                takes = opt in _WRAPPERS[head] or (not opt.startswith("--") and len(opt) > 2 and "-" + opt[-1] in _WRAPPERS[head])
+                if takes and toks:
                     toks.pop(0)
             if toks and toks[0] == "--":
                 toks.pop(0)
@@ -391,12 +456,15 @@ def _install_args(seg: list[str]) -> list[str] | None:
     # `pip download` / `pip wheel` fetch the same files and build their metadata, which runs setup.py of a source
     # distribution: code executes although nothing is "installed". In testing, an agent "checked" an invented
     # name with `pip download` before installing; that command must not pass the guard unseen.
+    lead: list[str] = []
+    if _PIP_NAME.match(first) or first == "uv":
+        lead, rest = _global_options(rest, _UV_GLOBAL_VALUES if first == "uv" else _PIP_GLOBAL_VALUES)
     if _PIP_NAME.match(first) and rest[:1] in (["install"], ["download"], ["wheel"]):
-        return rest[1:]
+        return lead + rest[1:]
     if first == "uv" and rest[:2] == ["pip", "install"]:
-        return rest[2:]
+        return lead + rest[2:]
     if first == "uv" and rest[:1] == ["add"]:
-        return rest[1:]
+        return lead + rest[1:]
     if first == "poetry" and rest[:1] == ["add"]:
         return rest[1:]
     if first in ("pipx", "pipenv") and rest[:1] == ["install"]:
@@ -419,6 +487,32 @@ def _install_args(seg: list[str]) -> list[str] | None:
                 out += [t.split("=", 1)[1]]
         return out
     return None
+
+
+# options given before the subcommand (`pip -q install x`, `uv --quiet pip install x`) that take a value
+_PIP_GLOBAL_VALUES = {"--python", "--log", "--cache-dir", "--proxy", "--retries", "--timeout", "--exists-action", "--trusted-host",
+                      "--cert", "--client-cert", "--use-feature", "--use-deprecated", "--keyring-provider", "--resume-retries", "--src"}
+_UV_GLOBAL_VALUES = {"--directory", "--project", "--cache-dir", "--config-file", "--color", "--python", "-p",
+                     "--allow-insecure-host", "--python-preference"}
+
+
+def _global_options(rest: list[str], values: set[str]) -> tuple[list[str], list[str]]:
+    """Split the options before the subcommand from the rest. The options are kept (with their values) when the install
+    parser knows them, so they read as if written after the subcommand; others are dropped."""
+    lead, i = [], 0
+    while i < len(rest) and rest[i].startswith("-") and rest[i] != "-":
+        tok = rest[i]
+        name = tok.split("=", 1)[0]
+        takes = name in values or name in _VALUE_FLAGS
+        if takes and "=" not in tok and i + 1 < len(rest):
+            if name in _VALUE_FLAGS:
+                lead += [tok, rest[i + 1]]
+            i += 2
+            continue
+        if name in _VALUE_FLAGS or not takes:
+            lead.append(tok)
+        i += 1
+    return lead, rest[i:]
 
 
 # conda-family installs: packages from conda channels, not PyPI - the guard cannot scan them
@@ -896,6 +990,7 @@ def _read_constraints(path: Path, parsed: Parsed, depth: int, shown: str) -> Non
         line = raw.split(" #", 1)[0].strip()
         if not line or line.startswith("#"):
             continue
+        line = re.sub(r"^-([rcief])(?=[^\s=])", r"-\1 ", line)     # pip also reads `-rmore.txt`, `-ihttps://...`
         if line.startswith(("-c ", "--constraint ")) or line.startswith("--constraint="):
             nested = re.split(r"[ =]", line, maxsplit=1)[1].strip()
             _read_constraints(path.parent / nested, parsed, depth + 1, nested)
@@ -951,6 +1046,7 @@ def _requirements_text(text: str, path: Path, parsed: Parsed, cwd: Path | None, 
         line = raw.split(" #", 1)[0].strip()
         if not line or line.startswith("#"):
             continue
+        line = re.sub(r"^-([rcief])(?=[^\s=])", r"-\1 ", line)     # pip also reads `-rmore.txt`, `-ihttps://...`
         if line.startswith(("-r ", "--requirement ", "-c ", "--constraint ")) or line.startswith(("-r=", "--requirement=")):
             if line.split()[0] in ("-c", "--constraint"):
                 nested = re.split(r"[ =]", line, maxsplit=1)[1].strip()
@@ -961,7 +1057,7 @@ def _requirements_text(text: str, path: Path, parsed: Parsed, cwd: Path | None, 
             continue
         if line.startswith(("-i ", "--index-url", "--extra-index-url")):
             url = re.split(r"[ =]", line, maxsplit=1)[1].strip() if re.search(r"[ =]", line) else line
-            if not any(h in url for h in _PYPI_HOSTS):
+            if not _is_pypi(url):
                 parsed.add_unscanned("custom_index", f"{shown}: {line}", "non-PyPI index", url=url)
             continue
         if line.startswith(("-f ", "--find-links")):
@@ -1027,7 +1123,7 @@ def _parse_install_args(args: list[str], parsed: Parsed, cwd: Path | None) -> No
                 elif value:
                     _local_source(value, parsed, cwd)
             elif flag in ("-i", "--index-url", "--extra-index-url", "--index", "--default-index"):
-                if not any(h in value for h in _PYPI_HOSTS):
+                if not _is_pypi(value):
                     parsed.add_unscanned("custom_index", value, "installs from a non-PyPI index", url=value)
             elif flag in ("-f", "--find-links"):
                 parsed.add_unscanned("find_links", value, "find-links sources are not scanned")
@@ -1050,6 +1146,13 @@ def _inner_command(seg: list[str]) -> str | None:
     head = Path(toks[0]).name
     if head == "eval":
         return " ".join(toks[1:])
+    if head == "su":                                 # `su -c 'pip install x'`, `su root -c '...'`, `su --command=...`
+        for i, t in enumerate(toks[1:], 1):
+            if t in ("-c", "--command") and i + 1 < len(toks):
+                return toks[i + 1]
+            if t.startswith("--command="):
+                return t.split("=", 1)[1]
+        return None
     if head in _SHELLS:
         for i, t in enumerate(toks[1:], 1):
             if t.startswith("-") and not t.startswith("--") and "c" in t[1:] and i + 1 < len(toks):
@@ -1112,7 +1215,10 @@ def parse_install_command(command: str, cwd: str | Path | None = None, env: dict
         redirects: list = []
         segments = _segments(command, redirects)
     except ValueError:
-        return parsed       # unbalanced quotes etc.: not something we can read -> fall through
+        # an apostrophe in a comment or in heredoc text (`# don't`, `cat > NOTES.md <<'EOF'` ... `Don't` ...) left
+        # the whole command unread, so an install next to it passed unchecked: read it line by line instead
+        redirects = []
+        segments = _segments_tolerant(command, redirects, parsed)
     parsed.written |= _files_written(segments, redirects)
     if not _depth:
         # files written only with literal text here can be read from the command; a file also written another way
