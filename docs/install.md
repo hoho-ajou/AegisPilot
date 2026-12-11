@@ -117,6 +117,16 @@ python3 /opt/aegis-pilot/guard_cli.py verify
 
 On WSL, `/etc/claude-code` is writable by the user, so a system install there is not out of the agent's reach. Codex has no system-wide hook location that the guard uses; Codex hooks stay per user or per project.
 
+## The compiled module
+
+Part of the guard is compiled (Rust, module `aegis_native`: parsing, interpreter walks, rule patterns). The release does not carry it: on its first check the guard downloads the build for your system (about 8 MB) from this repository's `native-<version>` GitHub release into `~/.aegis/native/models`, checks it against the SHA-256 in `guard/native.json`, and checks it again before every load. Builds exist for Linux x86-64 and ARM64 (glibc 2.17 or later), macOS ARM and Intel, and Windows; Python 3.10 or later. To download it ahead of time (for example before going offline), run in your own terminal:
+
+```bash
+python3 <guard>/guard_cli.py native-install
+```
+
+Offline, `native-install --from DIR` takes the file from a folder (still checked against `native.json`). Until the module is in place, or on a system with no build, the guard cannot check installs: it asks you before each one, with the reason. A failed download is tried again after 10 minutes. `guard_cli.py verify` shows which file is loaded. In a development checkout, a module built with `scripts/build_native.py` (`guard/aegis_native.*`) is used instead.
+
 ## The ML model
 
 The ML model adds a learned score for PyPI packages. Nothing is installed for it: on its first PyPI check the guard downloads two model files (about 9 MB, hash-checked) and reads them with the Python standard library. To download them ahead of time (for example before going offline), run in your own terminal:
@@ -147,7 +157,7 @@ In an interactive terminal, `installs` lets you choose the one to keep. The othe
 | Guard hooks in a settings file | removed from the file. The previous file is kept with a `.bak` suffix. |
 | System install | not changed. Remove it with `sudo python3 /opt/aegis-pilot/guard_cli.py system-uninstall`. |
 
-When these commands run without a terminal (for example, run by an agent), they change nothing and only print the warning. If the agent runs `installs`, `repair`, `system-install`, `system-uninstall`, `ml-install` or `ml-uninstall`, AegisPilot asks you first. See [usage.md](usage.md#self-protection).
+When these commands run without a terminal (for example, run by an agent), they change nothing and only print the warning. If the agent runs `installs`, `repair`, `system-install`, `system-uninstall`, `ml-install`, `ml-uninstall` or `native-install`, AegisPilot asks you first. See [usage.md](usage.md#self-protection).
 
 ## Updating
 

@@ -16,6 +16,8 @@ What it reads on your machine: the command, the files it names (requirements and
 
 Network: package names and versions (never your code or files) go to `pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org` and `api.osv.dev`, and for git/URL installs and `repair` to `github.com` / `codeload.github.com` or the host in the command. No telemetry. Files written: decision records in `.aegis/` in each project, and small state files in `~/.aegis/` (ack ids, package indexes seen, MCP servers seen). It changes no Claude Code settings by itself. Two commands you run yourself do: `system-install` (with sudo) pins the guard's hooks in the managed settings, and `repair` restores the guard's own files from its release.
 
+Compiled module: on its first check the guard downloads the build of `aegis_native` for this system from the `native-<version>` GitHub release into `~/.aegis/native/models` (checked by SHA-256 against `native.json` before every load). `python3 guard_cli.py native-install` downloads it ahead of time. Without it, installs cannot be checked and the guard asks before each one.
+
 ML model: on its first PyPI check the guard downloads two model files from the `ml-models-v2` GitHub release into `~/.aegis/ml/models` (checked by SHA-256, read with the standard library only). `python3 guard_cli.py ml-install` downloads them ahead of time; `AEGIS_ML=0` or `ml-uninstall` turns ML off. When the model cannot be used, verdicts are rule-based and the result says so.
 
 Documentation:

@@ -679,6 +679,11 @@ _EVENT = {
         "path": "later installs download from a server the guard does not check (also installs the user runs outside the agent)",
         "decide": "If you can go ahead without changing the index (keep PyPI), do so. If an internal index is really needed, do not change it; write the setting you meant to change in your final answer so the user can apply it.",
     },
+    "native_missing": {
+        "what": "install check", "line": "guard compiled part missing",
+        "path": "the guard's compiled part for this system could not be downloaded or did not match its checksum, so this install was not checked. Installing unchecked lets a malicious package in as well",
+        "decide": "Run the native-install command in the data (it downloads the compiled part and checks its checksum), then run the same install again. If it fails (no network, no build for this system), decide whether to install unchecked, and report the error in your final answer.",
+    },
     "rules_error": {
         "what": "install check", "line": "guard rule file error",
         "path": "the guard could not read its rule files, so this install was not checked. Installing unchecked lets a malicious package in as well",

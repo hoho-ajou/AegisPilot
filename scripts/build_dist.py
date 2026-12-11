@@ -55,6 +55,13 @@ def keep(rel: Path) -> bool:
     return rel.parts[0] not in EXCLUDE_TOP and not (set(rel.parts) & EXCLUDE_NAMES) and rel.suffix not in (".pyc", ".joblib")
 
 
+def shipped(rel: Path) -> bool:
+    """keep(), for a released build: never a compiled module (aegis_native.*.so / .pyd), even one committed by
+    mistake. guard/native.json names the build per system and the guard downloads and checks it (native_load.py).
+    Trial builds of the working files (test channel, --worktree) keep this checkout's module, so they run as they are."""
+    return keep(rel) and rel.suffix not in (".so", ".pyd", ".dylib", ".dll", ".new")
+
+
 def copy_worktree(dst: Path) -> None:
     src = ROOT / "guard"
     for f in src.rglob("*"):
@@ -73,7 +80,7 @@ def copy_head(dst: Path) -> None:
         src = Path(tmp) / "guard"
         for f in src.rglob("*"):
             rel = f.relative_to(src)
-            if f.is_file() and keep(rel):
+            if f.is_file() and shipped(rel):
                 (dst / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(f, dst / rel)
 
@@ -84,6 +91,27 @@ def plugin_info() -> dict:
     market = json.loads(MARKETPLACE_JSON.read_text(encoding="utf-8"))
     entry = next(e for e in market["plugins"] if e["name"] == plugin["name"])
     return {**plugin, "marketplace": market["name"], "source_entry": entry["source"]}
+
+
+NATIVE_SYSTEMS = ("linux-x86_64", "linux-aarch64", "darwin-arm64", "darwin-x86_64", "win32-amd64")
+
+
+def native_problems(version: str) -> list[str]:
+    """guard/native.json must name a checked build of this version for every system before a release (the guard
+    downloads it from the native-<version> release; .github/workflows/native.yml prints the entries)."""
+    try:
+        spec = json.loads((ROOT / "guard" / "native.json").read_text())
+    except (OSError, ValueError) as e:
+        return [f"guard/native.json unreadable: {e}"]
+    out = []
+    if spec.get("version") != version or not str(spec.get("release_url", "")).endswith(f"/native-{version}/"):
+        out.append(f"guard/native.json is not for {version} (version, release_url .../native-{version}/)")
+    files = spec.get("files") or {}
+    missing = [k for k in NATIVE_SYSTEMS if not (files.get(k) or {}).get("sha256") or not (files.get(k) or {}).get("size")]
+    if missing:
+        out.append(f"guard/native.json has no checked build for {', '.join(missing)}: fill it from the native workflow's "
+                   f"output (docs/release.md)")
+    return out
 
 
 def release_problems(rel: dict) -> list[str]:
@@ -97,6 +125,7 @@ def release_problems(rel: dict) -> list[str]:
     src, tag = rel["source_entry"], f"v{rel['version']}"
     if src.get("ref") != tag or src.get("path") != "guard":
         out.append(f"marketplace.json source does not point at guard/ and {tag} (now {src.get('path')}, {src.get('ref')}): fix it with the version and commit")
+    out += native_problems(rel["version"])
     if subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], cwd=ROOT, capture_output=True).returncode == 0:
         out.append(f"tag {tag} already exists: bump version in plugin.json, change ref in marketplace.json to match, and commit")
     return out

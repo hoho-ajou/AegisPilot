@@ -93,11 +93,11 @@ def _agent_argv_disables_hooks(argv: list) -> bool:
     return any(getattr(a, "argv_disables_hooks", lambda v: False)(argv) for a in all_adapters())
 
 
-_GUARD_CLI_CHANGES = re.compile(r"guard_cli\.py\W+(installs|repair|system-install|system-uninstall|ml-install|ml-uninstall)\b")
+_GUARD_CLI_CHANGES = re.compile(r"guard_cli\.py\W+(installs|repair|system-install|system-uninstall|ml-install|ml-uninstall|native-install)\b")
 
 
 def command_changes_guard_install(command: str) -> bool:
-    """`guard_cli.py installs|repair|system-install|system-uninstall|ml-install|ml-uninstall` run by the agent: each can
+    """`guard_cli.py installs|repair|system-install|system-uninstall|ml-install|ml-uninstall|native-install` run by the agent: each can
     turn a guard off or replace what it runs, so it is the person's call even though the guard's own CLI does the work."""
     return bool(_GUARD_CLI_CHANGES.search(command))
 

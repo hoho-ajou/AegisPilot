@@ -40,6 +40,10 @@ LOCK_STALE_SECONDS = 300
 
 
 GROUPS = ("pypi", "npm")
+# "native": not a model but the compiled part of the guard (native_load.py, guard/native.json): the build for this
+# machine, downloaded, checked and remembered the same way, into ~/.aegis/native/models. Retried sooner after a failure:
+# without it every install asks.
+NATIVE_RETRY_SECONDS = 600
 
 
 def spec() -> dict:
@@ -48,6 +52,10 @@ def spec() -> dict:
 
 def group_models(group: str = "pypi", s: dict | None = None) -> dict:
     """The model files of a group ({} when models.json has none, e.g. no npm model released yet)."""
+    if group == "native":
+        import native_load
+        e = native_load.entry()
+        return {native_load.system(): e} if e else {}
     s = s if s is not None else spec()
     if group == "pypi":
         return s["models"]
@@ -55,6 +63,9 @@ def group_models(group: str = "pypi", s: dict | None = None) -> dict:
 
 
 def group_release_url(group: str = "pypi", s: dict | None = None) -> str:
+    if group == "native":
+        import native_load
+        return native_load.spec().get("release_url", "")
     s = s if s is not None else spec()
     return s["release_url"] if group == "pypi" else (s.get(group) or {}).get("release_url", "")
 
@@ -120,10 +131,11 @@ def _fetch(url: str, dest: Path, timeout: int = 120) -> None:
 def install_models(target: Path, source: Path | None = None, log=print, timeout: int = 120, group: str = "pypi") -> None:
     """Put the model files of a group into target/: from `source` or the release URL, each checked before it is moved
     in."""
-    s = spec()
+    s = spec() if group != "native" else {}
     models = group_models(group, s)
     if not models:
-        raise ValueError(f"no {group} model in models.json")
+        raise ValueError(f"no {group} model in models.json" if group != "native" else
+                         "no compiled module listed for this system in native.json")
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         for m in models.values():
@@ -137,7 +149,7 @@ def install_models(target: Path, source: Path | None = None, log=print, timeout:
                 log(f"  downloading {m['file']} ({m['size'] / 1e6:.1f}MB)")
                 _fetch(group_release_url(group, s) + m["file"], part, timeout)
             if _sha256(part) != m["sha256"]:
-                raise ValueError(f"{m['file']}: SHA-256 differs from models.json, not installed")
+                raise ValueError(f"{m['file']}: SHA-256 differs from {'native' if group == 'native' else 'models'}.json, not installed")
         for m in models.values():
             os.replace(Path(tmp) / m["file"], target / m["file"])
 
@@ -170,13 +182,15 @@ def auto_install(folder: Path, now: float | None = None, group: str = "pypi") ->
     folder = Path(folder)
     now = time.time() if now is None else now
     try:
-        if opted_out(folder):
+        if group != "native" and opted_out(folder):
             return "turned off with ml-uninstall (ml-install turns it back on)"
         if not has_group(group):
-            return f"no {group} model released yet"
+            return f"no {group} model released yet" if group != "native" else "no build listed for this system"
         failed = last_auto_failure(folder, group)
-        if failed and now - failed[0] < AUTO_RETRY_SECONDS:
-            return f"the last automatic download failed ({failed[1]}); it is tried again later, or run guard_cli.py ml-install"
+        retry = NATIVE_RETRY_SECONDS if group == "native" else AUTO_RETRY_SECONDS
+        if failed and now - failed[0] < retry:
+            return (f"the last automatic download failed ({failed[1]}); it is tried again later, or run guard_cli.py "
+                    f"{'native-install' if group == 'native' else 'ml-install'}")
         folder.mkdir(parents=True, exist_ok=True)
         lock = folder / (".auto.lock" if group == "pypi" else f".auto_{group}.lock")
         try:

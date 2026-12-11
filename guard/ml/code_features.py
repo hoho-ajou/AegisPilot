@@ -541,7 +541,7 @@ _NATIVE = None
 
 
 def native():
-    """guard/aegis_native when it is there (beside this folder or importable), else None."""
+    """The guard's aegis_native (built in the guard folder, or downloaded: native_load) when it is there, else None."""
     global _NATIVE
     if _NATIVE is None:
         import sys
@@ -551,8 +551,9 @@ def native():
             parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             sys.path.insert(0, parent)
             try:
-                import aegis_native as mod
-            except ImportError:
+                import native_load                       # built in the guard folder, or the checked download
+                mod = native_load.load(download=False)
+            except Exception:                            # noqa: BLE001 - the Python numbers are the same
                 mod = None
             finally:
                 sys.path.remove(parent)

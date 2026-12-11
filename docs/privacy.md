@@ -13,6 +13,7 @@ AegisPilot sends package names, versions and source URLs taken from the command.
 | `registry.npmjs.org` | an npm package is checked | the package name to fetch its metadata and tarball |
 | `api.osv.dev` | every package check; `guard_cli.py paths --judge` | package names, versions and ecosystem; advisory ids |
 | `codeload.github.com` | a `git+https://github.com/...` install, a plugin from GitHub; `repair` of a plugin | the repository and ref to download |
+| `github.com` | once per version, on the first check (or `guard_cli.py native-install`) | the [compiled module](install.md#the-compiled-module) for your system from this repository's `native-<version>` release |
 | `github.com` | once, on the first PyPI check (or `guard_cli.py ml-install`); never with `AEGIS_ML=0` or after `ml-uninstall` | the two [ML model](ml.md) files from this repository's release |
 | the git host or URL in your command | a `git+https://` install from another host, or an https archive URL | an https request, or a shallow `git fetch`, for that source |
 
@@ -57,6 +58,7 @@ AegisPilot writes `.aegis/.gitignore` (ignore everything) the first time it crea
 | `~/.aegis/quarantine/<time>/` | `guard_cli.py repair` | the files repair replaced or removed, and `REPAIR.json` |
 | `~/.aegis/config.json` | only when you create it | switches (see [configuration.md](configuration.md#environment-switches)) |
 | `~/.aegis/rules/` | only when you create it | your rule modules |
+| `~/.aegis/native/` | on the first check, or when you run `guard_cli.py native-install` | the [compiled module](install.md#the-compiled-module) for this system, checked against the SHA-256 in `native.json` before every load; `.auto_failed_native` after a failed download |
 | `~/.aegis/ml/` | on the first PyPI check, or when you run `guard_cli.py ml-install` | the [ML model](ml.md) files: downloaded as `.json.gz`, checked against the SHA-256 in `models.json`, then kept as `.npz` (NumPy's array format, compressed; it records that SHA-256) and the `.json.gz` removed, so later checks load it without parsing; `~/.aegis/ml.off` after `ml-uninstall` |
 
 ### Elsewhere

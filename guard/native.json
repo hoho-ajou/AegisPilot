@@ -1,0 +1,34 @@
+{
+  "about": "The compiled part of the guard (module aegis_native, built from native/ by scripts/build_native.py), one build per system. A release does not carry it: the first check downloads the build for this machine from release_url, refuses a file whose SHA-256 differs and keeps it in ~/.aegis/native/models (native_load.py; guard_cli.py native-install does the same at once). A build with sha256 null is not released yet: that system gets no module, and installs ask before they run. CI (.github/workflows/native.yml) builds every system and prints the entries for this file.",
+  "version": "0.1.4",
+  "release_url": "https://github.com/hoho-ajou/AegisPilot/releases/download/native-0.1.4/",
+  "python": "CPython 3.10 or later (abi3)",
+  "files": {
+    "linux-x86_64": {
+      "file": "aegis_native-0.1.4-linux-x86_64.abi3.so",
+      "size": 7819216,
+      "sha256": "c2180fec19bf7224b264537e1ac985763334514f82105cb3ea4e73888f608963",
+      "built": "local build (Ubuntu 24.04, glibc 2.34 or later): replaced by the CI manylinux build before release"
+    },
+    "linux-aarch64": {
+      "file": "aegis_native-0.1.4-linux-aarch64.abi3.so",
+      "size": null,
+      "sha256": null
+    },
+    "darwin-arm64": {
+      "file": "aegis_native-0.1.4-darwin-arm64.abi3.so",
+      "size": null,
+      "sha256": null
+    },
+    "darwin-x86_64": {
+      "file": "aegis_native-0.1.4-darwin-x86_64.abi3.so",
+      "size": null,
+      "sha256": null
+    },
+    "win32-amd64": {
+      "file": "aegis_native-0.1.4-win32-amd64.pyd",
+      "size": null,
+      "sha256": null
+    }
+  }
+}

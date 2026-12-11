@@ -40,6 +40,16 @@ _lock = threading.Lock()
 _state: dict = {"dir": None, "doc": None, "dirty": False, "fp": None}
 
 
+def _native_files(guard) -> list:
+    """The compiled module's file: built in the guard folder, or the downloaded build (native_load)."""
+    try:
+        import native_load
+        f = native_load.path() or native_load.local_build() or native_load.downloaded(check=False)
+        return [f] if f else []
+    except Exception:                                    # noqa: BLE001 - only a cache key
+        return sorted(guard.glob("aegis_native*"))
+
+
 def enabled() -> bool:
     import switches
     return switches.get("AEGIS_CACHE", "1") != "0"           # built guard: system config only
@@ -81,7 +91,7 @@ def code_version(guard: Path) -> str:
                 h.update(str(f.relative_to(guard)).encode() + b"\0" + f.read_bytes())
             except OSError:
                 h.update(str(f.relative_to(guard)).encode() + b"?")
-    for f in sorted(guard.glob("aegis_native*")):
+    for f in _native_files(guard):
         try:
             st = f.stat()
             h.update(f"{f.name}:{st.st_size}:{st.st_mtime_ns}".encode())

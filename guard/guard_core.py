@@ -384,6 +384,14 @@ def _check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dic
     try:
         import scan_engine
     except Exception as e:
+        if type(e).__name__ == "NativeMissing":        # native_load: no compiled module for this machine (yet)
+            cli = Path(__file__).resolve().parent / "guard_cli.py"
+            return _ask(project_dir, {"kind": "native_missing", "verdict": "NEEDS_HUMAN_REVIEW", "command": clean(command, 300),
+                                      "reason": "the guard could not check the install: its compiled part is missing",
+                                      "error": clean(str(e), 300),
+                                      "commands": [f"python3 -I {cli} native-install --yes", f"python3 -I {cli} verify"]},
+                        cap_line(f"{PREFIX} Could not check the install: {clean(str(e), 220)} "
+                                 "→ check it yourself before allowing. Details: /aegis"))
         return _ask(project_dir, {"kind": "rules_error", "verdict": "NEEDS_HUMAN_REVIEW", "command": clean(command, 300),
                                   "reason": "the guard could not check the install because of a rule file error", "error": clean(str(e), 200),
                                   "commands": _repair_commands()},
