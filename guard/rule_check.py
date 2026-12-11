@@ -284,15 +284,16 @@ def render_doc(rules_dir: Path) -> str:
 
     th = rs.raw["scoring"]["thresholds"]
     out += ["", "## 2. Score and verdict (`scoring.json`)", "",
-            f"A score of {th['block']} or more blocks; {th['review']} or more asks for review.", "",
+            f"The score is shown with the verdict and decides nothing (review threshold {th['review']}). No rule of the "
+            "scan blocks: BLOCK comes only from a release OSV/GHSA lists as malicious (post.json) or the deny list.", "",
             "| subscore | weight |", "|---|---|"]
     out += [f"| `{k}` | {v} |" for k, v in rs.raw["scoring"]["weights"].items()]
     out += ["", f"With an ML result: ML score weight {rs.ml_weight}, subscores used with it: "
             + ", ".join(f"`{s}`" for s in rs.ml_subscores) + ".", "",
-            "### Hard rules", "", "Checked top to bottom; the first block that matches ends the verdict. A review rule raises the score above the review threshold.", "",
+            "### Hard rules", "", "Checked top to bottom; every rule that matches makes the verdict at least a review (a hard rule never blocks).", "",
             "| # | id | action | condition | modes | reason text | examples |", "|---|---|---|---|---|---|---|"]
     for i, h in enumerate(rs.hard_rules, 1):
-        act = "block" if h["action"] == "block" else "review"
+        act = "review"
         modes = ", ".join(h.get("modes", ["rules", "ml"]))
         out.append(f"| {i} | `{h['id']}` | {act} | {_cell(_cond_text(h['when']))} | {modes} | {_cell(h['reason'])} | "
                    f"{_count(ex, 'hard', h['id'])} |")

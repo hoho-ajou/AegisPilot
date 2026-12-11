@@ -114,7 +114,7 @@ Built with `build_datasets.py mal|benign --suffix eval --seed 20261024 --exclude
 - `build_datasets.py`: downloads the datasets above and writes `manifest-mal.json` and `manifest-benign.json`.
 - `run_eval.py aegis|guarddog|osv`: runs each tool on the same local files.
   - The guard uses code rules only (`scan_local_file` / `scan_files`, including install scripts for npm). PyPI metadata, OSV and ML are off. This is the same input as GuardDog's local scan.
-  - The behavior check (`guard/behavior`: value recovery and data flow -> the `rules/behavior.json` policy table -> hard rules `behavior_block` / `behavior_review`) is included in the runs tagged `behavior`. The earlier weighted sum and rules were left unchanged.
+  - The behavior check (`guard/behavior`: value recovery and data flow -> the `rules/behavior.json` policy table -> hard rules `behavior_block` / `behavior_review`; since 2026-12-10 only `behavior_review`: a behavior is never a BLOCK) is included in the runs tagged `behavior`. The earlier weighted sum and rules were left unchanged.
   - GuardDog 3.x is run as `guarddog <eco> scan <path>`.
   - OSV is queried for MAL- records by name and version (the same as the guard's information layer).
 - `report.py`: detection rate, false positive rate, per-year results, scan time.

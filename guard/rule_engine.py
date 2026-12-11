@@ -195,7 +195,12 @@ class Ruleset:
             for ref in evidence_refs(h.get("when", {})):
                 if ref not in produced:
                     raise RulesetError(f"scoring.json: hard rule '{h.get('id')}' refers to evidence '{ref}' that no rule leaves")
-            if h.get("action") not in ("block", "review"):
+            # a hard rule holds for review at most: BLOCK comes only from a release OSV/GHSA lists as malicious
+            # (post.json known_malicious) or the deny list (policy.py), never from what the code does
+            if h.get("action") == "block":
+                raise RulesetError(f"scoring.json: hard rule '{h.get('id')}' has action 'block': only review is accepted "
+                                   "(BLOCK comes only from a malicious release or the deny list)")
+            if h.get("action") != "review":
                 raise RulesetError(f"scoring.json: hard rule '{h.get('id')}' has unknown action '{h.get('action')}'")
             if h.get("window_from") and h["window_from"] not in self.windows:
                 raise RulesetError(f"scoring.json: hard rule '{h['id']}' window_from refers to unknown rule")
@@ -217,6 +222,8 @@ class Ruleset:
                 raise RulesetError(f"post.json: unknown rule '{r.get('id')}' (known: {', '.join(sorted(POST_CHECKS))})")
             if r.get("verdict") not in VERDICTS:
                 raise RulesetError(f"post.json: rule '{r['id']}' has unknown verdict '{r.get('verdict')}'")
+            if r.get("verdict") == "BLOCK" and r["id"] != "known_malicious":
+                raise RulesetError(f"post.json: rule '{r['id']}' cannot BLOCK (only known_malicious does)")
             to = r.get("applies_to")
             if to != "any" and not (isinstance(to, list) and to and set(to) <= VERDICTS):
                 raise RulesetError(f"post.json: rule '{r['id']}' applies_to must be \"any\" or a list of verdicts")
@@ -1596,14 +1603,14 @@ def _vuln_sub(rs: Ruleset, features, reasons: list) -> float:
 
 def _classify(flagged: bool) -> str:
     # The score decides nothing: it is shown, not used. A REVIEW needs a review rule (a hard rule of scoring.json, the
-    # behavior table) or the ML model's review; a BLOCK comes only from a known malicious release, the deny list or a
-    # block hard rule (dangerous code that runs at install, interpreter start or import).
+    # behavior table) or the ML model's review; a BLOCK comes only from a known malicious release or the deny list,
+    # never from the scan of the code.
     return "NEEDS_HUMAN_REVIEW" if flagged else "ALLOW"
 
 
 def _apply_hard_rules(rs: Ruleset, mode: str, features, total: float, reasons: list):
-    """("BLOCK", score, reasons) if a block rule fired; else ("NEEDS_HUMAN_REVIEW" if a review rule fired, else None,
-    total with the review floor applied, reasons)."""
+    """("NEEDS_HUMAN_REVIEW" if a hard rule fired, else None, total with the review floor applied, reasons). Hard rules
+    only review (Ruleset refuses any other action)."""
     review = None
     fired: list = []                                  # names of the rules that set the verdict (verdict_rule_names)
     try:
@@ -1613,10 +1620,6 @@ def _apply_hard_rules(rs: Ruleset, mode: str, features, total: float, reasons: l
     for h in rs.hard_rules:
         if mode not in h.get("modes", ["rules", "ml"]) or not _cond(h["when"], features):
             continue
-        if h["action"] == "block":
-            score = total if h.get("score") == "total" else max(total, rs.block_threshold)
-            fired[:] = verdict_rule_names(h, features)
-            return "BLOCK", round(score, 3), reasons + [_reason(rs, h, features)]
         total = max(total, rs.review_floor)
         review = "NEEDS_HUMAN_REVIEW"
         fired += [n for n in verdict_rule_names(h, features) if n not in fired]
@@ -1627,10 +1630,9 @@ def _apply_hard_rules(rs: Ruleset, mode: str, features, total: float, reasons: l
 def verdict_rule_names(h: dict, features) -> list:
     """The name(s) a fired hard rule is reported by: its id, or for the behavior check the facts behind it as
     `<finding>@<phase>` (download_exec@install), so the agent is told exactly which rule held the package."""
-    if h.get("id") in ("behavior_block", "behavior_review"):
-        want = "block" if h["id"] == "behavior_block" else "review"
+    if h.get("id") == "behavior_review":
         names = sorted({f"{e['rule']}@{e['phase']}" for e in getattr(features, "evidence", None) or []
-                        if isinstance(e, dict) and e.get("phase") and e.get("action") == want})
+                        if isinstance(e, dict) and e.get("phase") and e.get("action") == "review"})
         if names:
             return names
     return [str(h.get("id") or "rule")]
@@ -1675,8 +1677,6 @@ def score_rules(rs: Ruleset, features) -> tuple[str, float, list]:
 
     total = sum(rs.weights[k] * sub[k] for k in rs.weights)
     verdict, score, reasons = _apply_hard_rules(rs, "rules", features, total, reasons)
-    if verdict == "BLOCK":
-        return verdict, score, reasons
     total, flagged = score, verdict is not None
 
     # [ML] this path runs when ML gave no usable result; an alert can only raise to REVIEW, never BLOCK
@@ -1751,6 +1751,4 @@ def score_ml(rs: Ruleset, features) -> tuple[str, float, list]:
     reasons += ml_reasons(ml)
     total = sum(rs.weights[k] * sub[k] for k in rs.ml_subscores) + rs.ml_weight * sub["ml"]
     verdict, score, reasons = _apply_hard_rules(rs, "ml", features, total, reasons)
-    if verdict == "BLOCK":
-        return verdict, score, reasons
     return _classify(verdict is not None or ml_level(ml) == "review"), round(score, 3), reasons

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "about": "Verdict: hard rules (top to bottom; the first BLOCK that matches ends it, a review rule makes it at least a REVIEW) and the ML model's review. Subscores and their weighted sum are the score shown with the verdict; the score decides nothing. BLOCK comes only from a known malicious release (post.json), the deny list, or a hard rule for dangerous code that runs at install, interpreter start or import. If you change a value, re-measure with the tests and with benign and malicious samples.",
+  "about": "Verdict: hard rules (top to bottom; each that matches makes it at least a REVIEW; a hard rule never blocks) and the ML model's review. Subscores and their weighted sum are the score shown with the verdict; the score decides nothing. BLOCK comes only from a release OSV/GHSA lists as malicious (post.json known_malicious) or the deny list; dangerous code, even code that runs at install, interpreter start or import, is a REVIEW with its evidence. If you change a value, re-measure with the tests and with benign and malicious samples.",
   "thresholds": {
     "block": 0.6,
     "review": 0.25,
@@ -64,7 +64,7 @@
       "label": "decodes data and runs it within a few lines (text pattern)",
       "when": {"field": "has_decode_then_exec"},
       "action": "review",
-      "reason": "[hard rule] decode_then_exec chain (exec/eval within {window} lines of a decode call) → needs at least review (BLOCK only through the behavior check, when it runs at install, interpreter start or import)",
+      "reason": "[hard rule] decode_then_exec chain (exec/eval within {window} lines of a decode call) → needs at least review (never BLOCK: a BLOCK comes only from a malicious release or the deny list)",
       "window_from": "decode_then_exec",
       "modes": ["rules", "ml"]
     },
@@ -73,18 +73,8 @@
       "label": "downloads and runs within a few lines (text pattern)",
       "when": {"field": "has_download_then_execute"},
       "action": "review",
-      "reason": "[hard rule] download_then_execute chain (exec call within {window} lines of a download call) → needs at least review (BLOCK only through the behavior check, when it runs at install, interpreter start or import)",
+      "reason": "[hard rule] download_then_execute chain (exec call within {window} lines of a download call) → needs at least review (never BLOCK: a BLOCK comes only from a malicious release or the deny list)",
       "window_from": "download_then_execute",
-      "modes": ["rules", "ml"]
-    },
-    {
-      "id": "behavior_block",
-      "label": "dangerous behavior in code that runs by itself",
-      "when": {"field": "behavior_block"},
-      "action": "block",
-      "score": "at_least_block",
-      "reason": "[hard rule] behavior check: {what} → always BLOCK (policy table rules/behavior.json)",
-      "vars": {"what": {"join_evidence": [["download_exec", "Runs downloaded content"], ["decode_exec", "Runs decoded code"], ["secret_exfil", "Sends secrets out"], ["wipe", "Deletes the user's or the system's files"], ["suspicious_send", "Sends data to a suspicious address"], ["sysinfo_beacon", "Sends system info at install or import"], ["persistence", "Registers itself to run automatically"], ["remote_shell", "Remote shell"], ["hidden_call", "Calls a built-in under a hidden name"], ["hidden_code", "Code hidden off-screen"], ["unreadable_exec", "Runs code that cannot be read"], ["install_process", "Runs an external command during install"], ["install_runs_unread", "Install runs a file that was not read"], ["runs_shipped_binary", "Starts a program it ships"], ["installs_shadowing_script", "Installs a script named like a common command"], ["not_analyzed", "Code that runs by itself was not analyzed"], ["encoded_source", "Code hidden behind its source encoding"]], "action": "block", "sep": " / "}},
       "modes": ["rules", "ml"]
     },
     {
@@ -127,7 +117,7 @@
       "label": "reads credentials or identity info, and has a collector address",
       "when": {"all": [{"evidence": "secret_then_send"}, {"any": [{"evidence": "exfil_endpoint"}, {"evidence": "messenger_endpoint"}]}]},
       "action": "review",
-      "reason": "[hard rule] code that reads and sends credentials or identity info, plus a collector or messenger address → needs at least review (BLOCK only through the behavior check, when it runs at install, interpreter start or import)",
+      "reason": "[hard rule] code that reads and sends credentials or identity info, plus a collector or messenger address → needs at least review (never BLOCK: a BLOCK comes only from a malicious release or the deny list)",
       "modes": ["rules", "ml"]
     },
     {
@@ -160,7 +150,7 @@
       "label": "connects a shell to a remote address",
       "when": {"evidence": "reverse_shell"},
       "action": "review",
-      "reason": "[hard rule] reverse shell (shell connected to a remote address) → needs at least review (BLOCK only through the behavior check, when it runs at install, interpreter start or import)",
+      "reason": "[hard rule] reverse shell (shell connected to a remote address) → needs at least review (never BLOCK: a BLOCK comes only from a malicious release or the deny list)",
       "modes": ["rules", "ml"]
     },
     {
@@ -240,7 +230,7 @@
       "label": "risky behavior in the code",
       "when": {"field": "behavior_review"},
       "action": "review",
-      "reason": "[hard rule] behavior check: {what} → needs at least review (policy table rules/behavior.json)",
+      "reason": "[hard rule] behavior check: {what} → needs at least review, never BLOCK (policy table rules/behavior.json)",
       "vars": {"what": {"join_evidence": [["download_exec", "Runs downloaded content"], ["decode_exec", "Runs decoded code"], ["secret_exfil", "Sends secrets out"], ["wipe", "Deletes the user's or the system's files"], ["suspicious_send", "Sends data to a suspicious address"], ["sysinfo_beacon", "Sends system info at install or import"], ["persistence", "Registers itself to run automatically"], ["remote_shell", "Remote shell"], ["hidden_call", "Calls a built-in under a hidden name"], ["hidden_code", "Code hidden off-screen"], ["unreadable_exec", "Runs code that cannot be read"], ["install_process", "Runs an external command during install"], ["install_runs_unread", "Install runs a file that was not read"], ["runs_shipped_binary", "Starts a program it ships"], ["installs_shadowing_script", "Installs a script named like a common command"], ["not_analyzed", "Code that runs by itself was not analyzed"], ["encoded_source", "Code hidden behind its source encoding"]], "action": "review", "sep": " / "}},
       "modes": ["rules", "ml"]
     }

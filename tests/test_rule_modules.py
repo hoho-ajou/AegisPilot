@@ -99,12 +99,21 @@ class Modules(unittest.TestCase):
         self.assertEqual(rs.modules[0]["status"], "applied", rs.modules)
         self.assertNotIn("agent_prompt_injection", [r["id"] for r in rs.rules])
         self.assertNotIn("agent_prompt_injection", [h["id"] for h in rs.hard_rules])
-        self.module("tighter", {"schema": 1, "hard_rules": [dict(MARKER_HARD, id="exfil_signal", action="block",
+        self.module("tighter", {"schema": 1, "hard_rules": [dict(MARKER_HARD, id="exfil_signal", action="review",
                                                                 when={"evidence": "exfil_endpoint"})]})
         rs = self.load()
         h = next(x for x in rs.hard_rules if x["id"] == "exfil_signal")
-        self.assertEqual(h["action"], "block")
+        self.assertEqual(h["when"], {"evidence": "exfil_endpoint"})
         self.assertEqual([x["id"] for x in rs.hard_rules].count("exfil_signal"), 1)   # replaced in place, not added
+        # a module cannot make a rule block: BLOCK comes only from a malicious release or the deny list
+        self.module("tighter", {"schema": 1, "hard_rules": [dict(MARKER_HARD, id="exfil_signal", action="block")]})
+        self.module("worse", {"schema": 1, "findings": {"hidden_call": {"auto": "block"}}})
+        self.module("worst", {"schema": 1, "post_rules": [{"id": "typosquat", "title": "t", "applies_to": ["ALLOW"],
+                                                           "verdict": "BLOCK"}]})
+        rs = self.load()
+        status = {Path(m["file"]).stem: m["status"] for m in rs.modules}
+        self.assertEqual((status["tighter"], status["worse"], status["worst"]), ("skipped",) * 3, rs.modules)
+        self.assertTrue(all(h["action"] == "review" for h in rs.hard_rules))
 
     def test_behavior_policy(self):
         self.module("beacon", {"schema": 1, "findings": {"sysinfo_beacon": {"call": "review"}}})
@@ -131,7 +140,7 @@ class Modules(unittest.TestCase):
         self.assertIn("corp_secret_marker", [r["id"] for r in rs.rules])
 
     def test_typo_in_a_hard_rule_never_crashes_a_verdict(self):
-        self.module("typo", {"schema": 1, "hard_rules": [{"id": "typo", "when": {"field": "no_such_field"}, "action": "block",
+        self.module("typo", {"schema": 1, "hard_rules": [{"id": "typo", "when": {"field": "no_such_field"}, "action": "review",
                                                           "reason": "{no_such_var}"},
                                                          {"id": "typo2", "when": {"field": "has_install_hook"},
                                                           "action": "review", "reason": "hook {no_such_var}"}]})

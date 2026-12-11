@@ -123,8 +123,7 @@ class ScanFeatures:
     setup_hidden_shell: bool = False   # powershell/EncodedCommand/pythonw at install time
 
     pth_exec: bool = False             # .pth line / root sitecustomize.py runs risky code at every interpreter start
-    behavior_block: bool = False       # the behavior analysis (guard/behavior) found a fact rules/behavior.json blocks
-    behavior_review: bool = False      # ...one it sends to review
+    behavior_review: bool = False      # the behavior analysis (guard/behavior) found a fact rules/behavior.json reviews
     behavior_not_analyzed: list = field(default_factory=list)   # [(file, why)] files the behavior analysis skipped
     pth_chain: bool = False            # ...and it is a decode->exec or download->execute chain
     artifact: str | None = None        # file name that was analyzed

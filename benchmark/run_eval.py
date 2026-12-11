@@ -117,8 +117,7 @@ def aegis_one(it: dict) -> dict:
         behavior = sorted({(e["rule"], e["phase"], e.get("action") or "-") for e in f.evidence if "phase" in e})
         return {**_key(it), "verdict": "UNREADABLE" if f.fetch_error else v.verdict, "score": round(v.score, 3), "rules": rules,
                 "fetch_error": f.fetch_error, "seconds": round(time.time() - t0, 2),
-                "behavior": [list(b) for b in behavior], "behavior_block": f.behavior_block,
-                "behavior_review": f.behavior_review, "behavior_skipped": [list(x) for x in f.behavior_not_analyzed][:5],
+                "behavior": [list(b) for b in behavior], "behavior_review": f.behavior_review, "behavior_skipped": [list(x) for x in f.behavior_not_analyzed][:5],
                 "reasons": [r for r in v.reasons if r.startswith("[hard rule]")][:4]}
     except Exception as e:
         return {**_key(it), "verdict": "ERROR", "error": repr(e)[:160], "seconds": round(time.time() - t0, 2)}

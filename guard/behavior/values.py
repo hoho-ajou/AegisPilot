@@ -81,6 +81,11 @@ class Policy:
             doc = json.loads(path.read_text(encoding="utf-8"))
         self.doc = doc
         self.findings = doc["findings"]
+        for name, f in self.findings.items():
+            # a behavior holds for review at most: BLOCK comes only from an OSV/GHSA malicious release or the deny list
+            for k in ("auto", "call"):
+                if f.get(k) not in ("review", None):
+                    raise ValueError(f"behavior.json: findings.{name}.{k} must be review or null, not {f.get(k)!r}")
         self.auto = set(doc["phases"]["auto"])
         v = doc["values"]
         self.credential = [re.compile(p, re.I) for p in v["credential_path"]]
