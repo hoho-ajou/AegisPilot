@@ -109,6 +109,10 @@ Checked top to bottom; only the first rule that matches and whose 'applies to' i
 | `binary_py` | Binary file with a .py name | 1 / 1 |
 | `new_pth` | New .pth file with an import line | 1 / 2 |
 | `encoded_payload` | New long encoded string together with decode, exec or write code | 1 / 1 |
+| `npm_install_script` | npm: new install script (preinstall, install or postinstall) | 1 / 2 |
+| `npm_install_behavior` | npm: the install script's code newly runs commands, connects out, evaluates code, decodes data or reads secrets | 2 / 1 |
+| `npm_decode_exec` | npm: new code that evaluates decoded data (eval or Function over Buffer.from, atob, fromCharCode or zlib) | 1 / 2 |
+| `npm_obfuscation` | npm: new obfuscator.io-style names (_0x1a2b) where there were none | 1 / 2 |
 
 ## 4. Attack paths (`capabilities.json`)
 

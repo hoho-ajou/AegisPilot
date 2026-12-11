@@ -21,6 +21,7 @@ Example files (one per kind of rule; each maps a rule id to a list of cases):
   post.json          post.json       {"expect", "why", "scan_verdict", "features", "osv_ok", "vdiff", "late",
                                       "verdict": expected verdict after the rules (optional)}
   version_diff.json  post.json       {"expect", "why", "new": {path: text}, "old": {path: text} | null}
+  npm_version_diff.json  post.json   the same for npm releases (npm_version_diff.py): package.json and JavaScript files
 Nothing is downloaded or run: static examples are written to a temporary folder and read like an unpacked package.
 """
 from __future__ import annotations
@@ -33,8 +34,9 @@ import tempfile
 from pathlib import Path
 
 GUARD = Path(__file__).resolve().parent
-KINDS = ("static", "hard", "post", "version_diff")
+KINDS = ("static", "hard", "post", "version_diff", "npm_version_diff")
 VD_KINDS = ("import_time", "binary_py", "new_pth", "encoded_payload")
+NPM_VD_KINDS = ("npm_install_script", "npm_install_behavior", "npm_decode_exec", "npm_obfuscation")
 VERDICT_LABEL = {"ALLOW": "allow", "NEEDS_HUMAN_REVIEW": "review", "BLOCK": "block"}
 # evidence ids made by code rather than by a rule file (review_report / guard_core)
 CODE_EVIDENCE = ("osv", "typosquat", "reputation", "score", "fetch_error", "unscanned_source", "policy_deny")
@@ -68,7 +70,8 @@ def check_capabilities(rs, rules_dir: Path) -> list[str]:
 
 def rule_ids(rs) -> dict[str, list[str]]:
     return {"static": [r["id"] for r in rs.rules], "hard": [h["id"] for h in rs.hard_rules],
-            "post": [r["id"] for r in rs.post_rules], "version_diff": list(VD_KINDS)}
+            "post": [r["id"] for r in rs.post_rules], "version_diff": list(VD_KINDS),
+            "npm_version_diff": list(NPM_VD_KINDS)}
 
 
 def load_examples(rules_dir: Path) -> dict[str, dict]:
@@ -145,6 +148,11 @@ def run_case(kind: str, rule_id: str, case: dict, rs, mods) -> tuple[bool, str, 
         new = {k: v.splitlines() for k, v in case["new"].items()}
         old = {k: v.splitlines() for k, v in case["old"].items()} if case.get("old") is not None else None
         kinds = sorted({h["kind"] for h in version_diff.signals(new, old)})
+        return rule_id in kinds, f"signals: {', '.join(kinds) or 'none'}", None
+    if kind == "npm_version_diff":
+        import npm_version_diff
+        old = case.get("old")
+        kinds = sorted({h["kind"] for h in npm_version_diff.signals(dict(case["new"]), dict(old) if old is not None else None)})
         return rule_id in kinds, f"signals: {', '.join(kinds) or 'none'}", None
     raise ValueError(kind)
 
@@ -302,6 +310,8 @@ def render_doc(rules_dir: Path) -> str:
             "| signal | what | examples |", "|---|---|---|"]
     for k in VD_KINDS:
         out.append(f"| `{k}` | {_cell(titles.get(k, ''))} | {_count(ex, 'version_diff', k)} |")
+    for k in NPM_VD_KINDS:
+        out.append(f"| `{k}` | {_cell(titles.get(k, ''))} | {_count(ex, 'npm_version_diff', k)} |")
 
     import attack_path
     caps = attack_path.load_capabilities(rules_dir / "capabilities.json")

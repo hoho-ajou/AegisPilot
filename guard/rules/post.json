@@ -41,7 +41,11 @@
       "import_time": "New dangerous call that runs when the module is imported",
       "binary_py": "Binary file with a .py name",
       "new_pth": "New .pth file with an import line",
-      "encoded_payload": "New long encoded string together with decode, exec or write code"
+      "encoded_payload": "New long encoded string together with decode, exec or write code",
+      "npm_install_script": "npm: new install script (preinstall, install or postinstall)",
+      "npm_install_behavior": "npm: the install script's code newly runs commands, connects out, evaluates code, decodes data or reads secrets",
+      "npm_decode_exec": "npm: new code that evaluates decoded data (eval or Function over Buffer.from, atob, fromCharCode or zlib)",
+      "npm_obfuscation": "npm: new obfuscator.io-style names (_0x1a2b) where there were none"
     },
     "recent_days": 30,
     "max_bisect_steps": 8,
@@ -76,6 +80,25 @@
     },
     "new_pth": {
       "line_prefix": "import ",
+      "detail_max": 120
+    },
+    "npm": {
+      "about": "The same comparison for npm releases (npm_version_diff.py): package.json and the JavaScript. Measured 2026-12-08 on 1,349 compromised npm releases and 3,968 ordinary updates: these four signals were each on 0.1% or less of the ordinary updates.",
+      "lifecycle": ["preinstall", "install", "postinstall"],
+      "js_suffixes": [".js", ".mjs", ".cjs"],
+      "install_target": "(?:^|[;&|(\\s])node(?:\\.exe)?\\s+(?:-{1,2}[\\w-]+(?:=\\S+)?\\s+)*['\"]?([^\\s'\";&|)]+)",
+      "install_inline": "(?:^|[;&|(\\s])node(?:\\.exe)?\\s+(?:-{1,2}[\\w-]+\\s+)*(?:-e|--eval|-p|--print)\\s+(['\"])(.*?)\\1",
+      "install_behavior": {
+        "process": "child_process|(?<![\\w$.])(?:execSync|spawnSync|execFileSync|execFile|spawn|fork|exec)\\s*\\(|\\.(?:execSync|spawnSync|execFileSync|execFile|spawn|fork)\\s*\\(",
+        "network": "require\\s*\\(\\s*['\"](?:node:)?(?:https?|net|tls|dns|dgram|http2|node-fetch|axios)['\"]\\s*\\)|from\\s+['\"](?:node:)?(?:https?|net|tls|dns|dgram|http2|node-fetch|axios)['\"]|\\b(?:https?|net|tls|dns|dgram|http2)\\.(?:request|get|connect|createConnection|createSocket|lookup|resolve\\w*)\\s*\\(|(?<![\\w.$])fetch\\s*\\(|\\bnew\\s+(?:XMLHttpRequest|WebSocket)\\b",
+        "exec": "(?<![\\w.$])(?:eval|Function)\\s*\\(|\\bvm\\.(?:runIn(?:New|This)?Context|Script|compileFunction)\\b",
+        "decode": "Buffer\\.from\\s*\\([^)\\n]{0,4000}?['\"](?:base64|hex|base64url)['\"]|(?<![\\w.$])atob\\s*\\(|\\bzlib\\.(?:inflate|inflateRaw|gunzip|unzip|brotliDecompress)(?:Sync)?\\b|String\\.fromCharCode\\s*\\(",
+        "secrets": "(?i:discord(?:app)?\\.com/api/webhooks|api\\.telegram\\.org|pastebin\\.com|\\bngrok\\b|metamask|wallet\\.dat)|\\.ssh/|\\.npmrc|\\.aws/credentials|JSON\\.stringify\\s*\\(\\s*process\\.env\\s*\\)"
+      },
+      "decode_exec": "(?<![\\w.$])(?:eval|Function)\\s*\\([^\\n]{0,4000}?(?:Buffer\\.from|atob\\s*\\(|fromCharCode|zlib\\.(?:inflate|gunzip|unzip))",
+      "obf_ident": "\\b_0x[0-9a-f]{4,6}\\b",
+      "obf_min_count": 5,
+      "skip_paths": "(^|/)(node_modules|tests?|__tests__|testing|docs?|examples?|benchmarks?)/|\\.(test|spec)\\.[cm]?js$",
       "detail_max": 120
     }
   },

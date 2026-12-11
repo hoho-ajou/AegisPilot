@@ -7,7 +7,7 @@ Everything the guard looks for in package files, and how it reaches a verdict, l
 | `signals.json` | What to look for: the pattern dictionary (dangerous keywords, decode / exec / download calls, setup.py patterns, dangerous calls in `.pth` files, long encoded blobs), what counts as a test or dev folder, alias-resolution targets, and exceptions for chains inside strings |
 | `rules.json` | Where and how to look, and what evidence to record. Applied top to bottom; this order is the order in which evidence accumulates |
 | `scoring.json` | The verdict: hard rules (order, condition, block/review, reason text). Also the weights, thresholds and reference values of the score shown with the verdict (the score decides nothing on its own), and the weight of the ML score in it |
-| `post.json` | Verdict adjustments after the scan (`post_rules.py`): known malicious version, risky code new in this version, files added later, OSV unreachable, name impersonation, new package. Also the patterns and reference values used to compare against the previous version (`version_diff.py`) |
+| `post.json` | Verdict adjustments after the scan (`post_rules.py`): known malicious version, risky code new in this version, files added later, OSV unreachable, name impersonation, new package. Also the patterns and reference values used to compare against the previous version (`version_diff.py` for PyPI, `npm_version_diff.py` for npm) |
 | `behavior.json` | The policy table for the behavior check (`guard/behavior`): behavior (finding) x execution time (auto = install, interpreter start, import; call) -> block / review / null, the vocabulary used to classify recovered values (credential and auto-run paths, collection and messenger addresses, build tools, the setup.py commands pip runs), and time, size and memory limits (`max_memory_mb`: memory the analysis may add to the process; past it, like past the time limit, the files left that run by themselves are a `not_analyzed` review). It also refines the setup.py hard rule `install_hook_with_keywords`: a cmdclass that maps no command pip runs (`pip_commands`) is no install hook, and subprocess / os.system keywords at build steps (`build_tools` run with the build's own arguments) or under a command pip never runs do not count. The analyzer builds behavior facts from recovered values and data flow, not from text patterns, and this table decides the verdict. The `scoring.json` hard rules `behavior_block` / `behavior_review` feed the result into the verdict |
 
 ## Base rules and rule modules
@@ -108,7 +108,7 @@ Lines starting with the `comment_prefixes` in `languages` (js: `//`, `/*`, `*`; 
 | id | Matches when | Value |
 |---|---|---|
 | `known_malicious` | OSV reports this version as malicious (including removed versions) | `known_malicious` |
-| `new_risky_code` | Risky code appears that was not in the previous version | `version_diff` |
+| `new_risky_code` | Risky code appears that was not in the previous version | `version_diff`, `npm_version_diff` |
 | `late_file` | A file to be installed was recently added to an old version | `late_file` |
 | `osv_unavailable` | OSV could not be reached during the scan | `osv_probe` |
 | `typosquat` | The name is close to a popular package name (distance threshold in `scoring.json`) | `typosquat` |
@@ -118,7 +118,7 @@ Lines starting with the `comment_prefixes` in `languages` (js: `//`, `/*`, `*`; 
 
 ## Examples and the rule list
 
-Each rule has examples that must match (hit) and examples that must pass (miss) in `examples/` (`static.json` = rules.json, `hard.json` = hard rules, `post.json` = verdict adjustments, `version_diff.json` = version comparison signals). Examples are only read, never executed.
+Each rule has examples that must match (hit) and examples that must pass (miss) in `examples/` (`static.json` = rules.json, `hard.json` = hard rules, `post.json` = verdict adjustments, `version_diff.json` = version comparison signals, `npm_version_diff.json` = the same for npm). Examples are only read, never executed.
 
 - `python3 guard/rule_check.py`: runs all examples. Fails when an example does not hold, when a rule has no hit or no miss example, or when examples remain for a rule that no longer exists. When you add a rule, add its examples too.
 - `python3 guard/rule_check.py --doc`: regenerates `RULES.md` (the rule list) from the rule files. Do not edit `RULES.md` by hand. If you change rules without regenerating it, the tests fail.
