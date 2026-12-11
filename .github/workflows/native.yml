@@ -125,6 +125,6 @@ jobs:
           EOF
           (cd out && sha256sum aegis_native-* > SHA256SUMS)
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Compiled module $version" \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false --title "Compiled module $version" \
               --notes "The compiled part of the AegisPilot guard $version, one file per system. The guard downloads the file for its system and checks it against guard/native.json."
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber out/aegis_native-* out/native-entries.json out/SHA256SUMS
