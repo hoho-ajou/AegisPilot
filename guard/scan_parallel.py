@@ -10,13 +10,20 @@ included, ML off):
     10 small        ~2.1s       ~2.2s      ~2.2s
     6 big            4.1s        3.1s       2.8s
 
-So: processes only when a command has PROCESS_MIN_PACKAGES or more, through "forkserver" (a clean server process forks
+So: processes when a command has PROCESS_MIN_PACKAGES or more, through "forkserver" (a clean server process forks
 the workers; plain fork is faster but unsafe here - the hook already runs a deadline watchdog and the Profile thread,
 and forking a process that has threads can deadlock the child). Processes also let a scan stuck past the budget be
-killed, which threads cannot be.
+killed, which threads cannot be. The dependency stage (checks/pypi.py) uses this too: a dependency tree is where most
+of the packages of a command are.
 
-Kept on threads (scan_engine.scan_packages): fewer packages, ML on (every process would load the model again: seconds
-each), AEGIS_SCAN_PROCESSES=0, or any failure to start the pool. Verdicts are the same either way (measured: identical).
+ML on is no reason to stay on threads any more: the models load from their .npz cache in a fraction of a second
+(ml/models.json), and the ML feature readers share one machine-wide pool of worker slots (ml/workers.py).
+
+Kept on threads (scan_engine.scan_packages): fewer packages, AEGIS_SCAN_PROCESSES=0, or any failure to start the pool.
+Verdicts are the same either way (measured: identical).
+
+Workers: the CPUs this process may use (ml/workers.usable_cpus) minus one, between MIN_WORKERS and MAX_WORKERS. Each
+worker lowers its own priority (WORKER_NICE), so the person's other programs get the CPU first.
 """
 from __future__ import annotations
 
@@ -24,6 +31,20 @@ import os
 import time
 
 PROCESS_MIN_PACKAGES = 3
+MIN_WORKERS = 2
+MAX_WORKERS = 8
+WORKER_NICE = 5
+
+
+def default_workers() -> int:
+    try:
+        from ml.workers import usable_cpus
+    except ImportError:
+        try:
+            from workers import usable_cpus
+        except ImportError:
+            usable_cpus = lambda: os.cpu_count() or 1      # noqa: E731
+    return max(MIN_WORKERS, min(MAX_WORKERS, usable_cpus() - 1))
 
 
 def _scan_one(item, project_dir=None):
@@ -31,6 +52,10 @@ def _scan_one(item, project_dir=None):
     as the parent (verdict_cache merges what parallel writers add)."""
     import scan_engine
     name, version = item
+    try:
+        os.nice(WORKER_NICE)
+    except (AttributeError, OSError):
+        pass
     cache = None
     if project_dir:
         try:
@@ -49,24 +74,17 @@ def _scan_one(item, project_dir=None):
 
 
 def _use_processes(items) -> bool:
-    if len(items) < PROCESS_MIN_PACKAGES or os.environ.get("AEGIS_SCAN_PROCESSES", "1") == "0":
-        return False
-    try:
-        from ml_bridge import ml_enabled
-    except ImportError:
-        return True                                   # no ML model installed: nothing to keep in one process
-    try:
-        return not ml_enabled()
-    except Exception:
-        return False
+    return len(items) >= PROCESS_MIN_PACKAGES and os.environ.get("AEGIS_SCAN_PROCESSES", "1") != "0"
 
 
 def scan_packages(items, budget: float | None = None, workers: int | None = None):
     import scan_engine
     budget = scan_engine.SCAN_BUDGET_SECONDS if budget is None else budget
-    workers = scan_engine.SCAN_WORKERS if workers is None else workers
-    if not _use_processes(items) or getattr(scan_engine.scan_packages, "__module__", "scan_engine") != "scan_engine":
-        return scan_engine.scan_packages(items, budget=budget, workers=workers)   # (a replaced scan_packages, e.g. in tests, is honoured)
+    workers = default_workers() if workers is None else workers
+    if getattr(scan_engine.scan_packages, "__module__", "scan_engine") != "scan_engine":
+        return scan_engine.scan_packages(items, budget=budget)      # a replaced scan_packages (tests, patches) is used as is
+    if not _use_processes(items):
+        return scan_engine.scan_packages(items, budget=budget, workers=workers)
     try:
         import multiprocessing as mp
         from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait

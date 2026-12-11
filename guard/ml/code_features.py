@@ -76,8 +76,62 @@ def _pat_counts(code):
         if not hit and k == "sensitive":   # (?i) also matches a few non-ASCII letters (e.g. U+017F for s): no skip then
             low = code.lower()
             hit = not code.isascii() or any(s in low for s in _NEEDS_LOWER)
-        out[k] = len(p.findall(code)) if hit else 0
+        out[k] = (_count(k, code) if k in _LITERALS else len(p.findall(code))) if hit else 0
     return out
+
+
+# Every match of these patterns contains one of its _NEEDS strings. In a large file the pattern runs only on the lines
+# around those strings (the regex engine cannot skip ahead to a look-behind, \b or ^, so it tries every branch at every
+# character; a plain list of literals it scans about 15 times faster). Same count as findall on the whole text.
+_LITERALS = {k: re.compile("|".join(map(re.escape, _NEEDS[k]))) for k in ("exec", "process", "network")}
+_LITERALS["chain"] = re.compile("exec|eval")
+WINDOW_MIN = 20_000              # smaller texts: one findall is cheaper than the windows
+
+
+def _isword(ch):
+    return ch.isalnum() or ch == "_"        # re's \w on str
+
+
+def _count(k, code):
+    """len(pattern k .findall(code)), searched only in windows around the literal hits.
+
+    A window runs from the start of the line where the match can begin to the end of the line where it can end. The
+    only parts of these patterns that cross a line end are \\s* / \\s+, so a window reaches back over spaces, one word
+    (import / from) and spaces again, and forward over spaces. Windows that overlap are merged. Every match holds a hit,
+    so it lies inside one merged window, and no match lies between windows: the search state at a window's start is the
+    same as in the whole text. ^, \\b and the look-behinds see the real text before pos (re keeps the string's start),
+    and each window ends at a \\n or the text's end, where \\b and $ answer the same as at endpos."""
+    p = _CHAIN_RE if k == "chain" else PAT[k]
+    n = len(code)
+    if n < WINDOW_MIN:
+        return len(p.findall(code))
+    wins = []
+    for m in _LITERALS[k].finditer(code, 0, n):
+        j = m.start()
+        while j > 0 and code[j - 1].isspace():
+            j -= 1
+        while j > 0 and _isword(code[j - 1]):
+            j -= 1
+        while j > 0 and code[j - 1].isspace():
+            j -= 1
+        s = code.rfind("\n", 0, j) + 1
+        e = m.end()
+        while e < n and code[e].isspace():
+            e += 1
+        e = code.find("\n", e, n)
+        wins.append((s, n if e < 0 else e))
+    total = 0
+    ws = we = -1
+    for s, e in sorted(wins):
+        if ws >= 0 and s <= we:
+            we = max(we, e)
+            continue
+        if ws >= 0:
+            total += len(p.findall(code, ws, we))
+        ws, we = s, e
+    if ws >= 0:
+        total += len(p.findall(code, ws, we))
+    return total
 
 CODE_FEATURES = ["n_py", "code_lines", "max_line_len", "obfuscation_rate",
                  "exec_cnt", "decode_cnt", "long_blob_cnt", "process_cnt", "network_cnt",
@@ -91,25 +145,51 @@ _DOC_PREV = {tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODI
 _COMMENT_LINE = re.compile(r"(?m)^[ \t]*#.*$")
 
 
+def _c_tokens():
+    """tokenize.generate_tokens wraps each tuple of the C tokenizer (Python 3.12+) in a TokenInfo; read the tuples
+    directly, a third of the time. Used only when it gives the same tokens as generate_tokens on a sample."""
+    try:
+        import _tokenize
+        it = _tokenize.TokenizerIter
+        sample = 'def f(x):\n    """doc"""\n    return f"{x!r}"  # c\n\nclass A: pass\n'
+        got = [tuple(t) for t in it(io.StringIO(sample).readline, extra_tokens=True)]
+        want = [tuple(t) for t in tokenize.generate_tokens(io.StringIO(sample).readline)]
+        return it if got == want else None
+    except Exception:
+        return None
+
+
+_TOKENS = _c_tokens()
+
+
+def _tokens(text):
+    readline = io.StringIO(text).readline
+    if _TOKENS is not None:
+        return _TOKENS(readline, extra_tokens=True)
+    return tokenize.generate_tokens(readline)
+
+
 def strip_comments_docstrings(text):
     """Comments and docstrings replaced by spaces; line numbers and line count stay the same."""
     if len(text) > TOKENIZE_LIMIT:
         return _COMMENT_LINE.sub("", text)
+    COMMENT, STRING, NL = tokenize.COMMENT, tokenize.STRING, tokenize.NL
+    ends = (tokenize.NEWLINE, tokenize.ENDMARKER, COMMENT)
     try:
         spans = []                      # [(start, end)] to blank
         prev = tokenize.NEWLINE
         pending = None                  # a docstring candidate (decided by the next token)
-        for t in tokenize.generate_tokens(io.StringIO(text).readline):
+        for typ, _, start, end, _ in _tokens(text):
             if pending is not None:
-                if t.type in (tokenize.NEWLINE, tokenize.ENDMARKER, tokenize.COMMENT):
+                if typ in ends:
                     spans.append(pending)          # a statement that is one string = a docstring
                 pending = None
-            if t.type == tokenize.COMMENT:
-                spans.append((t.start, t.end))
-            elif t.type == tokenize.STRING and prev in _DOC_PREV:
-                pending = (t.start, t.end)
-            if t.type not in (tokenize.NL, tokenize.COMMENT):
-                prev = t.type
+            if typ == COMMENT:
+                spans.append((start, end))
+            elif typ == STRING and prev in _DOC_PREV:
+                pending = (start, end)
+            if typ != NL and typ != COMMENT:
+                prev = typ
     except (tokenize.TokenError, IndentationError, SyntaxError):
         return _COMMENT_LINE.sub("", text)
     if not spans:
@@ -218,38 +298,78 @@ _ITER_MAX_NESTING = 200     # deeper trees go through _AutoVisitor, so its Recur
 def _auto_counts(tree, is_setup):
     """_AutoVisitor's counts without its per-node method calls (the same rules: function bodies, decorators and
     defaults one level down, the body of if __name__ == "__main__": one level down). None when the tree nests deeper
-    than _ITER_MAX_NESTING."""
+    than _ITER_MAX_NESTING. The children are listed inline (ast.iter_child_nodes' own order: fields in order, list
+    items in order) instead of through its generator: the walk is most of the time of these features."""
     c = {k: 0 for k in AUTO_FEATURES}
     stack = [(tree, 0, 0)]                  # (node, function depth, nesting)
-    iter_children = ast.iter_child_nodes
+    push, pop = stack.append, stack.pop
+    AST, If, Call, funcs = ast.AST, ast.If, ast.Call, _FUNCS
     while stack:
-        node, depth, nest = stack.pop()
+        node, depth, nest = pop()
         if nest > _ITER_MAX_NESTING:
             return None
         n1 = nest + 1
-        if isinstance(node, _FUNCS):
-            stack.extend((ch, depth + 1, n1) for ch in iter_children(node))
+        if isinstance(node, If) and _is_main_guard(node):
+            push((node.test, depth, n1))
+            for ch in node.body:
+                push((ch, depth + 1, n1))
+            for ch in node.orelse:
+                push((ch, depth, n1))
             continue
-        if isinstance(node, ast.If) and _is_main_guard(node):
-            stack.append((node.test, depth, n1))
-            stack.extend((ch, depth + 1, n1) for ch in node.body)
-            stack.extend((ch, depth, n1) for ch in node.orelse)
-            continue
-        if isinstance(node, ast.Call):
-            kind = _kind(_dotted(node.func))
-            if (is_setup or depth == 0) and kind in ("process", "network", "exec"):
-                c[f"auto_{kind}"] += 1
-            if kind == "exec":
-                for arg in node.args:
-                    if any(isinstance(n, ast.Call) and _kind(_dotted(n.func)) == "decode" for n in ast.walk(arg)):
-                        c["decode_exec_chain"] += 1
-                        break
-        stack.extend((ch, depth, n1) for ch in iter_children(node))
+        if isinstance(node, funcs):
+            cd = depth + 1
+        else:
+            cd = depth
+            if isinstance(node, Call):
+                kind = _kind(_dotted(node.func))
+                if (is_setup or depth == 0) and kind in ("process", "network", "exec"):
+                    c[f"auto_{kind}"] += 1
+                if kind == "exec":
+                    for arg in node.args:
+                        if any(isinstance(n, Call) and _kind(_dotted(n.func)) == "decode" for n in ast.walk(arg)):
+                            c["decode_exec_chain"] += 1
+                            break
+        for field in node._fields:
+            v = getattr(node, field, None)
+            if isinstance(v, AST):
+                push((v, cd, n1))
+            elif isinstance(v, list):
+                for x in v:
+                    if isinstance(x, AST):
+                        push((x, cd, n1))
     return c
+
+
+# A name these features count must appear in the code as written: the calls (_kind: subprocess.*, Popen, os.system /
+# popen / exec*, pty.spawn, urllib / socket / http.client / httpx / aiohttp, urlopen, requests.*, exec / eval / compile,
+# builtins.*) and the line patterns of the fallback (PAT process / network / exec, _CHAIN_RE). ASCII code without any
+# of them counts 0 everywhere, so it is not parsed and walked. Non-ASCII code is always parsed: Python folds some
+# non-ASCII letters into ASCII names (NFKC), so the text check could miss them.
+_AUTO_NEEDS = re.compile(r"subprocess|Popen|popen|system|spawn|execv|execl|urllib|socket|http|aiohttp|urlopen"
+                         r"|requests|builtins|(?<![\w.])(?:exec|eval|compile)(?!\w)")
+# the same test, faster: a list of literals is scanned quickly; the look-behind branch is checked by hand
+_AUTO_LIT = re.compile(r"subprocess|Popen|popen|system|spawn|execv|execl|urllib|socket|http|aiohttp|urlopen"
+                       r"|requests|builtins")
+_AUTO_EXEC = re.compile(r"exec|eval|compile")
+
+
+def _auto_needed(code):
+    """bool(_AUTO_NEEDS.search(code)). A literal hidden inside an earlier hit (execompile) follows a letter, so the
+    look-behind rejects it anyway."""
+    if _AUTO_LIT.search(code):
+        return True
+    n = len(code)
+    for m in _AUTO_EXEC.finditer(code):
+        i, j = m.start(), m.end()
+        if (i == 0 or not (_isword(code[i - 1]) or code[i - 1] == ".")) and (j == n or not _isword(code[j])):
+            return True
+    return False
 
 
 def auto_features(code, is_setup):
     """Counts of risky calls that run at import or install time. Code that does not parse: unindented lines instead."""
+    if code.isascii() and not _auto_needed(code):
+        return {k: 0 for k in AUTO_FEATURES}
     if len(code) <= TOKENIZE_LIMIT:
         try:
             tree = ast.parse(code)
@@ -262,14 +382,17 @@ def auto_features(code, is_setup):
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             pass
     c = {k: 0 for k in AUTO_FEATURES}
-    for line in code.splitlines():
-        top = is_setup or (line[:1] not in (" ", "\t") and line.strip())
-        if top:
-            c["auto_process"] += len(PAT["process"].findall(line))
-            c["auto_network"] += len(PAT["network"].findall(line))
-            c["auto_exec"] += len(PAT["exec"].findall(line))
-    c["decode_exec_chain"] = len(_CHAIN_RE.findall(code))
+    # the unindented lines, each searched on its own: joined by a separator no pattern can match across (\s* stops at
+    # \0, and \n gives ^, \b and the look-behinds the same answer as a line start), then one search per pattern
+    top = _LINE_SEP.join(l for l in code.splitlines() if is_setup or (l[:1] not in (" ", "\t") and l.strip()))
+    for k in ("process", "network", "exec"):
+        if any(s in top for s in _NEEDS[k]):
+            c["auto_" + k] = _count(k, top)
+    c["decode_exec_chain"] = _count("chain", code)
     return c
+
+
+_LINE_SEP = "\n\0\n"
 
 
 
