@@ -82,6 +82,7 @@ class Context:
         self.by_rel: dict[str, Path] = {}         # every file given, by its package-relative name
         self.held: set[str] = set()               # test / maintenance files read only when something reaches them
         self.pkg_root: Path | None = None         # the package root folder of the files given
+        self.ecosystem: str | None = None         # features.ecosystem ("npm", "pypi", "bundle" ...)
         self._aside: dict[str, Path] | None = None
         self._left: set[str] = set()
         self._heads: dict[str, str] = {}          # members left in the archive -> what their first bytes are
@@ -755,6 +756,7 @@ def analyze_files(files: list[Path], features, deadline: float | None = None, st
 def _analyze_files(files: list[Path], features, deadline, stop, gcf: _GcFrozen, ml_col=None) -> Context:
     from . import js, python
     ctx = Context(deadline)
+    ctx.ecosystem = getattr(features, "ecosystem", None)
     ctx.gc_keep = gcf.keep
     ctx.ml_files = ml_col
     lim = ctx.limits

@@ -195,6 +195,120 @@ def _ps_code(argv: list[str]) -> str | None:
     return None
 
 
+NONJS = {".sh": "shell script", ".bash": "shell script", ".py": "Python script", ".ps1": "PowerShell script",
+         ".bat": "batch file", ".cmd": "batch file", ".vbs": "VBScript", ".vbe": "VBScript", ".wsf": "Windows script",
+         ".exe": "Windows program", ".scr": "Windows program", ".msi": "Windows installer"}
+# programs of the system (or of the toolchain) whose own name may end in .exe: the file they run is what counts
+SYSTEM_EXE = {"cmd", "powershell", "pwsh", "cscript", "wscript", "mshta", "msiexec", "rundll32", "regsvr32", "conhost",
+              "node", "nodejs", "python", "python3", "py", "bun", "deno", "npm", "npx", "yarn", "pnpm", "git", "where",
+              "reg", "schtasks", "sc", "net", "certutil", "bitsadmin", "curl", "wget", "tar", "taskkill", "xcopy", "robocopy"}
+# a Makefile or the command expansions of node-gyp's .gyp files (sources/npm.run_texts names them so): a native build
+BUILD_TEXT = re.compile(r"~gyp\.sh$|~(?:[^/]*__)?(?:GNUmakefile|makefile|Makefile)\.sh$")
+BUILD_WRAPPERS = {"node-gyp", "node-gyp-build", "node-pre-gyp", "prebuild", "prebuild-install", "cmake-js", "npm", "npx",
+                  "yarn", "pnpm"}
+# commands a build script may run around the compiler without being more than a build
+BUILD_SCRIPT_CHORES = {"echo", "printf", "cd", "pushd", "popd", "mkdir", "cp", "mv", "rm", "ln", "touch", "ls", "pwd", "set",
+                       "export", "exit", "true", "false", "test", "[", "[[", "dirname", "basename", "chmod", "strip", "ar",
+                       "ranlib", "install", "node-gyp", "node-gyp-build", "prebuild-install"}
+
+
+def build_only_script(ctx, target: str) -> bool:
+    """The shell script `target` names is one file the package ships whose commands are a native build only: a compiler
+    or build tool (behavior.json build_tools), with nothing but chores around it (cd, mkdir, cp, echo ...). Such a
+    script is left to the ML model, like node-gyp. `./compile.sh` after a `cd` is found by its tail."""
+    if not hasattr(ctx, "bundled"):
+        return False
+    t = target.strip("'\"").replace("\\", "/")
+    status, path = ctx.bundled(t)
+    if path is None:
+        found = ctx.bundled_tail(t.lstrip("./")) if hasattr(ctx, "bundled_tail") else []
+        if len(found) != 1:
+            return False
+        path = found[0][1]
+    try:
+        if path.stat().st_size > 64 * 1024:
+            return False
+        text = path.read_text(errors="replace")
+    except OSError:
+        return False
+    tools = policy().build_tools | {"make", "gmake", "cmake", "ninja", "meson"}
+    text = re.sub(r"\\\r?\n", " ", text)                       # continued lines: one command
+    text = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    progs = set()
+    for pipeline in _split_commands(text):
+        for cmd in pipeline:
+            argv = _argv(cmd)
+            if not argv or argv[0] in CLOSERS or argv[0] in ("for", "case", "select", "if", "while", "until"):
+                continue
+            progs.add(_prog(argv))
+    progs.discard("")
+    return bool(progs & tools) and progs <= tools | BUILD_SCRIPT_CHORES
+
+
+def _suffix(t: str) -> str:
+    base = t.replace("\\", "/").rsplit("/", 1)[-1]
+    i = base.rfind(".")
+    return base[i:].lower() if i > 0 else ""
+
+
+def nonjs_start(args: list[str]) -> str | None:
+    """What a command (`args`: the program and its own arguments, wrappers left out) starts that is not JavaScript: a
+    shell / Python / PowerShell / batch / VBScript file, a Windows program or installer file, or an encoded PowerShell
+    command; None for anything else. Code given inline (`sh -c`, `python -c`, `cmd /c`) is not a file: its commands
+    are read one by one. Only clear cases: `sh ./configure`, `python -m x` and build tools are left to the ML model."""
+    if not args:
+        return None
+    p = args[0].strip("'\"").replace("\\", "/")
+    base = p.rsplit("/", 1)[-1].lower()
+    name = base[:-4] if base.endswith((".exe", ".cmd", ".bat")) else base
+    if name in BUILD_WRAPPERS:                       # node-gyp.cmd, npm.cmd: Windows wrappers of the toolchain
+        return None
+    rest = [a.strip("'\"") for a in args[1:]]
+
+    def first(skip: tuple = ()) -> str | None:
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a.lower() in skip:
+                i += 2
+                continue
+            if not a.startswith(("-", "+", "//")):         # //nologo: a Windows Script Host option
+                return a
+            i += 1
+        return None
+
+    def kind(t: str | None, allowed: tuple) -> str | None:
+        s = _suffix(t) if t else ""
+        return f"{NONJS[s]} {t}" if s in allowed else None
+
+    if name in ("sh", "bash", "zsh", "dash", "ksh"):
+        if any(a.startswith("-") and not a.startswith("--") and "c" in a[1:] for a in rest):
+            return None
+        return kind(first(("-o", "+o", "-O", "+O")), (".sh", ".bash"))
+    if re.fullmatch(r"python[\d.]*|py|pypy3?", name):
+        if "-c" in rest or "-m" in rest:
+            return None
+        return kind(first(("-w", "-x")), (".py",))
+    if name in ("powershell", "pwsh"):
+        low = [a.lower() for a in rest]
+        if any(a in ("-enc", "-e", "-encodedcommand", "-ec") for a in low):
+            return "encoded PowerShell command"
+        for i, a in enumerate(low):
+            if a in ("-file", "-f") and i + 1 < len(rest):
+                return kind(rest[i + 1], tuple(NONJS)) or f"PowerShell script {rest[i + 1]}"
+        return kind(next((a for a in rest if _suffix(a) == ".ps1"), None), (".ps1",))
+    if name in ("cscript", "wscript"):
+        return kind(first(), (".vbs", ".vbe", ".wsf", ".js")) and f"Windows script {first()}"
+    if name == "mshta":
+        return f"HTML application {first() or ''}".strip()
+    if name == "msiexec":
+        return kind(next((a for a in rest if _suffix(a) == ".msi"), None), (".msi",))
+    if name in SYSTEM_EXE:
+        return None
+    s = _suffix(p)
+    return f"{NONJS[s]} {args[0]}" if s in NONJS else None     # the file itself: ./setup.sh, bin\x.exe, run.bat
+
+
 def analyze(text: str, ctx, phase: str, file: str, line: int, depth: int = 0, tainted: set | None = None) -> dict:
     """Facts of one command line into ctx (behavior.Context). Returns {"programs": [...], "sysinfo": bool,
     "network": bool} so a caller (Python's check_output, a JS execSync) can taint what the command prints.
@@ -312,6 +426,15 @@ def analyze(text: str, ctx, phase: str, file: str, line: int, depth: int = 0, ta
                 why = ctx.shipped_binary(_prog_token(argv), file)
                 if why:
                     ctx.emit("runs_shipped_binary", phase, file, line, f"{why}: {cmd}")
+            # an npm install that starts a script or a program that is not JavaScript (native builds left out)
+            if phase in pol.findings["install_runs_nonjs"].get("phases", ()) and not BUILD_TEXT.search(file or ""):
+                what = nonjs_start(args)
+                if what and what.startswith("shell script ") and build_only_script(ctx, what[len("shell script "):]):
+                    what = None                             # a script that only compiles: a native build
+                if what:
+                    ctx.impure = True                       # depends on the ecosystem, not on this text alone
+                if what and getattr(ctx, "ecosystem", None) == "npm":
+                    ctx.emit("install_runs_nonjs", phase, file, line, f"{what}: {cmd}")
             if prog.startswith(("powershell", "pwsh")):
                 enc = _ps_decode(argv)
                 if enc:
