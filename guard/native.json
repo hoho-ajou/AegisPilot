@@ -6,29 +6,28 @@
   "files": {
     "linux-x86_64": {
       "file": "aegis_native-0.1.4-linux-x86_64.abi3.so",
-      "size": 7819216,
-      "sha256": "c2180fec19bf7224b264537e1ac985763334514f82105cb3ea4e73888f608963",
-      "built": "local build (Ubuntu 24.04, glibc 2.34 or later): replaced by the CI manylinux build before release"
+      "size": 7919744,
+      "sha256": "ea0fac9619a75f3b2a78ff12e87990c3c70c15eee071a7cde8f9b47078d8e95c"
     },
     "linux-aarch64": {
       "file": "aegis_native-0.1.4-linux-aarch64.abi3.so",
-      "size": null,
-      "sha256": null
+      "size": 7716768,
+      "sha256": "6da20d6b116bdac18a825c5f19d98c30dd7d88e1d977ebffc4d9d70a901b077a"
     },
     "darwin-arm64": {
       "file": "aegis_native-0.1.4-darwin-arm64.abi3.so",
-      "size": null,
-      "sha256": null
+      "size": 6455072,
+      "sha256": "88bea7f1e7d6fd055392c93ec7e1b8d75b32d0ba8b516b5ed357fe5311a8af10"
     },
     "darwin-x86_64": {
       "file": "aegis_native-0.1.4-darwin-x86_64.abi3.so",
-      "size": null,
-      "sha256": null
+      "size": 6839344,
+      "sha256": "1ce4362be8fa057eb0c102ce48a415173815e673e0066c25c39a9f74e6142a2b"
     },
     "win32-amd64": {
       "file": "aegis_native-0.1.4-win32-amd64.pyd",
-      "size": null,
-      "sha256": null
+      "size": 6669312,
+      "sha256": "2a4a1680e7559d41cd1eaa4e08f35f0189a1a8f210f84d266e6db892a86c36ef"
     }
   }
 }
