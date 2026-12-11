@@ -258,6 +258,8 @@ class CompiledPython(unittest.TestCase):
             lines = [n for n, line in enumerate(t.split("\n"), 1) if any(x in line for x in lits)]
             self.assertEqual(list(f.lines(t)), lines, t)
 
+    @unittest.skipIf(sys.version_info < (3, 12), "the compiled walk keeps the depths of 3.12+, whose frames count "
+                                                 "toward the recursion limit differently from 3.11")
     def test_py_walk_hands_back_near_the_limit(self):
         # started at every depth up to the recursion limit: near it the compiled walk runs Interp's own methods at the
         # depth they have in Python, so what a RecursionError cuts off is the same
@@ -303,6 +305,15 @@ def _ast_dicts(n, pos=True):
     return d
 
 
+def _without_type_params(d):
+    """a py_parse_dump tree without the type_params fields 3.12 added (empty where the source has none)"""
+    if isinstance(d, list):
+        return [_without_type_params(x) for x in d]
+    if isinstance(d, dict):
+        return {k: _without_type_params(v) for k, v in d.items() if not (k == "type_params" and v == [])}
+    return d
+
+
 class CompiledParser(unittest.TestCase):
     """The Rust parser of Python source (native/src/pyparse.rs) against ast.parse."""
     SOURCES = [
@@ -334,7 +345,16 @@ class CompiledParser(unittest.TestCase):
         import ast
         for src in self.SOURCES:
             with self.subTest(src=src[:40]):
-                self.assertEqual(native_rx.NATIVE.py_parse_dump(src), _ast_dicts(ast.parse(src)))
+                try:
+                    want = _ast_dicts(ast.parse(src))
+                except SyntaxError:
+                    # the parser reads the newest grammar (type parameters, `type X = ...`) whatever Python runs it
+                    self.assertLess(sys.version_info, (3, 12), src)
+                    continue
+                got = native_rx.NATIVE.py_parse_dump(src)
+                if sys.version_info < (3, 12):
+                    got = _without_type_params(got)
+                self.assertEqual(got, want)
 
     def test_refuses_what_ast_refuses(self):
         for src in ["x = (1,\n", "def f(:\n", "1 = x\n", "f(x for x in y, 1)\n", "f(a=1, b)\n", "if x:\npass\n",

@@ -330,8 +330,7 @@ def _native_rules(rs: Ruleset, signals: dict):
                    sorted(rs.alias_builtins))
         native = native_rx.NATIVE.RuleSet(sigs, rules, [pos[n] for n in sl.get("payload_signals", [])],
                                           rs.max_literal_scan_bytes, rs.snippet_max, views, aliases,
-                                          (sys.version_info >= (3, 11)) + (sys.version_info >= (3, 13)),
-                                          sys.version_info >= (3, 12))
+                                          _b64_level(), sys.version_info >= (3, 12))
         return native, native.runs()
     except Exception:                                    # noqa: BLE001 - the Python detectors then
         return None, []
@@ -756,6 +755,19 @@ def add_evidence(rs: Ruleset, features, rule: str, path: Path, lines: list[str],
 
 
 # ----------------------------------------------------------------------------- detectors
+
+def _b64_level() -> int:
+    """How this Python's base64.b64decode(validate=True) reads padding, for the compiled entropy to match it: 0 the
+    lenient decoder (3.10), 1 strict (3.11, 3.12), 2 strict with no pad where a group of four starts (3.13+). Probed,
+    not read from the version: 3.11 and 3.12 patch releases took up the 3.13 rule (3.11.18 and 3.12.16 refuse it)."""
+    if sys.version_info < (3, 11):
+        return 0
+    try:
+        base64.b64decode("YWJj=", validate=True)
+        return 1
+    except Exception:  # noqa: BLE001 - binascii.Error: the 3.13 rule
+        return 2
+
 
 def _entropy_of_block(block: str) -> float:
     try:
