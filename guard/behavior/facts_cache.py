@@ -54,13 +54,23 @@ def _db():
     return _conn
 
 
+def _native_files() -> list:
+    """The compiled module's file: built in the guard folder, or the downloaded build (native_load)."""
+    try:
+        import native_load
+        f = native_load.path() or native_load.local_build() or native_load.downloaded(check=False)
+        return [f] if f else []
+    except Exception:                                    # noqa: BLE001 - only a cache key
+        return sorted(Path(__file__).parent.parent.glob("aegis_native*"))
+
+
 def _analyzer_hash() -> str:
     global _code_hash
     if _code_hash is None:
         h = hashlib.sha256()
         for f in sorted(Path(__file__).parent.glob("*.py")):
             h.update(f.name.encode() + b"\0" + f.read_bytes())
-        for f in sorted(Path(__file__).parent.parent.glob("aegis_native*")):     # the compiled walks run here too
+        for f in _native_files():                                          # the compiled walks run here too
             try:
                 st = f.stat()
                 h.update(f"{f.name}:{st.st_size}:{st.st_mtime_ns}".encode())

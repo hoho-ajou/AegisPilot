@@ -25,6 +25,9 @@
                                         download the ML model now (~/.aegis/ml/models, a few seconds);
                                         without it, it is downloaded on the first PyPI check
   python3 guard/guard_cli.py ml-uninstall [--yes]
+  python3 guard/guard_cli.py native-install [--from DIR] [--yes]
+                                        download the compiled part of the guard for this system now (~/.aegis/native);
+                                        without it, it is downloaded on the first check
   sudo python3 guard/guard_cli.py system-install [--prefix DIR] [--managed-hooks-only] [--dry-run] [--from-user-folder]
                                         root-owned install + Claude Code hooks pinned in managed settings
   sudo python3 guard/guard_cli.py system-uninstall [--prefix DIR]
@@ -113,6 +116,7 @@ def verify() -> int:
         print(f"ML (npm): {ml_install.status_npm(ml_bridge.ml_dir())}")
     except Exception as e:                                      # the ML line must never break verify
         print(f"ML: status unknown ({type(e).__name__})")
+    print(f"Compiled module: {native_status()}")
     findings = integrity.check_integrity()
     for f in findings:
         print(f"  - {f}")
@@ -244,6 +248,57 @@ def ml_cmd(cmd: str, argv: list[str]) -> int:
             print(f"{g} model not installed: {e} (npm packages are checked by the rules; ml-install retries)")
     print(f"ML: {ml_install.status(folder)}. It is used for PyPI packages from the next check on (AEGIS_ML=0 turns it off).")
     print(f"ML (npm): {ml_install.status_npm(folder)}")
+    return 0
+
+
+def native_status() -> str:
+    """One line on aegis_native: where it is loaded from, or why it is missing (never raises)."""
+    try:
+        import native_load as nl
+        if nl.local_build():
+            return f"built in this folder ({nl.local_build().name})"
+        e = nl.entry()
+        if e is None:
+            return f"no build listed for this system ({nl.system()}): installs cannot be checked"
+        if nl.downloaded():
+            return f"{e['file']} for {nl.system()}, SHA-256 checked ({nl.native_dir() / 'models'})"
+        if nl.downloaded(check=False):
+            return f"{e['file']} differs from native.json (SHA-256): run guard_cli.py native-install"
+        return f"not downloaded yet for {nl.system()}: it is downloaded on the first check, or run guard_cli.py native-install"
+    except Exception as e:                                      # noqa: BLE001 - a status line
+        return f"status unknown ({type(e).__name__})"
+
+
+def native_cmd(argv: list[str]) -> int:
+    """native-install: the compiled part of the guard for this system, into ~/.aegis/native (or AEGIS_NATIVE_DIR)."""
+    import argparse
+    import ml_install
+    import native_load as nl
+    ap = argparse.ArgumentParser(prog="guard_cli.py native-install")
+    ap.add_argument("--from", "--source", dest="src", type=Path, help="a folder with the file (default: download it)")
+    ap.add_argument("--yes", action="store_true", help="no typed confirmation")
+    a = ap.parse_args(argv)
+    if not a.yes and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("Outside a terminal, run with --yes.")
+        return 2
+    e = nl.entry()
+    if e is None:
+        print(f"No build of the compiled module is listed for this system ({nl.system()}) in native.json.")
+        return 1
+    folder = nl.native_dir()
+    print(f"AegisPilot compiled module into {folder / 'models'}: {e['file']} ({e.get('size', 0) / 1e6:.0f}MB) from "
+          f"{a.src or ml_install.group_release_url('native')}, checked against native.json")
+    if not a.yes and input("Type install to go on: ").strip() != "install":
+        print("Cancelled.")
+        return 1
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        ml_install.install_models(folder / "models", a.src, group="native")
+        ml_install._auto_state(folder, "native").unlink(missing_ok=True)
+    except (OSError, ValueError) as err:
+        print(f"Not installed: {err}")
+        return 1
+    print(f"Compiled module: {native_status()}")
     return 0
 
 
@@ -420,6 +475,8 @@ if __name__ == "__main__":
                          ensure_ascii=False, indent=2))
     elif cmd in ("ml-install", "ml-uninstall"):
         sys.exit(ml_cmd(cmd, sys.argv[2:]))
+    elif cmd == "native-install":
+        sys.exit(native_cmd(sys.argv[2:]))
     elif cmd in ("system-install", "system-uninstall"):
         sys.exit(system_cmd(cmd, sys.argv[2:]))
     elif cmd == "selftest":

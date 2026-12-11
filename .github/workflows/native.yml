@@ -1,9 +1,19 @@
 name: native
 
-# the compiled part of the guard (native/, required) built and checked on every system the guard runs on
+# The compiled part of the guard (native/, required), built and checked on every system the guard runs on.
+# A release does not carry it: guard/native.json lists one build per system with its SHA-256 and the guard downloads it
+# from the GitHub release native-<version>. Pushing the tag native-<version> (the version in guard/native.json) builds
+# every system, runs the tests on each build, and attaches the files and native-entries.json (the "files" block for
+# guard/native.json) to that release. docs/release.md has the order. A push of a release branch, or a pull request, runs the same builds and
+# keeps them as workflow artifacts (gh run download), without a release.
+#
+# Every build uses Python 3.12: native/gen_tables.py takes its Unicode tables from the Python that builds the module.
+# Linux builds run in the manylinux2014 image (glibc 2.17), so they load on older Linux systems too.
 on:
   push:
-    branches: ["work/rust-*"]
+    branches: ["work/rust-*", "release/*"]   # a release branch: builds and tests every system (artifacts only)
+    tags: ["native-*"]
+  pull_request:                              # every system built and tested for a pull request too (artifacts only)
   workflow_dispatch:
 
 permissions:
@@ -15,10 +25,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-13, windows-latest]
+        include:
+          - {os: ubuntu-latest, system: linux-x86_64, ext: abi3.so, manylinux: quay.io/pypa/manylinux2014_x86_64}
+          - {os: ubuntu-24.04-arm, system: linux-aarch64, ext: abi3.so, manylinux: quay.io/pypa/manylinux2014_aarch64}
+          - {os: macos-latest, system: darwin-arm64, ext: abi3.so}
+          - {os: macos-15-intel, system: darwin-x86_64, ext: abi3.so}
+          - {os: windows-latest, system: win32-amd64, ext: pyd}
     defaults:
       run:
         shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -26,13 +43,27 @@ jobs:
       - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b  # v5.3.0
         with:
           python-version: "3.12"
+      - name: Build the module (Linux, in the manylinux image)
+        if: matrix.manylinux
+        run: |
+          docker run --rm -v "$PWD:/io" -w /io "${{ matrix.manylinux }}" bash -euc '
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+            /opt/python/cp312-cp312/bin/python scripts/build_native.py
+            chown -R '"$(id -u):$(id -g)"' guard native'
+          # every glibc symbol it needs must be in glibc 2.17
+          newest=$(objdump -T guard/aegis_native.abi3.so | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)
+          echo "newest glibc symbol: $newest"
+          [ "$(printf '%s\nGLIBC_2.17\n' "$newest" | sort -V | tail -1)" = "GLIBC_2.17" ]
       - name: Rust
+        if: ${{ !matrix.manylinux }}
         run: |
           if ! command -v cargo >/dev/null; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
       - name: Build the module
+        if: ${{ !matrix.manylinux }}
         run: python scripts/build_native.py
       - name: The module against the Python reference
         run: python tests/test_native.py
@@ -41,8 +72,59 @@ jobs:
       - name: The whole suite (Linux and macOS; native Windows is not a supported system)
         if: runner.os != 'Windows'
         run: python scripts/run_tests.py
+      - name: Name the file as guard/native.json does, with its entry
+        run: |
+          mkdir -p out
+          version=$(python -c 'import json; print(json.load(open("guard/native.json"))["version"])')
+          f="aegis_native-${version}-${{ matrix.system }}.${{ matrix.ext }}"
+          cp guard/aegis_native.${{ matrix.ext }} "out/$f"
+          python - "out/$f" "${{ matrix.system }}" <<'EOF'
+          import hashlib, json, sys
+          from pathlib import Path
+          f = Path(sys.argv[1])
+          entry = {"file": f.name, "size": f.stat().st_size, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
+          Path(f"out/entry-{sys.argv[2]}.json").write_text(json.dumps({sys.argv[2]: entry}))
+          print(json.dumps({sys.argv[2]: entry}, indent=2))
+          EOF
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: aegis_native-${{ matrix.os }}
-          path: guard/aegis_native.*
+          name: aegis_native-${{ matrix.system }}
+          path: out/*
           if-no-files-found: error
+
+  release:
+    # only for the tag native-<version>, after every system built and passed
+    if: startsWith(github.ref, 'refs/tags/native-')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          path: out
+          merge-multiple: true
+      - name: Attach the builds and their entries to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("guard/native.json"))["version"])')
+          [ "$TAG" = "native-$version" ] || { echo "tag $TAG is not native-$version (guard/native.json)"; exit 1; }
+          python3 - <<'EOF'
+          import json
+          from pathlib import Path
+          files = {}
+          for f in sorted(Path("out").glob("entry-*.json")):
+              files.update(json.loads(f.read_text()))
+          Path("out/native-entries.json").write_text(json.dumps({"files": files}, indent=2) + "\n")
+          print(Path("out/native-entries.json").read_text())
+          EOF
+          (cd out && sha256sum aegis_native-* > SHA256SUMS)
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Compiled module $version" \
+              --notes "The compiled part of the AegisPilot guard $version, one file per system. The guard downloads the file for its system and checks it against guard/native.json."
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber out/aegis_native-* out/native-entries.json out/SHA256SUMS

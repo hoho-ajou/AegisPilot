@@ -134,6 +134,7 @@ Format:
 | `AEGIS_CACHE` | `1` | `0`: turn off the verdict cache (below) |
 | `AEGIS_FACTS_CACHE` | `1` | `0`: turn off the per-file analysis cache (`~/.aegis/cache/facts.sqlite`): what the behavior check found in a file is reused when the same file content comes again, for example in the next release of a package |
 | `AEGIS_ML_DIR` | `~/.aegis/ml` | the folder of the [ML model](ml.md) (its model files) |
+| `AEGIS_NATIVE_DIR` | `~/.aegis/native` | the folder of the downloaded [compiled module](install.md#the-compiled-module) |
 
 `guard_cli.py verify` lists switches that are set in the environment but ignored.
 

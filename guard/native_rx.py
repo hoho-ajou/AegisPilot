@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import re
 
-try:
-    import aegis_native as NATIVE
-except ImportError as e:
-    raise ImportError("aegis_native, the compiled part of the guard, is not installed: build it with "
-                      "`python3 scripts/build_native.py` (needs Rust's cargo)") from e
+import native_load
+
+# built in this checkout, or the build for this machine listed in native.json (downloaded and SHA-256 checked);
+# native_load.NativeMissing (an ImportError) says why when there is none
+NATIVE = native_load.load()
 _Rx = NATIVE.Rx
 _Literals = NATIVE.Literals
 
