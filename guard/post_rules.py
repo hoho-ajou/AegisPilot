@@ -4,7 +4,7 @@ AegisPilot - rules applied after the scan, before the policy stage.
 Which rules run, in what order, on which scan verdicts and with what result - and every number and pattern they use -
 are in guard/rules/post.json. This module only knows how to check each one. A rule never lowers a verdict.
 
-  known_malicious  OSV lists this exact release as malicious (MAL-... or an advisory about a takeover / injected code).
+  known_malicious  OSV lists this exact release as malicious (a MAL- record).
                 Always BLOCK. Checked even when the release can no longer be downloaded: compromised releases are usually
                 deleted from PyPI, and the scan then only said "version does not exist" (measured 2026-10-15 on
                 num2words 0.5.15 and ultralytics 8.3.41), losing the fact that it was malware.
@@ -40,7 +40,6 @@ import rule_engine
 RULES = rule_engine.current()
 NEW_PACKAGE_DAYS = RULES.new_package_days
 TYPOSQUAT_ESTABLISHED_DAYS = RULES.typosquat_established_days   # a project older than this is not a squat by name alone
-_MALICIOUS = RULES.malicious_text
 OSV_PROBE = RULES.osv_probe              # a release with several fixed advisories: a working OSV always returns some
 OSV_PROBE_TIMEOUT = RULES.osv_probe_timeout
 
@@ -96,14 +95,9 @@ def typosquat_of(result) -> str | None:
 
 
 def malicious_ids(vulns) -> list[str]:
-    """Ids of the OSV records in `vulns` that call the release malicious."""
-    ids = []
-    for v in vulns or []:
-        vid = str(v.get("id", ""))
-        text = f"{v.get('summary') or ''} {(v.get('details') or '')[:RULES.malicious_details_chars]}"
-        if vid.startswith(RULES.malicious_id_prefixes) or _MALICIOUS.search(text):
-            ids.append(vid)
-    return ids
+    """Ids of the malicious-package records (MAL-) in `vulns`. Every other advisory is a known vulnerability: a review."""
+    ids = [str(v.get("id", "")) for v in vulns or []]
+    return [i for i in ids if i.startswith(RULES.malicious_id_prefixes)]
 
 
 def known_malicious(result, version: str | None = None) -> list[str]:

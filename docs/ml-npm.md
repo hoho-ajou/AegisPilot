@@ -4,7 +4,7 @@ The PyPI model ([ml.md](ml.md)) reads PyPI data and Python code. This page expla
 
 **Status (2026-12-10):** model 7 (`aegis-ml-npm-full-7.json.gz`, 41 features, threshold 0.4442) is in `guard/ml/models.json` (npm_full only). The guard downloads it from the GitHub release `ml-models-npm-7` on the first npm check and checks its SHA-256. Until it can be downloaded, npm packages are checked by the rules alone (a failed automatic download is tried again after 6 hours, or at once with `guard_cli.py ml-install`).
 
-**What the model can do:** raise a REVIEW, never a BLOCK. A score at or above 0.4442 becomes a REVIEW only when the package's code shows a behavior signal (two stages, below); package profile alone (no README, a free e-mail address, few keywords) never does. Install is blocked only for a release OSV/GHSA lists as malicious and for the deny list.
+**What the model can do:** raise a REVIEW, never a BLOCK. A score at or above 0.4442 becomes a REVIEW only when the package's code shows a behavior signal (two stages, below); package profile alone (no README, a free e-mail address, few keywords) never does. Install is blocked only for a release OSV lists as malicious (a MAL- record) and for the deny list.
 
 ## Results (model 7)
 

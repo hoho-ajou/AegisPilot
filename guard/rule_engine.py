@@ -195,7 +195,7 @@ class Ruleset:
             for ref in evidence_refs(h.get("when", {})):
                 if ref not in produced:
                     raise RulesetError(f"scoring.json: hard rule '{h.get('id')}' refers to evidence '{ref}' that no rule leaves")
-            # a hard rule holds for review at most: BLOCK comes only from a release OSV/GHSA lists as malicious
+            # a hard rule holds for review at most: BLOCK comes only from a release OSV lists as malicious (a MAL- record)
             # (post.json known_malicious) or the deny list (policy.py), never from what the code does
             if h.get("action") == "block":
                 raise RulesetError(f"scoring.json: hard rule '{h.get('id')}' has action 'block': only review is accepted "
@@ -233,9 +233,6 @@ class Ruleset:
         try:
             km = post["known_malicious"]
             self.malicious_id_prefixes = tuple(km["id_prefixes"])
-            self.malicious_text = rx("known_malicious.text_regex", km["text_regex"],
-                                     re.IGNORECASE if km.get("text_ignorecase") else 0)
-            self.malicious_details_chars = int(km["details_chars"])
             self.malicious_max_ids = int(km["max_ids"])
             self.typosquat_established_days = int(post["typosquat"]["established_days"])
             self.new_package_days = int(post["new_package"]["days"])

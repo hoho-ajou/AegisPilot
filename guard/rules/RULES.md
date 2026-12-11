@@ -45,7 +45,7 @@ Applied top to bottom; this is the order evidence piles up in.
 
 ## 2. Score and verdict (`scoring.json`)
 
-The score is shown with the verdict and decides nothing (review threshold 0.25). No rule of the scan blocks: BLOCK comes only from a release OSV/GHSA lists as malicious (post.json) or the deny list.
+The score is shown with the verdict and decides nothing (review threshold 0.25). No rule of the scan blocks: BLOCK comes only from a release OSV lists as malicious (a MAL- record) (post.json) or the deny list.
 
 | subscore | weight |
 |---|---|
@@ -93,7 +93,7 @@ Checked top to bottom; only the first rule that matches and whose 'applies to' i
 
 | # | id | what | applies to | result | examples |
 |---|---|---|---|---|---|
-| 1 | `known_malicious` | Release that OSV records as malicious (including releases removed from PyPI) | all | block | 3 / 2 |
+| 1 | `known_malicious` | Release that OSV records as malicious (including releases removed from PyPI) | all | block | 2 / 3 |
 | 2 | `new_risky_code` | This release adds risky code the previous release did not have | allow, review | review | 1 / 2 |
 | 3 | `late_file` | A file that will be installed was recently added to an old release | allow, review | review | 1 / 1 |
 | 4 | `fresh_release` | The version being installed was published within the last day (a hijacked release does its damage in its first hours) | allow, review | review | 2 / 2 |

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "about": "Verdict: hard rules (top to bottom; each that matches makes it at least a REVIEW; a hard rule never blocks) and the ML model's review. Subscores and their weighted sum are the score shown with the verdict; the score decides nothing. BLOCK comes only from a release OSV/GHSA lists as malicious (post.json known_malicious) or the deny list; dangerous code, even code that runs at install, interpreter start or import, is a REVIEW with its evidence. If you change a value, re-measure with the tests and with benign and malicious samples.",
+  "about": "Verdict: hard rules (top to bottom; each that matches makes it at least a REVIEW; a hard rule never blocks) and the ML model's review. Subscores and their weighted sum are the score shown with the verdict; the score decides nothing. BLOCK comes only from a release OSV lists as malicious (a MAL- record) (post.json known_malicious) or the deny list; dangerous code, even code that runs at install, interpreter start or import, is a REVIEW with its evidence. If you change a value, re-measure with the tests and with benign and malicious samples.",
   "thresholds": {
     "block": 0.6,
     "review": 0.25,

@@ -31,7 +31,7 @@ Some sources cannot be read: private indexes the guard does not know, `ssh://` a
 
 | Verdict | Meaning |
 | --- | --- |
-| BLOCK | Only two things: a release OSV/GHSA records as malicious, or a package on your deny list. The command is stopped. |
+| BLOCK | Only two things: a release OSV records as malicious (a MAL- record), or a package on your deny list. The command is stopped. |
 | REVIEW | A rule flagged something that is not a BLOCK: dangerous code, also code that runs by itself (at install, at Python start, at import, or as a hook or MCP server the agent starts) and runs downloaded or hidden code, sends credentials or data out, opens a remote shell, registers itself to run at startup or deletes your files (shown with the rule, file and line), a known vulnerability (any severity, shown with the fixed version), a suspicious install step, a name close to a popular package, risky code new in this release, a version published less than 24 hours ago (shown with the newest version over a day old), an ML score at or above its review threshold. Or part of the install could not be checked. Someone has to decide. Records show it as `NEEDS_HUMAN_REVIEW`. |
 | ALLOW | Neither of the above. The command runs and nothing is shown. ALLOW means no evidence of a problem was found, not that the package is verified safe. |
 
@@ -47,7 +47,7 @@ The default is `user` mode: you decide on every REVIEW and BLOCK. `auto` mode is
 | BLOCK | The command is refused. You see a notice with the rules that held each package and the report path; the agent tells you the next step. | The same notice for you. The agent gets no ack: it uses another package or version, or goes on without it. |
 | Actions on the guard itself | Claude Code's approval dialog. You decide. | Claude Code's approval dialog. You decide. |
 
-The notice is shown by Claude Code itself (the hook's `systemMessage`), so you see it whatever the agent does next. In `auto` mode the agent is also told to start its final answer with a one-line summary per package (for example `[AegisPilot] ctx 0.2.2 blocked · known malicious version`). The full record is always in `.aegis/reviews/` (see below).
+The notice is shown by Claude Code itself (the hook's `systemMessage`), so you see it whatever the agent does next. In `auto` mode the agent is also told to start its final answer with a one-line summary per package (for example `[AegisPilot] num2words 0.5.15 blocked · known malicious version`). The full record is always in `.aegis/reviews/` (see below).
 
 To switch, create `.aegis/policy.json` in the project:
 

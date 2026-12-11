@@ -10,11 +10,8 @@
     {"id": "typosquat", "title": "Recent project with a name close to a popular package", "applies_to": ["ALLOW"], "verdict": "NEEDS_HUMAN_REVIEW"}
   ],
   "known_malicious": {
-    "about": "OSV records that call this release malicious: an id prefix (OpenSSF malicious-packages) or the description text. The text counts only when the package itself is the subject (phrases like 'malicious URLs' that describe what a vulnerability enables are excluded).",
+    "about": "OSV records of the OpenSSF malicious-packages database, told by their id prefix. Any other advisory (GHSA, PYSEC, CVE), whatever its text or CWE says, is a known vulnerability: a review.",
     "id_prefixes": ["MAL-"],
-    "text_regex": "malicious code (in|was|were)|contain(s|ed)? malicious|embedded malicious|(is|are|was|were) considered malicious|(project|package|account)\\b.{0,40}\\bwas taken over|backdoored",
-    "text_ignorecase": true,
-    "details_chars": 300,
     "max_ids": 3
   },
   "typosquat": {

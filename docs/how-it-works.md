@@ -46,7 +46,7 @@ An npm dependency that is not on the registry - a tarball URL, or a git reposito
 
 The verdict comes from hard rules (`guard/rules/scoring.json`), read top to bottom. Each of them makes it a REVIEW, none blocks: a known vulnerability of any severity, a decode-then-execute or download-then-execute text pattern, read-and-send code with a collector address, code that publishes npm packages by itself, heavily obfuscated JavaScript, a shell command that contacts a bare IP address. The behavior check's facts are REVIEWs too, also dangerous code that runs by itself (see below) and a decode or download chain in a `.pth` file, which runs at every Python start; the evidence (rule, file, line) is the same as before, only the verdict is REVIEW. The ML model, when installed, can add a REVIEW. There is no overall risk score: each rule that fires is listed as a reason.
 
-So a BLOCK always has one of two reasons: a release OSV/GHSA records as malicious (step 5) or a deny-list entry (step 6). What the code does is never a BLOCK, however dangerous: a static read cannot prove malice, so the person decides with the evidence. Since dangerous code is a REVIEW, an allow-list entry for that exact release can turn it into an ALLOW.
+So a BLOCK always has one of two reasons: a release OSV records as malicious (a MAL- record) (step 5) or a deny-list entry (step 6). What the code does is never a BLOCK, however dangerous: a static read cannot prove malice, so the person decides with the evidence. Since dangerous code is a REVIEW, an allow-list entry for that exact release can turn it into an ALLOW.
 
 ### 5. Post rules
 

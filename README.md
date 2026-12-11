@@ -30,13 +30,12 @@ Include the decision id from the message (for example `decision id D57eb`) if th
 When the agent installs a release that OSV records as malicious, the command is stopped and you see (shortened):
 
 ```
-[AegisPilot BLOCK] ctx 0.2.2
+[AegisPilot BLOCK] num2words 0.5.15
 Reason    known malicious version: OSV records this release
           as malicious
 Impact    a malicious version uploaded from a hijacked
           account (supply chain attack) may be installed
-Evidence  GHSA-67r3-h899-9w95, PYSEC-2022-199 known
-          malicious version
+Evidence  MAL-2025-6794 known malicious version
 Fix       check that the package is needed; if not, do not
           install it
 ```
@@ -45,7 +44,7 @@ A known vulnerability is a REVIEW, not a BLOCK: for `pip install pyyaml==5.3.1` 
 
 ## Verdicts
 
-- **BLOCK**: only two things: a release OSV/GHSA records as malicious, or a package on your deny list. The command is stopped.
+- **BLOCK**: only two things: a release OSV records as malicious (a MAL- record), or a package on your deny list. The command is stopped.
 - **REVIEW**: a rule flagged something that is not a BLOCK: dangerous code, also code that runs by itself (at install, at Python start, at import, or as a hook or MCP server the agent starts) and runs downloaded or hidden code, sends credentials or data out, opens a remote shell, registers itself to run at startup or deletes your files (shown with the rule, file and line), a known vulnerability (any severity, shown with the fixed version), a suspicious install step, a name close to a popular package, risky code new in this release, a version published less than 24 hours ago (shown with the newest version over a day old), an ML score at or above its review threshold. Or part of the install could not be checked. Claude Code asks you before the command runs.
 - **ALLOW**: neither of the above. The command runs and nothing is shown. ALLOW means no evidence of a problem was found, not that the package is verified safe.
 

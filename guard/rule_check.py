@@ -285,7 +285,7 @@ def render_doc(rules_dir: Path) -> str:
     th = rs.raw["scoring"]["thresholds"]
     out += ["", "## 2. Score and verdict (`scoring.json`)", "",
             f"The score is shown with the verdict and decides nothing (review threshold {th['review']}). No rule of the "
-            "scan blocks: BLOCK comes only from a release OSV/GHSA lists as malicious (post.json) or the deny list.", "",
+            "scan blocks: BLOCK comes only from a release OSV lists as malicious (a MAL- record) (post.json) or the deny list.", "",
             "| subscore | weight |", "|---|---|"]
     out += [f"| `{k}` | {v} |" for k, v in rs.raw["scoring"]["weights"].items()]
     out += ["", f"With an ML result: ML score weight {rs.ml_weight}, subscores used with it: "
