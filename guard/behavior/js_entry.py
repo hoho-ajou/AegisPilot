@@ -81,7 +81,7 @@ def _resolve(spec: str, base_dir: str, files: dict[str, Path], depth: int = 0) -
     nested = files.get(posixpath.join(p, "package.json"))    # a folder: its package.json main first, then index
     if nested is not None and depth < 8:
         try:
-            main = json.loads(nested.read_text(errors="replace")).get("main")
+            main = json.loads(nested.read_text(encoding="utf-8-sig", errors="replace")).get("main")
         except (OSError, ValueError):
             main = None
         if isinstance(main, str) and main.strip():
@@ -109,7 +109,7 @@ def loaded_files(files: dict[str, Path], name: str | None = None) -> tuple[set[s
     if pj is None:
         return None
     try:
-        pkg = json.loads(pj.read_text(errors="replace"))
+        pkg = json.loads(pj.read_text(encoding="utf-8-sig", errors="replace"))
     except (OSError, ValueError):
         return None
     if not isinstance(pkg, dict):

@@ -305,7 +305,7 @@ def lifecycle_scripts(package_json: Path, events: tuple = LIFECYCLE) -> dict[str
 
 def _read_json(path: Path) -> dict:
     try:
-        doc = json.loads(path.read_text(errors="replace"))
+        doc = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))   # npm ignores a leading BOM
     except (OSError, ValueError):
         return {}
     return doc if isinstance(doc, dict) else {}
@@ -846,14 +846,45 @@ def off_registry_source(spec: str) -> str | None:
     return host or "unknown host"
 
 
+_HOSTED_PREFIX = re.compile(r"^(github|gitlab|bitbucket|gist):", re.I)
+_GH_SHORTHAND = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+(#.*)?$")      # "owner/repo" or "owner/repo#ref": npm reads it as GitHub
+
+
+def hosted_git_source(spec: str) -> str | None:
+    """The host of a dependency spec npm fetches from github.com, gitlab.com or bitbucket.org (`github:o/r`, the
+    `o/r#ref` shorthand, a git or https URL on those hosts): installed with its install scripts, but not from the
+    registry, so the dependency walk cannot follow it. Taken-over packages hid their payload this way in 2026
+    (an optional dependency on a commit of a look-alike repository). None for anything else."""
+    s = str(spec or "").strip()
+    m = _HOSTED_PREFIX.match(s)
+    if m:
+        return {"github": "github.com", "gist": "gist.github.com", "gitlab": "gitlab.com",
+                "bitbucket": "bitbucket.org"}[m.group(1).lower()]
+    if _GH_SHORTHAND.match(s) and not s.startswith(("file:", "link:", "npm:", "workspace:")):
+        return "github.com"
+    low = s.lower()
+    m2 = _SCP_GIT.match(s)
+    if m2:
+        host = m2.group(1).lower()
+    elif low.startswith(("http://", "https://", "git+", "git://")):
+        try:
+            host = (urllib.parse.urlsplit(s[4:] if low.startswith("git+") else s).hostname or "").lower()
+        except ValueError:
+            return None
+    else:
+        return None
+    return next((h for h in HOSTED_GIT if host == h or host.endswith("." + h)), None)
+
+
 def install_script_deps(roots: list[tuple[str, str | None]], deadline: float, skip: set | None = None,
                         resolved: list | None = None, off_registry: list | None = None) -> tuple[list[dict], list[str]]:
     """([{name, version, via}] of packages in the dependency tree of `roots` (name, spec) whose resolved version has an
     install script, [notes]). The tree is resolved like npm does for a fresh install (dependencies + optionalDependencies,
     highest version in range); `skip` = names already scanned. Stops at TREE_MAX_PACKAGES or `deadline` (noted).
     `resolved`, when given, receives every {name, version, via} of the tree (for the OSV check of the whole tree).
-    `off_registry`, when given, receives {name, spec, host, of, via} for each dependency fetched from a URL or a git host
-    other than github / gitlab / bitbucket (off_registry_source): npm installs it, the walk cannot follow it."""
+    `off_registry`, when given, receives {name, spec, host, of, via} for each dependency fetched from a URL or a git
+    repository, github / gitlab / bitbucket included (off_registry_source, hosted_git_source): npm installs it, the
+    walk cannot follow it."""
     import time
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     skip = set(skip or ())
@@ -908,7 +939,7 @@ def install_script_deps(roots: list[tuple[str, str | None]], deadline: float, sk
                     for dep, dspec in (info.get(key) or {}).items() if isinstance(info.get(key), dict) else []:
                         if not isinstance(dspec, str):
                             continue
-                        host = off_registry_source(dspec) if off_registry is not None else None
+                        host = (off_registry_source(dspec) or hosted_git_source(dspec)) if off_registry is not None else None
                         if host:
                             off_registry.append({"name": dep, "spec": dspec, "host": host, "of": name, "via": via})
                         elif not dspec.startswith(("file:", "link:", "git", "http", "workspace:")):

@@ -205,7 +205,7 @@ def _project(cwd: Path | None, parsed, registries: dict[str, str], shown: str, s
         parsed.add_unscanned("requirements_unreadable", shown, "working folder unknown, so package.json was not checked")
         return
     try:
-        doc = json.loads((cwd / "package.json").read_text(errors="replace"))
+        doc = json.loads((cwd / "package.json").read_text(encoding="utf-8-sig", errors="replace"))
     except FileNotFoundError:
         return                                         # npm fails without a package.json: nothing is installed
     except (OSError, ValueError):
@@ -218,7 +218,7 @@ def _project(cwd: Path | None, parsed, registries: dict[str, str], shown: str, s
         _project_scripts(cwd, doc if isinstance(doc, dict) else {}, parsed)
     pins: dict[str, str] = {}
     try:
-        lock = json.loads((cwd / "package-lock.json").read_text(errors="replace"))
+        lock = json.loads((cwd / "package-lock.json").read_text(encoding="utf-8-sig", errors="replace"))
         from sources import npm
         import transitive                                              # the dependencies to scan: those whose install
         every = bool(transitive.settings()["all_ages"])                # scripts npm will run, or (all_ages) all of them
