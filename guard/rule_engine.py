@@ -695,7 +695,9 @@ def _startup(rs: Ruleset, rule: dict, path: Path, features) -> float:
     ids, sets = rule["evidence_ids"], rule.get("sets", {})
     idxs = [i for i, _ in exec_lines]
     joined = resolve_aliases(rs, "\n".join(orig_lines[i] if i in idxs else "" for i in range(len(orig_lines))))
-    nlines = joined.splitlines()
+    # split("\n"), not splitlines(): the lines blanked above (and trailing empty ones) must keep their places, or an
+    # index from orig_lines runs past the end (a sitecustomize.py ending in a blank line crashed the whole scan)
+    nlines = joined.split("\n")
     chain = None
     for first, then in rule["chains"]:
         chain = find_chain(rs, nlines, rs.sig(first), rs.sig(then), int(rule["within_lines"]), joined)
@@ -760,6 +762,11 @@ def _keyword_count(st: _Scan, rule: dict, path: Path, text: str, norm_text: str,
             st.per_file_keywords[path] = st.per_file_keywords.get(path, 0) + n
             if path in st.install_setups:
                 features.setup_keyword_total += n
+                rel = package_relative(path).replace("\\", "/")
+                for idx, line in enumerate(lines):       # by line: the behavior check may explain some (behavior.analyze)
+                    k = len(pat.findall(line))
+                    if k:
+                        features.setup_keyword_lines.append((rel, idx + 1, kw, k))
             for idx, line in enumerate(lines):
                 if pat.search(line):
                     add_evidence(rs, features, evidence_id(rule), path, orig_lines, idx, {"pattern": kw})
@@ -818,6 +825,71 @@ def _docstring_spans(rs: Ruleset, text: str) -> list[tuple[int, int]]:
     return out
 
 
+# A pattern that matches one line also matches the lines joined by "\n" when it is searched there with re.MULTILINE
+# (^ and $ then match at each line start / end, \b and \B see "\n" as they see the end of a line), unless it holds a
+# construct that can fail because of what lies past the line: a negative lookaround, an atomic group or a possessive
+# quantifier, \A / \Z, a conditional group; verbose patterns are not checked. Such a signal gets no filter.
+_LINE_FILTER_UNSAFE = ("(?!", "(?<!", "(?>", "*+", "++", "?+", "}+", "\\A", "\\Z", "(?(")
+_LINE_FILTERS: dict = {}
+
+
+def _line_filter(pats: list[re.Pattern]) -> list[re.Pattern] | None:
+    """The patterns recompiled for one search over the joined lines, or None when the filter cannot be exact."""
+    key = tuple(pats)
+    if key not in _LINE_FILTERS:
+        ok = all(isinstance(p.pattern, str) and not p.flags & re.VERBOSE and not re.search(r"\(\?[a-zA-Z-]*x", p.pattern)
+                 and not any(u in p.pattern for u in _LINE_FILTER_UNSAFE) for p in pats)
+        _LINE_FILTERS[key] = [re.compile(p.pattern, p.flags | re.MULTILINE) for p in pats] if ok else None
+    return _LINE_FILTERS[key]
+
+
+_LITERALS: dict = {}
+
+
+def required_literals(p: re.Pattern) -> tuple[str, ...]:
+    """Pieces of plain text every match of `p` contains (runs of literal characters outside any optional part,
+    alternation, class or lookaround), so a text lacking one cannot match: a substring test (fast) before the
+    regex scan (slow for a pattern without a literal start). Empty when nothing is certain (case-insensitive ...)."""
+    lits = _LITERALS.get(p)
+    if lits is None:
+        lits = ()
+        try:
+            try:
+                from re import _parser as sre                    # Python 3.11+
+            except ImportError:                                  # pragma: no cover - older Pythons
+                import sre_parse as sre                          # type: ignore
+            if isinstance(p.pattern, str) and not p.flags & re.IGNORECASE:
+                runs: list[str] = []
+
+                def walk(items) -> None:
+                    cur: list[str] = []
+                    for op, av in items:
+                        name = str(op)
+                        if name == "LITERAL":
+                            cur.append(chr(av))
+                            continue
+                        if cur:
+                            runs.append("".join(cur))
+                            cur = []
+                        if name == "SUBPATTERN" and not av[1] & re.IGNORECASE:
+                            walk(av[-1])
+                        elif name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT") and av[0] >= 1:
+                            walk(av[2])
+                    if cur:
+                        runs.append("".join(cur))
+                walk(sre.parse(p.pattern, p.flags).data)
+                lits = tuple(sorted(set(runs), key=len, reverse=True))
+        except Exception:                                        # noqa: BLE001 - no filter then, never a wrong one
+            lits = ()
+        _LITERALS[p] = lits
+    return lits
+
+
+def could_match(p: re.Pattern, text: str) -> bool:
+    """False only when `p` cannot match anywhere in `text` (a required literal is missing): then p.search is None."""
+    return all(lit in text for lit in required_literals(p))
+
+
 def _first_line(st: _Scan, rule: dict, path: Path, text: str, norm_text: str, lines: list[str],
                 orig_lines: list[str], features) -> None:
     rs = st.rs
@@ -846,6 +918,12 @@ def _first_line(st: _Scan, rule: dict, path: Path, text: str, norm_text: str, li
     low = rule["signal"] in rs.lowercase
     near = rule.get("unless_near")              # a hit with this signal within N lines is talk ABOUT the thing, not it
     seen = orig_lines if rule.get("text") == "original" else lines
+    pre = _line_filter(pats)
+    if pre is not None:                         # a pattern that matches no line of the file is left out of the per-line
+        joined = "\n".join([ln.lower() for ln in seen] if low else seen)      # pass (none left: nothing to find)
+        pats = [p for p, q in zip(pats, pre) if could_match(p, joined) and q.search(joined)]
+        if not pats:
+            return
     for idx, line in enumerate(seen):
         if any(p.search(line.lower() if low else line) for p in pats):
             if near and _near(rs, near, seen, idx):

@@ -209,6 +209,21 @@ class NewRuleReachesTheAgent(unittest.TestCase):
         self.assertIn("Data collector address", text_format.popup_line(rec))
 
 
+class StartupFiles(unittest.TestCase):
+    def test_sitecustomize_ending_in_a_blank_line_is_scanned(self):
+        # every line of sitecustomize.py counts as run; a trailing blank one used to index past the end (IndexError)
+        files = package({"sitecustomize.py": "import sys\nsys.path.insert(0, '/opt/site')\n\n"})
+        f, v = scan(rule_engine.load(), files)
+        self.assertFalse(f.pth_exec)
+        self.assertEqual(v.verdict, "ALLOW")
+
+    def test_line_numbers_stay_right_around_blank_lines(self):
+        files = package({"sitecustomize.py": "import sys\n\n\nimport subprocess\n\n\n"})
+        f, _ = scan(rule_engine.load(), files)
+        self.assertTrue(f.pth_exec)
+        self.assertEqual([e["line"] for e in f.evidence if e["rule"] == "pth_exec"], [4])
+
+
 class BrokenRulesNeverPass(unittest.TestCase):
     def test_hook_holds_the_install_with_the_rule_file_message(self):
         d = copy_rules()

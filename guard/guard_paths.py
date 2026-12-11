@@ -81,6 +81,18 @@ def command_disables_guard(command: str) -> bool:
     return False
 
 
+def _agent_cli_disables_hooks(command: str) -> bool:
+    """An agent's own CLI turning its hooks off in its settings file (Codex: `codex features disable hooks`), for every
+    agent the guard knows (adapters' command_disables_hooks): the same as editing that file to switch them off."""
+    from adapters import all_adapters
+    return any(getattr(a, "command_disables_hooks", lambda c: False)(command) for a in all_adapters())
+
+
+def _agent_argv_disables_hooks(argv: list) -> bool:
+    from adapters import all_adapters
+    return any(getattr(a, "argv_disables_hooks", lambda v: False)(argv) for a in all_adapters())
+
+
 _GUARD_CLI_CHANGES = re.compile(r"guard_cli\.py\W+(installs|repair|system-install|system-uninstall|ml-install|ml-uninstall)\b")
 
 
@@ -102,8 +114,9 @@ _GUARD_HOOK_MARKERS = ("pretooluse_check.py", "pretooluse_editwrite_check.py", "
 
 def settings_change_disables_guard(file_path: str, proposed_text: str | None) -> bool:
     """An edit of an agent settings file that turns the guard off: one of its hook commands disappears, the guard
-    plugin is switched off (enabledPlugins), every hook is disabled (disableAllHooks), or a JSON settings file stops
-    parsing (the agent would drop the whole file, hooks included). An edit whose result is unknown counts as one."""
+    plugin is switched off (enabledPlugins), every hook is disabled (disableAllHooks; Codex: `[features] hooks = false`
+    in config.toml, adapters' HOOKS_OFF_KEYS), or a JSON settings file stops parsing (the agent would drop the whole
+    file, hooks included). An edit whose result is unknown counts as one."""
     import json
     if proposed_text is None:
         return True
@@ -114,21 +127,43 @@ def settings_change_disables_guard(file_path: str, proposed_text: str | None) ->
     count = lambda t: sum(t.count(m) for m in _GUARD_HOOK_MARKERS)  # noqa: E731
     if count(proposed_text) < count(before):
         return True
+    toml = file_path.endswith(".toml")
+
     def load(t):
         try:
+            if toml:
+                import tomllib
+                return tomllib.loads(t)
             v = json.loads(t)
             return v if isinstance(v, dict) else None
-        except ValueError:
+        except ValueError:                      # tomllib.TOMLDecodeError is a ValueError
             return None
     after, was = load(proposed_text), load(before) or {}
     if after is None:
         return file_path.endswith(".json") and bool(before.strip()) and load(before) is not None
+    if any(_key(after, k) is False and _key(was, k) is not False for k in _hooks_off_keys()):
+        return True
     if after.get("disableAllHooks") is True and was.get("disableAllHooks") is not True:
         return True
     plugins, _ = _plugin_names()
     switched_off = {k for k, v in (after.get("enabledPlugins") or {}).items() if v is False}
     already_off = {k for k, v in (was.get("enabledPlugins") or {}).items() if v is False}
     return any(k.split("@", 1)[0] in plugins for k in switched_off - already_off)
+
+
+def _hooks_off_keys() -> list:
+    """Settings keys that switch every hook of an agent off when false (adapters' HOOKS_OFF_KEYS: Codex's
+    `[features] hooks`)."""
+    from adapters import all_adapters
+    return [k for a in all_adapters() for k in getattr(a, "HOOKS_OFF_KEYS", ())]
+
+
+def _key(doc, path):
+    for part in path:
+        if not isinstance(doc, dict) or part not in doc:
+            return None
+        doc = doc[part]
+    return doc
 
 
 def _agent(agent):
@@ -169,7 +204,7 @@ _CMD = r"(?:^|[;&|(`]\s*|\b(?:sudo|xargs|env|exec|command|nohup|time|busybox)\s+
 _WRITE_INDICATOR = re.compile(
     r"\bsed\s+-i\b|\bmv\b|\brm\b|\bcp\b|\btruncate\b|\btee\b|\bchmod\b|>>?|\bdd\b"
     # more tools that write, link or delete (an audit wrote the policy file with each of these unflagged, 2026-10-30)
-    + r"|" + _CMD + r"(?:ln|install|rsync|touch|unlink|rmdir|shred|chown|patch|zip|unzip|tar|sponge)\b"
+    + r"|" + _CMD + r"(?:ln|install|rsync|touch|unlink|rmdir|shred|chown|patch|apply_?patch|zip|unzip|tar|sponge)\b"
     + r"|" + _CMD + r"(?:perl\b[^|;&\n]*\s-[a-zA-Z]*i|awk\b[^|;&\n]*-i\s*inplace"
     + r"|git\s+(?:checkout|restore|reset|clean|apply|am|mv|rm|stash|switch|merge|pull|cherry-pick|revert)\b"
     + r"|(?:curl|wget)\b[^|;&\n]*\s-[a-zA-Z]*[oO]\b)"
@@ -198,7 +233,7 @@ def command_touches_protected_path(command: str, agent=None) -> bool:
     Two passes, either one is enough: the raw text (a protected name anywhere + a write anywhere), and the command as
     the shell would split it (quotes and escapes removed, `cd` followed, braces and patterns matched, interpreters fed
     by a here-document, `sh -c` strings) with only the paths each writer gets."""
-    if command_disables_guard(command):
+    if command_disables_guard(command) or _agent_cli_disables_hooks(command):
         return True
     frags = shell_protected_fragments(agent)
     if _shell_writes_protected(command, frags):
@@ -245,7 +280,9 @@ _WRAPPERS = {"sudo": "ughpCDrtU", "doas": "u", "env": "uCS", "exec": "a", "comma
 _WRITERS = {"mv", "rm", "cp", "truncate", "tee", "chmod", "chown", "chgrp", "chattr", "dd", "ln", "link", "install",
             "rsync", "touch", "unlink", "rmdir", "shred", "patch", "zip", "unzip", "tar", "sponge", "split", "csplit",
             # editors: opened from the agent's shell they run a script (`vim -c`, `ex -sc`, `ed`) or write on exit
-            "vi", "vim", "nvim", "ex", "ed", "emacs", "nano"}
+            "vi", "vim", "nvim", "ex", "ed", "emacs", "nano",
+            # Codex's patch tool, also on its PATH inside a Codex session (it writes the files the patch names)
+            "apply_patch", "applypatch"}
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"}
 _INTERPRETER = re.compile(r"(?:python[\d.]*|pypy[\d.]*|node|nodejs|deno|bun|ruby|perl|php|lua|tclsh|Rscript|osascript)$",
                           re.I)
@@ -576,6 +613,8 @@ def _shell_writes_protected(command: str, frags: list[str], cwd: str | None = No
             cwd = None
             continue
         if cmd == "claude" and args[:1] in (["plugin"], ["plugins"]) and command_disables_guard(" ".join(["claude"] + args)):
+            return True
+        if _agent_argv_disables_hooks([cmd] + args):
             return True
         if cmd == "claude" and args[:1] == ["config"] and args[1:2] and args[1] in ("set", "add", "remove", "rm", "unset",
                                                                                      "reset"):

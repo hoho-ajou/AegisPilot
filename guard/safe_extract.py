@@ -151,6 +151,72 @@ class _Aside:
                 pass
 
 
+# Members left in the archive (or kept as an empty marker) are not read, but a package that starts a program it ships
+# (behavior: runs_shipped_binary) needs to know what that file is. Their first bytes are looked at, never more, and the
+# ones that are a native executable (ELF, Mach-O, PE) or not text (a NUL byte: an archive, encrypted data) are listed in
+# `<archive>.native` next to the root, one "kind<TAB>member" per line.
+HEAD_BYTES = 1024
+HEAD_MAX_MEMBERS = 20000
+_MACHO = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce")
+
+
+def native_kind(head: bytes) -> str | None:
+    """"ELF" / "Mach-O" / "PE" from a file's first bytes, None otherwise. PE: "MZ" and the "PE\\0\\0" header it points
+    to when that lies in `head` (text that starts with MZ is not one). A Java class file shares the fat Mach-O magic."""
+    if head.startswith(b"\x7fELF"):
+        return "ELF"
+    if head.startswith(_MACHO):
+        return "Mach-O"
+    if head.startswith(b"\xca\xfe\xba\xbe") and len(head) >= 8 and int.from_bytes(head[4:8], "big") < 40:
+        return "Mach-O"                                # fat binary: an architecture count, not a class file version
+    if head.startswith(b"MZ") and len(head) >= 64:
+        off = int.from_bytes(head[60:64], "little")
+        if head[off:off + 4] == b"PE\x00\x00" if off + 4 <= len(head) else off < 1 << 20:
+            return "PE"
+    return None
+
+
+def head_kind(head: bytes) -> str | None:
+    """native_kind, else "data" for content that is not text (a NUL byte in the first bytes), else None."""
+    return native_kind(head) or ("data" if b"\x00" in head else None)
+
+
+def native_list(root: Path) -> Path:
+    """Where extract_* lists the members it did not extract whose first bytes are not text (see head_kind)."""
+    name = root.name[:-len(".unpacked")] if root.name.endswith(".unpacked") else root.name
+    return root.with_name(name + ".native")
+
+
+class _Heads:
+    def __init__(self, root: Path):
+        self.root, self.rows, self.n = root, [], 0
+
+    def add(self, rel: Path, size: int, read) -> None:
+        if size < 16 or self.n >= HEAD_MAX_MEMBERS:
+            return
+        self.n += 1
+        try:
+            kind = head_kind(read())
+        except Exception:                                   # noqa: BLE001 - an unreadable member is simply not listed
+            return
+        if kind:
+            self.rows.append(f"{kind}\t{rel.as_posix()}")
+
+    def close(self) -> None:
+        if self.rows:
+            try:
+                native_list(self.root).write_text("\n".join(self.rows) + "\n")
+            except OSError:
+                pass
+
+
+def _zip_head(zf: zipfile.ZipFile, info):
+    def read() -> bytes:
+        with zf.open(info) as f:
+            return f.read(HEAD_BYTES)
+    return read
+
+
 def check_member(name: str, size: int, compressed: int | None) -> None:
     """Per-member limits (zip: both sizes are in the central directory)."""
     if size > MAX_MEMBER_BYTES:
@@ -170,13 +236,16 @@ def extract_zip(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTED_
         raise ArchiveLimitError(f"archive limit exceeded: {len(infos)} files (limit {MAX_MEMBERS})")
     plan, declared = [], 0
     side = _Aside(aside)
+    heads = _Heads(root)
     for i in infos:
         if i.is_dir():
             continue
         policy = member_policy(i.filename, i.file_size, suffixes)
+        rel, why = clean_member_name(i.filename)
+        if policy != "extract" and rel is not None and not i.flag_bits & 0x1:
+            heads.add(rel, i.file_size, _zip_head(zf, i))
         if policy is None and aside is None:
             continue
-        rel, why = clean_member_name(i.filename)
         if rel is None:
             if policy is not None:
                 skipped.append((i.filename[:120], why))
@@ -221,6 +290,7 @@ def extract_zip(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTED_
         except (OSError, zipfile.BadZipFile, zlib.error, RuntimeError) as e:
             skipped.append((i.filename[:120], f"unreadable: {type(e).__name__}"))
     side.close()
+    heads.close()
     return out
 
 
@@ -273,6 +343,7 @@ def extract_targz(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTE
     out: list[Path] = []
     total = count = 0
     side = _Aside(aside)
+    heads = _Heads(root)
     try:
         tf = tarfile.open(fileobj=io.BufferedReader(_BoundedGzip(raw), _CHUNK), mode="r|")
         for m in tf:
@@ -282,9 +353,11 @@ def extract_targz(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTE
             if not m.isreg():
                 continue                                   # dirs are created on demand; links/devices are never created
             policy = member_policy(m.name, m.size, suffixes)
-            if policy is None and aside is None:
-                continue
             rel, why = clean_member_name(m.name)
+            if policy is None and aside is None:
+                if rel is not None:
+                    heads.add(rel, m.size, lambda m=m: tf.extractfile(m).read(HEAD_BYTES))
+                continue
             if rel is None:
                 if policy is not None:
                     skipped.append((m.name[:120], why))
@@ -293,7 +366,10 @@ def extract_targz(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTE
                 if side.wants(rel, m.size):
                     policy = "aside"
                 else:
+                    heads.add(rel, m.size, lambda m=m: tf.extractfile(m).read(HEAD_BYTES))
                     continue
+            if policy == "marker":
+                heads.add(rel, m.size, lambda m=m: tf.extractfile(m).read(HEAD_BYTES))
             target = _target(aside if policy == "aside" else root, rel)
             if target is None:
                 skipped.append((m.name[:120], "resolves outside the extraction dir")); continue
@@ -319,4 +395,5 @@ def extract_targz(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTE
     except tarfile.TarError as e:
         raise ValueError(f"could not read tar: {e}") from e
     side.close()
+    heads.close()
     return out

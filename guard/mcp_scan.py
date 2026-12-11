@@ -85,7 +85,7 @@ def parsed_for(servers: list[dict], cwd: str | Path | None, env: dict | None = N
             short = re.sub(r"[^A-Za-z0-9._-]+", "-", str(s.get("name", ""))).strip("-")[:60] or "mcp-server"
             parsed.bundles.append({"name": short, "label": f"MCP {s.get('name', '')}".strip(), "kind": "mcp_server",
                                    "paths": [str(script)]})
-    if not (parsed.packages or parsed.unscanned or parsed.local_files or parsed.ecosystem_packages or parsed.bundles):
+    if not (parsed.packages or parsed.unscanned or parsed.local_files or parsed.local_dirs or parsed.ecosystem_packages or parsed.bundles):
         return None
     return parsed
 

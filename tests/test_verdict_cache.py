@@ -6,6 +6,10 @@ import tempfile
 import time
 from pathlib import Path
 
+HOME = tempfile.mkdtemp(prefix="vc-home-")
+os.environ["HOME"] = HOME                  # verdicts are kept per user (~/.aegis/cache), holds per project
+UF = Path(HOME) / ".aegis/cache/verdicts.json"
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
 import scan_engine as se  # noqa: E402
 import verdict_cache as VC  # noqa: E402
@@ -37,13 +41,13 @@ try:
         # a lone scan (no command scope): never reads or writes the cache
         se.scan_package("good", "2.0")
         se.scan_package("good", "2.0")
-        assert len(scans) == 2 and not (Path(d) / ".aegis/cache/verdicts.json").exists()
+        assert len(scans) == 2 and not UF.exists()
 
         # within commands: the second one reuses the ALLOW for the same file
         VC.begin(d); v1 = se.scan_package("good", "2.0"); VC.end()
         VC.begin(d); v2 = se.scan_package("good", "2.0"); VC.end()
         assert len(scans) == 3 and v2.verdict == "ALLOW" and v2.features.from_cache, scans
-        doc = json.loads((Path(d) / ".aegis/cache/verdicts.json").read_text())
+        doc = json.loads(UF.read_text())
         (k,) = doc["entries"]
         assert k == "pypi:good==2.0#good-2.0-py3-none-any.whl:" + "a" * 64, k      # the wheel pip installs, by hash
 
@@ -61,18 +65,18 @@ try:
         osv.clear()
 
         # other rules / models / guard: the cache starts empty
-        doc = json.loads((Path(d) / ".aegis/cache/verdicts.json").read_text())
+        doc = json.loads(UF.read_text())
         doc["fp"] = "other-guard"
-        (Path(d) / ".aegis/cache/verdicts.json").write_text(json.dumps(doc))
+        UF.write_text(json.dumps(doc))
         VC.begin(d); se.scan_package("good", "2.0"); VC.end()
         assert len(scans) == 6
-        assert json.loads((Path(d) / ".aegis/cache/verdicts.json").read_text())["fp"] == VC.fingerprint()
+        assert json.loads(UF.read_text())["fp"] == VC.fingerprint()
 
         # expired entries are scanned again
-        doc = json.loads((Path(d) / ".aegis/cache/verdicts.json").read_text())
+        doc = json.loads(UF.read_text())
         for e in doc["entries"].values():
             e["t"] = time.time() - VC.TTL_SECONDS - 1
-        (Path(d) / ".aegis/cache/verdicts.json").write_text(json.dumps(doc))
+        UF.write_text(json.dumps(doc))
         VC.begin(d); se.scan_package("good", "2.0"); VC.end()
         assert len(scans) == 7
 
@@ -105,7 +109,7 @@ try:
         VC.end()
 
         # a damaged file is a miss, never a crash; AEGIS_CACHE=0 turns it off
-        (Path(d) / ".aegis/cache/verdicts.json").write_text("{broken")
+        UF.write_text("{broken")
         VC.begin(d); se.scan_package("good", "2.0"); VC.end()
         os.environ["AEGIS_CACHE"] = "0"
         assert not VC.enabled()
@@ -170,7 +174,7 @@ with tempfile.TemporaryDirectory() as d:
     VC._state["doc"] = snapshot_b
     VC.put(VC.key("pypi", "y", "1.0", "y.whl:1"), se.Verdict("ALLOW", 0.0, [], se.ScanFeatures(name="y", version="1.0", fetch_ok=True)))
     VC.end()
-    doc = json.loads((Path(d) / ".aegis/cache/verdicts.json").read_text())
+    doc = json.loads(UF.read_text())
     assert {"pypi:x==1.0#x.whl:1", "pypi:y==1.0#y.whl:1"} <= set(doc["entries"]), doc["entries"].keys()
     VC.begin(d)
     assert not VC.held_before(["pypi:a==1"]), doc["held"]
@@ -203,3 +207,23 @@ with tempfile.TemporaryDirectory() as d:
     assert VC.published("left-pad", "1.3.0") == "2018-04-01T00:00:00+00:00"
     VC.end()
 print("verdict_cache merge and holds: all cases passed")
+
+# per user: a verdict found in one project is reused in another; auto mode's holds stay with their project
+scans.clear()
+UF.unlink(missing_ok=True)                 # earlier cases left good==2.0 in the user cache
+saved2 = (pypi.metadata, se._scan_release, se.query_osv)
+try:
+    pypi.metadata = lambda n: META
+    se._scan_release = fake_release
+    se.query_osv = lambda name, version, *a: []
+    with tempfile.TemporaryDirectory() as p1, tempfile.TemporaryDirectory() as p2:
+        VC.begin(p1); se.scan_package("good", "2.0"); VC.note_held(["pypi:bad==1.0"]); VC.end()
+        VC.begin(p2); v = se.scan_package("good", "2.0")
+        assert v.features.from_cache and scans == [("good", "2.0")], scans      # scanned once, in p1
+        assert not VC.held_before(["pypi:bad==1.0"])                             # p1's hold is not p2's
+        VC.end()
+        VC.begin(p1); assert VC.held_before(["pypi:bad==1.0"]); VC.end()
+        assert "entries" not in json.loads((Path(p1) / ".aegis/cache/verdicts.json").read_text())
+finally:
+    pypi.metadata, se._scan_release, se.query_osv = saved2
+print("verdict_cache per user: all cases passed")

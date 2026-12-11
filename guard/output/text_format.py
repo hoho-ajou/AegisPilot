@@ -38,14 +38,14 @@ LONG = {"decode_then_exec": "decodes code and runs it right away (within 8 lines
         "pth_chain": "dangerous exec chain in a file that runs every time Python starts", "pth_exec": "dangerous call in a file that runs every time Python starts",
         "setup_hidden_shell": "setup.py runs a hidden shell (powershell etc.)", "setup_network": "setup.py connects to the network during install",
         "install_hook_import": "install hook loads a module with dangerous calls", "install_hook": "has a custom install hook",
-        "high_entropy": "has a long encoded block that looks obfuscated", "keyword": "calls a dangerous API", "reputation": "weak trust signals (new, no description, etc.)", "known_malicious": "listed in OSV as a version that shipped malicious code (hijacked or malicious release)", "new_package": "first registered on PyPI less than 30 days ago (squatted made-up name or new malware possible)", "policy_deny": "on the deny list of the organization or project policy", "osv_unavailable": "could not reach OSV (known vulnerability and malicious version DB), so known risks were not checked", "new_risky_code": "code not in the previous version runs commands, network or binaries at import or install (possibly a hijacked release)", "late_file": "an install file was added recently to an old version (a hijacked account slipping a file into an existing release)", "fresh_release": "the latest version, published within a day: hijacked releases are usually caught within hours, so it is held for now (supply chain attack risk)"}
+        "high_entropy": "has a long encoded block that looks obfuscated", "keyword": "calls a dangerous API", "reputation": "weak trust signals (new, no description, etc.)", "known_malicious": "listed in OSV as a version that shipped malicious code (hijacked or malicious release)", "new_package": "first registered on its registry less than 30 days ago (squatted made-up name or new malware possible)", "policy_deny": "on the deny list of the organization or project policy", "osv_unavailable": "could not reach OSV (known vulnerability and malicious version DB), so known risks were not checked", "new_risky_code": "code not in the previous version runs commands, network or binaries at import or install (possibly a hijacked release)", "late_file": "an install file was added recently to an old version (a hijacked account slipping a file into an existing release)", "fresh_release": "the latest version, published within a day: hijacked releases are usually caught within hours, so it is held for now (supply chain attack risk)"}
 BASE_LIMIT = "older dependencies are checked against OSV only; native binaries are not scanned"
 
 
 # ----------------------------------------------------------------------------------------------- facts about one record
 def _name(rec: dict) -> str:
-    n = str(rec.get("package") or "")
-    return n if _SAFE_NAME.match(n) else "(name omitted)"
+    from output.render import display_name
+    return display_name(rec.get("package"))
 
 
 def _ver(rec: dict) -> str:
@@ -192,11 +192,13 @@ def summary_line(rec: dict, width: int = 66) -> str:
     elif case == "unscanned":
         src = rec.get("source") or {}
         kind = src.get("kind")
-        name = _plain(src.get("name") or src.get("repo") or src.get("host") or "", 40) or {
+        local = _name(rec) if _name(rec) != "(name omitted)" else ""          # a local file: its file name
+        name = _plain(src.get("name") or src.get("repo") or src.get("host") or local, 40) or {
             "find_links": "local path", "unparsed": "unparsed command", "requirements_unreadable": "requirements file"}.get(kind, "external source")
         what = {"vcs_or_url": "git source" if src.get("repo") or "git+" in str(rec.get("package") or "") else "URL source",
                 "custom_index": "private index", "index_setting": "index setting", "find_links": "find-links"}.get(kind, "not scanned")
-        todo = "use the PyPI version" if kind in ("vcs_or_url", "find_links") else "not scanned"
+        reg = _rr.REGISTRY_NAMES.get(rec.get("ecosystem") or "pypi", "PyPI")
+        todo = f"use the {reg} version" if kind in ("vcs_or_url", "find_links") else "not scanned"
         variants = [[what, todo] if what != todo else [what], [todo]]
         parts = variants[0]
     else:
@@ -236,7 +238,7 @@ def popup_line(rec: dict, extra_packages: int = 0) -> str:
         text = _plain(rec.get("package") or "", 60)
         kind = src.get("kind")
         if kind == "custom_index":
-            body = f"installs from private index{(' ' + src['host']) if src.get('host') else ''}; it may be different code under a PyPI name. If approved, it installs as is."
+            body = f"installs from private index{(' ' + src['host']) if src.get('host') else ''}; it may be different code under a {_rr.REGISTRY_NAMES.get(rec.get('ecosystem') or 'pypi', 'PyPI')} name. If approved, it installs as is."
         elif kind == "find_links":
             body = f"installs from a given path (find-links); the code was not scanned. If approved, it installs unscanned."
         elif kind in ("unparsed", "requirements_unreadable"):
@@ -244,7 +246,10 @@ def popup_line(rec: dict, extra_packages: int = 0) -> str:
         elif kind == "too_many_packages":
             body = "too many packages in one install, so some were not scanned. Install them in smaller batches. If approved, the rest install unscanned."
         else:
-            body = "source outside PyPI, so the code was not scanned. If approved, it installs unscanned."
+            reg = _rr.REGISTRY_NAMES.get(rec.get("ecosystem") or "pypi", "PyPI")
+            body = f"source outside {reg}, so the code was not scanned. If approved, it installs unscanned."
+        if rec.get("via"):                               # a package's own dependency from such a source
+            text += f" (dependency of: {_plain(rec['via'], 60)})"
         return _cap(f"{_rr.PREFIX} {text} — {body}{tail}")
     if case == "osv":
         n = adv.get("vuln_count") or len(adv.get("ids") or []) or 1
@@ -350,14 +355,15 @@ def build_rows(rec: dict, report_path: str | None) -> tuple[str, list[tuple[str,
     lead = _lead_rule(rec)
     if case == "unscanned":
         src = rec.get("source") or {}
+        reg = _rr.REGISTRY_NAMES.get(rec.get("ecosystem") or "pypi", "PyPI")
         rows.append(("Reason", "too many packages in one command, so some were not scanned" if src.get("kind") == "too_many_packages"
-                    else "a source whose code cannot be fetched and scanned (outside PyPI, variables, substitution, unreadable file, etc.)"))
+                    else f"a source whose code cannot be fetched and scanned (outside {reg}, variables, substitution, unreadable file, etc.)"))
         if src.get("repo"):
             rows.append(("Source", f"{src.get('host', '')} / {src['repo']} " + ("(pinned to a commit)" if src.get("pinned") else "(branch or tag, not pinned to a commit)")))
         elif src.get("host"):
-            rows.append(("Source", f"{src['host']} (an index other than PyPI)"))
+            rows.append(("Source", f"{src['host']} (an index other than {reg})"))
         rows.append(("Impact", _rr.RULES["unscanned_source"]["risk"]))
-        rows.append(("Fix", "approve if you trust the source, otherwise install the PyPI version"))
+        rows.append(("Fix", f"approve if you trust the source, otherwise install the {reg} version"))
         rows.append(("Limits", "no code from this source was read"))
     elif case == "osv":
         rows += _rows_osv(rec)
@@ -408,8 +414,8 @@ def build_rows(rec: dict, report_path: str | None) -> tuple[str, list[tuple[str,
         elif case == "fetch":
             fk = (adv.get("failure_kind") or (rec.get("coverage") or {}).get("failure_kind") or "other")
             rows.append(("Fix", {
-                "not_found": "find the real package name on PyPI and fix it in the requirements file (approve if it is on a private index)",
-                "version_missing": "change to a version that exists on PyPI",
+                "not_found": f"find the real package name on {_rr.REGISTRY_NAMES.get(rec.get('ecosystem') or 'pypi', 'PyPI')} and fix it in the requirements file (approve if it is on a private index)",
+                "version_missing": f"change to a version that exists on {_rr.REGISTRY_NAMES.get(rec.get('ecosystem') or 'pypi', 'PyPI')}",
                 "too_big": "approve only if the package is really needed (the code was not read)",
                 "network": f"approve only if you trust the package (the network failed, {_rr.TRIED})",
                 "registry": f"approve only if you trust the package (the registry failed, {_rr.TRIED})",

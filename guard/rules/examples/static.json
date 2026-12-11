@@ -151,6 +151,7 @@
     ],
     "js_obfuscator_io": [
       {"expect": "hit", "why": "obfuscator.io string-table decoder", "ecosystem": "npm", "layout": "npm", "files": {"x.cjs": "function _0x37b7(_0x13094f,_0x4a80e2){const _0x157b8b=_0x157b();return _0x37b7=function(_0x37b797,_0x34a3c9){_0x37b797=_0x37b797-0x19b;return _0x157b8b[_0x37b797];};}\n"}},
+      {"expect": "hit", "why": "The table's checksum rotation loop, with short renamed identifiers", "ecosystem": "npm", "layout": "npm", "files": {"index.js": "(function(a2,a3){const ah=a1,a4=a2();while(!![]){try{const a5=parseInt(ah(0x5e))/0x1+-parseInt(ah(0x12))/0x2;if(a5===a3)break;else a4['push'](a4['shift']());}catch(a6){a4['push'](a4['shift']());}}}(a0,0x92692));\n"}},
       {"expect": "miss", "why": "Ordinary minified code", "ecosystem": "npm", "layout": "npm", "files": {"index.min.js": "!function(e,t){var n=e.a,r=t.b;function o(i){return n+i}e.c=o}(window,{b:1});\n"}}
     ],
     "shell_raw_address": [

@@ -37,8 +37,16 @@ CRED_PATH, AUTOSTART_PATH, SOCK, NET_FILE, FILE = "CRED_PATH", "AUTOSTART_PATH",
 # unreadable_exec is judged on these (js.py has the same): OPAQUE = computed from constants by code the analysis could
 # not follow (a custom decoder, a size limit); ENV = an environment variable's value (code handed in from outside)
 OPAQUE, ENV = "OPAQUE", "ENV"
+# BUILD: the build's own configuration (sysconfig / distutils config vars such as CC, CFLAGS) or what a build tool printed
+# (xcrun -find clang, pkg-config --cflags): a program or arguments from there are the build's (run_process build_run)
+BUILD = "BUILD"
+# argument tags that make a build tool's run more than a build step: fetched, secret, decoded or unreadable data
+NOT_BUILD_ARGS = {NET, NET_FILE, SECRET, SECRET_ENV, DECODED, CRED_PATH, AUTOSTART_PATH, SOCK, OPAQUE}
 SOURCE_TAGS = {NET, SECRET, SECRET_ENV, SYSINFO, DECODED, LOCAL, FILE}
 PH = "XUNKX"
+# code that changes sys.argv (argv = [...], argv[1] = ..., argv.append(...), del argv[...], setattr)
+_ARGV_WRITE = re.compile(r"\bargv\s*(\[[^\]\n]*\])?\s*[-+*]?=(?!=)|\bargv\s*\.\s*(append|insert|extend|pop|remove|clear|"
+                         r"reverse|sort|__setitem__|__iadd__)\b|\bdel\s+[\w.]*argv\b|\bsetattr\s*\(")
 RELEVANT = re.compile(r"exec|eval|compile|system|popen|subprocess|spawn|pty|socket|url|request|http|fetch|environ|getenv|"
                       r"b64|base64|b32|b85|hex|decode|decompress|marshal|pickle|loads|getattr|__import__|import_module|"
                       r"builtins|globals|vars\(|dup2|winreg|chmod|startfile|getuser|hostname|getlogin|node\(|uname|getcwd|"
@@ -74,6 +82,7 @@ HOME_ENV = {"HOME": "~", "USERPROFILE": "~", "APPDATA": "~/appdata/roaming", "LO
             "HOMEPATH": "~", "TEMP": "/tmp", "TMP": "/tmp", "TMPDIR": "/tmp"}
 HTTP_VERBS = {"get", "post", "put", "patch", "delete", "head", "options", "request", "stream", "urlopen", "open"}
 HTTP_MODULES = {"requests", "httpx", "urllib3", "aiohttp"}
+SITE_DIR = re.compile(r"(^|/)(site|dist)-packages/", re.I)
 IP_LOOKUP = re.compile(r"ipinfo\.io|ip-api\.com|ipify\.org|ifconfig\.me|icanhazip|checkip", re.I)
 NEVER_LOCAL = set(getattr(sys, "stdlib_module_names", ())) | HTTP_MODULES | {"dns", "psutil", "wget", "dill",
                                                                               "cloudpickle", "setuptools", "distutils"}
@@ -216,13 +225,23 @@ def wrap(x, tags=frozenset(), lim=None) -> Val:
     return V(NOVAL, tags)
 
 
+_CANON: dict = {}             # canon() by ref: ALIASES never changes, so the answer for one ref is always the same
+
+
 def canon(ref: str | None) -> str | None:
     if not ref:
         return ref
-    for a, b in ALIASES.items():
-        if b and (ref == a or ref.startswith(a + ".")):
-            return b + ref[len(a):]
-    return ref
+    out = _CANON.get(ref)
+    if out is None:
+        out = ref
+        for a, b in ALIASES.items():
+            if b and (ref == a or ref.startswith(a + ".")):
+                out = b + ref[len(a):]
+                break
+        if len(_CANON) > 100000:
+            _CANON.clear()
+        _CANON[ref] = out
+    return out
 
 
 def _limited_decompress(fn, data: bytes, lim) -> bytes | None:
@@ -302,6 +321,7 @@ class Shared:
         self.entered: set = set()
         self.file_tags: dict = {}          # normalized path -> tags of the data written there
         self.load_depth = 0
+        self.ret_net: dict = {}            # id(function node) -> NET / NET_FILE its returns had (for calls cut off by depth)
 
 
 def _shared(ctx) -> Shared:
@@ -323,8 +343,15 @@ class Interp:
         self.iters = 0
         self.funcs: list[Func] = []
         self.loaded = False                 # imported by other code being analyzed (load_module), not a planned file
-        self.source = source
+        source = source or ""
+        # the text is only read again by argv_names_other_command (_ARGV_WRITE, whose every branch names argv or
+        # setattr); without either word it is not kept (a large package held its whole source twice: text and lines)
+        self.source = source if ("argv" in source or "setattr" in source) else ""
         self.lines = source.splitlines() if source else []
+        # for _may_yield: a function without "yield" in its text is no generator. Its lines are lines[lineno-1:
+        # end_lineno] only when the text has no line break that str.splitlines knows and the parser does not
+        self.has_yield = "yield" in source
+        self.lines_exact = self.has_yield and _EXTRA_BREAKS.search(source) is None
         self._blines = None
         self.glob = Scope()
         self.pkg = ".".join(file.split("/")[:-1])          # the package a relative import starts from
@@ -406,7 +433,9 @@ class Interp:
         a, b = getattr(node, "lineno", 0), getattr(node, "end_lineno", 0)
         if not a or not b:
             return True
-        return RELEVANT.search("\n".join(self.lines[a - 1:b])) is not None
+        body = "\n".join(self.lines[a - 1:b])
+        # an import can run downloaded code once something was downloaded into a folder (Interp.imp_downloaded)
+        return RELEVANT.search(body) is not None or bool(self.sh.file_tags) and "import" in body
 
     # ----------------------------------------------------------------- statements
     def block(self, stmts, sc, ph, definite=True):
@@ -557,12 +586,57 @@ class Interp:
             if ph == "install":
                 self.block(st.body, sc, ph, definite=True)
                 return
+        # `if sys.argv[-1] == "publish":` in setup.py runs only when someone types that command; pip never passes it
+        if ph == "install" and self.argv_names_other_command(t, sc):
+            self.branch([st.body], sc, "command")
+            self.block(st.orelse, sc, ph, definite=True)
+            return
         tv = self.ev(t, sc, ph)
         c = conc(tv)
         if c is not NOVAL and not isinstance(c, (list, dict)) and tv.ref is None:
             self.block(st.body if c else st.orelse, sc, ph, definite=True)
         else:
             self.branch([st.body, st.orelse], sc, ph)
+
+    def argv_names_other_command(self, t, sc) -> bool:
+        """A test on literal setup.py commands - `sys.argv[...] == "x"`, `"x" in sys.argv`, `sys.argv[1:] == ["x"]`,
+        `sys.argv[1] in ("x", "y")`, or an `and` with one of them - where no literal is a command pip runs
+        (rules/behavior.json pip_commands) or an option: true only then. Anything else is decided as before."""
+        pip = self.ctx.pol.pip_commands
+        if pip is None or _ARGV_WRITE.search(self.source or ""):
+            return False                          # the code changes sys.argv itself: its tests say nothing about pip
+        if isinstance(t, ast.BoolOp) and isinstance(t.op, ast.And):
+            return any(self.argv_names_other_command(x, sc) for x in t.values)
+        if not (isinstance(t, ast.Compare) and len(t.ops) == 1):
+            return False
+        left, op, right = t.left, t.ops[0], t.comparators[0]
+
+        def strs(n):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                return [n.value]
+            if isinstance(n, (ast.List, ast.Tuple, ast.Set)) and n.elts and \
+                    all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in n.elts):
+                return [e.value for e in n.elts]
+            return None
+
+        def argv(n, sub_only=False):
+            if isinstance(n, ast.Subscript):
+                n = n.value
+            elif sub_only:
+                return False
+            if isinstance(n, ast.Attribute) and n.attr == "argv" and isinstance(n.value, ast.Name):
+                return canon(self.name(n.value.id, sc).ref) == "sys"
+            return isinstance(n, ast.Name) and canon(self.name(n.id, sc).ref) == "sys.argv"
+
+        lits = None
+        if isinstance(op, ast.Eq):
+            lits = strs(right) if argv(left) else strs(left) if argv(right) else None
+        elif isinstance(op, ast.In):
+            if isinstance(left, ast.Constant) and argv(right):
+                lits = strs(left)
+            elif argv(left, sub_only=True):
+                lits = strs(right)
+        return bool(lits) and all(x not in pip and not x.startswith("-") for x in lits)
 
     def iter_items(self, v: Val):
         if not v.known:
@@ -668,6 +742,8 @@ class Interp:
             if base.known and isinstance(base.c, dict) and key.known and isinstance(key.c, (str, int, bytes)):
                 base.c[key.c] = v
                 base.tags = base.tags | v.tags
+            elif base.known and isinstance(base.c, dict):
+                base.meta = dict(base.meta or {}, open=True)     # d[unknown] = v: a key that is not known
             elif base.known and isinstance(base.c, list) and key.known and isinstance(key.c, int):
                 try:
                     base.c[key.c] = v
@@ -722,10 +798,18 @@ class Interp:
                 interp = self.ctx.py_scopes.get(key)
         return V(ref="#mod", mod=name, interp=interp)
 
+    def imp_downloaded(self, name: str, ph, node):
+        """An import of a module the package does not ship from a folder downloaded content was put in (a zip fetched at
+        import and copied into the package folder, then `from .toolkit.mod import f`): running downloaded code."""
+        if name and self.sh.file_tags and self.under_downloaded_dir(name.replace(".", "/") + ".py"):
+            self.emit("download_exec", ph, node)
+
     def imp(self, st, sc, ph):
         if isinstance(st, ast.Import):
             for a in st.names:
                 local = self.local_module(a.name)
+                if not local:
+                    self.imp_downloaded(a.name, ph, st)
                 if local:
                     mv = self.load_module(local, ph)
                     if a.asname:
@@ -743,6 +827,9 @@ class Interp:
             base = base[:len(base) - up] if up else base
             mod = ".".join([p for p in base if p] + ([mod] if mod else []))
         local = self.local_module(mod) if mod else None
+        if not local and self.sh.file_tags and (st.level or any(m.split(".")[0] == mod.split(".")[0]
+                                                                for m in self.ctx.modules)):
+            self.imp_downloaded(mod, ph, st)
         for a in st.names:
             if a.name == "*":
                 if local:
@@ -812,7 +899,7 @@ class Interp:
                     items.append(self.ev(e, sc, ph))
             return Val(tuple(items) if isinstance(node, ast.Tuple) else items, T(*items))
         if isinstance(node, ast.Dict):
-            d, tags, ok = {}, set(), True
+            d, tags, ok, open_ = {}, set(), True, False
             for k, x in zip(node.keys, node.values):
                 xv = self.ev(x, sc, ph)
                 tags |= xv.tags
@@ -821,6 +908,9 @@ class Interp:
                         tags.add(SECRET)
                     if xv.known and isinstance(xv.c, dict):
                         d.update(xv.c)
+                        open_ = open_ or bool(M(xv, "open"))
+                    else:
+                        open_ = True                     # {**unknown, ...}: more keys than these
                     continue
                 kv = self.ev(k, sc, ph)
                 tags |= kv.tags
@@ -828,7 +918,7 @@ class Interp:
                     d[kv.c] = xv
                 else:
                     ok = False
-            return Val(d, tags) if ok else V(NOVAL, tags)
+            return (Val(d, tags, None, {"open": True}) if open_ else Val(d, tags)) if ok else V(NOVAL, tags)
         if isinstance(node, ast.Subscript):
             return self.subscript(self.ev(node.value, sc, ph), node.slice, sc, ph)
         if isinstance(node, ast.Slice):
@@ -1085,12 +1175,19 @@ class Interp:
                     return Val(tuple(items) if isinstance(a.c, tuple) else items, tags)
                 return wrap(fn(ca, cb), tags, self.lim)
             return V(NOVAL, tags | {OPAQUE})
+        if isinstance(op, ast.Add) and a.known and b.known and isinstance(a.c, (list, tuple)) and \
+                type(a.c) is type(b.c):
+            # an argument list grown with unknown items (cmd += ["--base", path]) stays a list: its program is known
+            items = list(a.c) + list(b.c)
+            return Val(tuple(items) if isinstance(a.c, tuple) else items, tags)
         if isinstance(op, ast.Add):
             ta, tb = text(a), text(b)
             if (ta is not None or tb is not None) and not (isinstance(ca, (int, float)) or isinstance(cb, (int, float))):
                 p = (ta if ta is not None else PH) + (tb if tb is not None else PH)
                 return V(NOVAL, tags | path_tags(p), partial=p[: self.lim["max_string"]])
-            if a.known and isinstance(a.c, list) or b.known and isinstance(b.c, list):
+            if a.known and isinstance(a.c, list):
+                return V(NOVAL, tags, head=a.c)          # [prog, "-c", f] + flags: the program is still known
+            if b.known and isinstance(b.c, list):
                 return V(NOVAL, tags)
         if isinstance(op, ast.Mod) and a.known and isinstance(a.c, str):
             return self.format_partial(a.c, b, "%")
@@ -1290,7 +1387,8 @@ class Interp:
         passed = _arg_tags(list(args) + list(kw.values()))
         if sh.call_depth >= limit and not force:
             sh.entered.add(id(node))
-            return V(NOVAL, passed)
+            # past the depth limit: what went in, and the fetched data / downloaded file the function was seen to make
+            return V(NOVAL, passed | sh.ret_net.get(id(node), frozenset()))
         sig = (id(node), ph, tuple(_sig(a) for a in args), tuple(sorted((k, _sig(v)) for k, v in kw.items())),
                id(M(self_val, "cls")) if self_val is not None else None)
         if sig in sh.cache:
@@ -1350,11 +1448,14 @@ class Interp:
                     ret = r if ret is None else merge(ret, r)
                 if ret is None:
                     ret = Val(None)
-                if _is_generator(node) and not (ret.known and isinstance(ret.c, list)):
+                if _may_yield(interp, node) and _is_generator(node) and not (ret.known and isinstance(ret.c, list)):
                     ret = V(NOVAL, ret.tags)
         finally:
             sh.call_depth -= 1
         sh.cache[sig] = ret
+        net = (ret.tags & {NET, NET_FILE}) - passed       # made by the function (a fetch), not handed in by a caller
+        if net:
+            sh.ret_net[id(node)] = sh.ret_net.get(id(node), frozenset()) | net
         return ret
 
     # ----------------------------------------------------------------- methods of values
@@ -1404,9 +1505,23 @@ class Interp:
             return Val()
         if obj.ref == "#path":
             return self.path_method(obj, name, args, kw, sc, ph, node)
+        if obj.ref == "#fernet":
+            if name in ("decrypt", "decrypt_at_time") and args:
+                # the key is not used: AES is not in the standard library. A constant token is hidden code, like base64
+                tok = args[0]
+                return V(NOVAL, tok.tags | obj.tags | ({DECODED} if const_origin(tok) else set()))
+            return V(NOVAL, obj.tags)
         if obj.ref == "#opener" and name == "open":
             return self.h_urlopen("urllib.request.urlopen", args, kw, sc, ph, node)
         if obj.ref == "#zip":
+            if NET in obj.tags:
+                # a downloaded archive: what it unpacks is downloaded content, and so are the members it hands out
+                if name in ("extractall", "extract"):
+                    self.taint_path(_arg(args, kw, 0 if name == "extractall" else 1, "path"), {NET})
+                    return Val()
+                if name in ("open", "read", "extractfile", "getmembers", "getnames", "namelist", "infolist",
+                            "__enter__"):
+                    return obj if name == "__enter__" else V(NOVAL, {NET})
             if name in ("write",) and args:
                 for t in texts(args[0]):
                     if path_class(t) == "credential":
@@ -1443,6 +1558,8 @@ class Interp:
                 r = self.method(a, name, V(ref="#meth", self=a, name=name), args, kw, sc, ph, node)
                 out = r if out is None else merge(out, r)
             if out is not None:
+                if BUILD in obj.tags and BUILD not in out.tags:      # get_config_var("CC").split(): still the build's
+                    out = Val(out.c, out.tags | {BUILD}, out.ref, out.meta)
                 return out
         src = M(obj, "src")
         if name in ("start", "run") and src is not None:
@@ -1510,6 +1627,8 @@ class Interp:
             if name == "update":
                 c.update({k: v for k, v in kw.items()})
                 obj.tags = obj.tags | T(*args, *kw.values())
+                if args or "**" in kw:
+                    obj.meta = dict(obj.meta or {}, open=True)   # update(unknown): more keys than these
                 return Val(None)
             if name == "setdefault" and args and cargs[0] is not NOVAL:
                 return c.setdefault(cargs[0], args[1] if len(args) > 1 else Val(None))
@@ -1619,6 +1738,8 @@ class Interp:
             if self.ctx.was_downloaded(t):
                 read_tags.add(NET)
             read_tags |= self.sh.file_tags.get(self.ctx._norm(t), set())
+            if self.under_downloaded_dir(t):
+                read_tags.add(NET)
         if CRED_PATH in pv.tags:
             read_tags.add(SECRET)
         if NET_FILE in pv.tags:
@@ -1631,12 +1752,24 @@ class Interp:
     def taint_path(self, pv, tags):
         if pv is None or not tags:
             return
-        for t in texts(pv):
-            if PH not in t:
-                key = self.ctx._norm(t)
-                self.sh.file_tags[key] = self.sh.file_tags.get(key, set()) | set(tags)
-                if NET in tags:
-                    self.ctx.add_downloaded(t)
+        # a path with unknown parts is kept by its text when enough of it is known ("<dir>/core.bin.part")
+        named = [t for t in texts(pv) if PH not in t or len(re.sub(r"[/.\\]", "", t.replace(PH, ""))) >= 3]
+        if NET in tags and named and isinstance(pv, Val) and pv.ref != "os.environ":
+            # the path value itself now names a downloaded file: it keeps that through variables, attributes, return
+            # values and arguments (the same object), so a later process start or exec of it is download_exec. Not a
+            # path with (almost) nothing known: that value may be any folder of the program (an unread ROOT constant)
+            pv.tags = pv.tags | {NET_FILE}
+            pv.meta = dict(pv.meta or {}, dlfile=True)
+        for t in named:
+            key = self.ctx._norm(t)
+            self.sh.file_tags[key] = self.sh.file_tags.get(key, set()) | set(tags)
+            if NET in tags and PH not in t:
+                self.ctx.add_downloaded(t)              # by name too (was_downloaded): only a fully known path
+
+    def under_downloaded_dir(self, t: str) -> bool:
+        """A path inside a folder that downloaded content was unpacked or copied into."""
+        parts = self.ctx._norm(t).split("/")
+        return any(NET in self.sh.file_tags.get("/".join(parts[:i]), ()) for i in range(1, len(parts)))
 
     def write_file(self, pv: Val, data: Val, ph, node, fobj: Val | None = None):
         """Data written to a path: an autostart place is persistence; fetched data makes it a downloaded file."""
@@ -1646,12 +1779,21 @@ class Interp:
         if not auto:
             for t in tset:
                 base = t.replace("\\", "/").rsplit("/", 1)[-1].lower()
-                if base in ("sitecustomize.py", "usercustomize.py") and not t.startswith(PH):
+                # Python runs a sitecustomize at every start only from a site folder; one in a private folder handed to
+                # child processes through PYTHONPATH (unsloth) lasts only as long as that environment
+                if base in ("sitecustomize.py", "usercustomize.py") and SITE_DIR.search(t.replace("\\", "/")):
                     auto = True
                 if base.endswith(".pth") and re.search(r"^import\s", dtext, re.M):
                     auto = True
         if auto:
             self.emit("persistence", ph, node)
+        code = text(data)
+        if isinstance(code, str):
+            # a script the code writes and may run next (python3 /tmp/x.py): the text written so far through this file
+            if fobj is not None:
+                code = fobj.meta["text"] = (fobj.meta.get("text") or "") + code
+            for t in tset[:4]:
+                self.ctx.add_written(t, code)
         if NET in data.tags or NET_FILE in data.tags:
             self.taint_path(pv, {NET})
             if fobj is not None:
@@ -1695,7 +1837,8 @@ class Interp:
         if name in ("glob", "rglob", "iterdir"):
             return V(NOVAL, obj.tags | path_tags(p + "/x"), partial=p + "/" + PH)
         if name == "chmod":
-            self.ctx.mark_executable(p)
+            if _exec_bits(_arg(args, kw, 0, "mode")):
+                self.ctx.mark_executable(p)
             return Val()
         return Val()
 
@@ -1780,9 +1923,12 @@ class Interp:
         """Code run as Python: rebuilt -> analyzed again; else judged by where it came from."""
         if M(code, "codeobj") is not None:
             code = M(code, "codeobj")
-        if not code.known and M(code, "fromfile") is not None and \
-                self.run_package_file(M(code, "fromfile"), ph, node, "python"):
-            return V(NOVAL, code.tags)                   # the text of a package file: that file was read at this phase
+        if not code.known and M(code, "fromfile") is not None:
+            if self.run_package_file(M(code, "fromfile"), ph, node, "python"):
+                return V(NOVAL, code.tags)               # the text of a package file: that file was read at this phase
+            if any(self.ctx.run_written(t, "python", ph, self.file, self.line(node), self.depth)
+                   for t in texts(M(code, "fromfile"))[:4]):
+                return V(NOVAL, code.tags)               # a file this code wrote a string to: that string was read
         known = [c for c in cands(code) if isinstance(c.s(), str)]
         for c in known[:4]:
             src = c.s()
@@ -1839,6 +1985,7 @@ class Interp:
             if k in kw and SOCK in kw[k].tags:
                 self.emit("remote_shell", ph, node)
         v = argv_or_cmd
+        head = M(v, "head")                      # [prog, ...] + unknown flags: only the build check reads it
         if not v.known:                          # an argument list built in branches: read its known form
             lst = next((a for a in M(v, "alts", ()) if a.known and isinstance(a.c, (list, tuple))), None)
             if lst is not None:
@@ -1864,6 +2011,10 @@ class Interp:
             if t is not None:
                 program = t.split()[0] if t.split() else None
         info = {"programs": [], "sysinfo": False, "network": False}
+        listed = v.known and isinstance(v.c, (list, tuple))
+        # a command string carries the taint of every part: a downloaded file is run only when it is the program
+        # ("<file> --flag"), not when a known program gets it ("tar xzf <file>"; the shell checks the program by path)
+        runs_file = NET_FILE in (prog_val.tags if prog_val is not None else ()) and (listed or PH in (program or PH))
         if program and PH in program and PH not in program.replace("\\", "/").rsplit("/", 1)[-1]:
             program = program.replace("\\", "/").rsplit("/", 1)[-1]          # unknown folder, known program
         if cmd is not None and program and PH not in program:
@@ -1873,16 +2024,28 @@ class Interp:
             if ph in ("install", "interpreter_start") and prog not in self.ctx.pol.build and \
                     not (prog.startswith("python") and len(prog) < 12):
                 self.emit("install_process", ph, node)
-            if NET_FILE in (prog_val.tags if prog_val is not None else ()):
+            if runs_file:
                 self.emit("download_exec", ph, node)
         else:
             pv = prog_val if prog_val is not None else v
             if v.known and isinstance(v.c, (list, tuple)):
                 pv = Val(NOVAL, pv.tags - {OPAQUE, ENV})   # a program with an argument list is not code text
+            elif NET_FILE in pv.tags and not (M(pv, "dlfile") or pv.ref == "#path" or text(pv) is not None):
+                # an unknown argument list that only holds a downloaded file somewhere (cmd += ["--base", dir])
+                pv = Val(NOVAL, pv.tags - {NET_FILE})
             self.judge_unknown_exec(pv, ph, node)
         if ph in ("install", "interpreter_start") and cmd is not None:
             self.runs_package_files(v, cmd, ph, node, kw)
         tags = set()
+        build = self.build_run(v, head)
+        if build:
+            tags.add(BUILD)
+        if self.depth == 0 and self.line_base is None:
+            # what each process call of the code did, by call site: the verdict leaves out the process keywords of a
+            # setup.py whose every call was a build step (behavior.analyze, explained_setup_keywords)
+            site = (self.file, node.lineno, getattr(node, "end_lineno", None) or node.lineno)
+            self.ctx.proc_sites.setdefault(site, set()).add(
+                ("build" if build else "other") if ph in ("install", "interpreter_start") else "elsewhere")
         if info.get("sysinfo"):
             tags.add(SYSINFO)
         if info.get("network"):
@@ -1891,6 +2054,58 @@ class Interp:
             if any(path_class(tok) == "credential" for tok in re.split(r"[\s'\"]+", t or "") if tok):
                 tags.add(SECRET)
         return V(NOVAL, tags, "#proc")
+
+    def build_run(self, v: Val, head=None) -> bool:
+        """A compiler or build tool (rules/behavior.json build_tools) run with an argument list, or a plain command line
+        without shell syntax, whose arguments are constants or the build's own values (no fetched, secret, decoded or
+        unreadable data). The program is named, or comes from the build configuration (sysconfig CC: tag BUILD)."""
+        tools = self.ctx.pol.build_tools
+        if not tools:
+            return False
+        if v.known and isinstance(v.c, (list, tuple)):
+            items = list(v.c)
+        elif not v.known and isinstance(head, (list, tuple)) and head:
+            items = list(head)                    # [cc, "-c", f] + flags: the flags carry the value's tags
+        elif text(v) is not None and v.known:
+            t = text(v)
+            if re.search(r"[|;&`$<>()\n\\]", t) or not t.split():
+                return False
+            items = [Val(x) for x in t.split()]
+        else:
+            return False
+        if not items or not all(isinstance(x, Val) for x in items):
+            return False
+        if _deep_tags(v) & NOT_BUILD_ARGS or any(_deep_tags(x) & NOT_BUILD_ARGS for x in items):
+            return False
+        prog_val = items[0]
+        cands_ = [text(a) for a in ([prog_val] if prog_val.known else []) + list(M(prog_val, "alts", ()))]
+        if prog_val.known:
+            names = cands_
+        elif BUILD in prog_val.tags:
+            names = [c for c in cands_ if c]           # its known alternatives too (None / "" never run anything)
+        else:
+            return False
+        def tool(name):
+            if not isinstance(name, str) or PH in name:
+                return None
+            prog = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            prog = prog[:-4] if prog.endswith(".exe") else prog
+            return prog if prog in tools else None
+
+        progs = [tool(name) for name in names]
+        if None in progs or not progs and prog_val.known:      # no known name: the build configuration's own
+            return False
+        args = [text(x) for x in items[1:]]
+        for a in args:                            # output into the home folder or a credential / autostart path
+            if a is not None and (a.startswith("~") or path_class(a.split("=", 1)[-1]) in ("credential", "autostart")):
+                return False
+        if "xcrun" in progs:                      # xcrun [-sdk x] [--find] <tool> ...: the tool it starts is a build tool
+            i = 0
+            while i < len(args) and args[i] is not None and args[i].startswith("-"):
+                i += 2 if args[i] in ("-sdk", "--sdk", "-toolchain", "--toolchain") else 1
+            if i < len(args) and (args[i] is None or tool(args[i]) is None):
+                return False
+        return True
 
     # ----------------------------------------------------------------- package files the code hands work to
     def find_package_file(self, t: str, cwd: str = "") -> tuple[str, str | None, object]:
@@ -2004,6 +2219,19 @@ def _arg_tags(vals) -> frozenset:
 
 
 _GENERATORS: dict = {}
+# line breaks of str.splitlines that the Python tokenizer does not count (\n, \r and \r\n are the ones it does)
+_EXTRA_BREAKS = re.compile("[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _may_yield(interp, node) -> bool:
+    """False when the function's text cannot hold a yield (the keyword is in neither the file nor the function's
+    lines), so the tree walk of _is_generator is not needed: the tree was parsed from that text (or a part of it)."""
+    if not interp.has_yield:
+        return False
+    a, b = getattr(node, "lineno", None), getattr(node, "end_lineno", None)
+    if not interp.lines_exact or not a or not b:
+        return True
+    return any("yield" in ln for ln in interp.lines[a - 1:b])
 
 
 def _is_generator(node) -> bool:
@@ -2511,6 +2739,12 @@ def _h_decoder(self, ref, args, kw, sc, ph, node):
     return _decode(self, fns[name], args)
 
 
+@_h("cryptography.fernet.Fernet", "fernet.Fernet", "cryptography.fernet.MultiFernet")
+def _h_fernet(self, ref, args, kw, sc, ph, node):
+    """Fernet(key): its decrypt() is a decoder (see Interp.method)."""
+    return V(NOVAL, T(*args), "#fernet")
+
+
 @_h("base64.b64encode", "base64.encodebytes", "base64.urlsafe_b64encode", "base64.b32encode", "base64.b16encode",
     "binascii.hexlify", "binascii.b2a_hex", "binascii.b2a_base64", "zlib.compress", "urllib.parse.quote",
     "urllib.parse.quote_plus", "urllib.parse.urlencode", "base64.standard_b64encode")
@@ -2611,6 +2845,17 @@ def _h_glob(self, ref, args, kw, sc, ph, node):
     return V(NOVAL, tags, partial=(t.rstrip("/") + "/" + PH) if t else None)
 
 
+@_h("site.getusersitepackages", "sysconfig.get_path", "distutils.sysconfig.get_python_lib", "site.getsitepackages")
+def _h_site_dir(self, ref, args, kw, sc, ph, node):
+    """The folders Python reads .pth files and sitecustomize from at every start (path unknown, kind known)."""
+    if ref == "sysconfig.get_path":
+        key = text(args[0]) if args else text(kw.get("name", Val()))
+        if key not in ("purelib", "platlib"):
+            return Val()
+    d = V(NOVAL, partial="/" + PH + "/site-packages")
+    return Val((d,)) if ref.endswith("getsitepackages") else d
+
+
 @_h("tempfile.gettempdir")
 def _h_tmpdir(self, ref, args, kw, sc, ph, node):
     return Val("/tmp")
@@ -2661,10 +2906,17 @@ def _h_copyfileobj(self, ref, args, kw, sc, ph, node):
     return Val()
 
 
-@_h("os.chmod", "os.chown")
+def _exec_bits(mode: Val) -> bool:
+    """A chmod mode that may add an execute bit: a known number with one, or a value not known (st_mode | S_IEXEC)."""
+    m = conc(mode)
+    return not isinstance(m, int) or isinstance(m, bool) or bool(m & 0o111)
+
+
+@_h("os.chmod")
 def _h_chmod(self, ref, args, kw, sc, ph, node):
-    for t in texts(args[0] if args else Val()):
-        self.ctx.mark_executable(t)
+    if _exec_bits(_arg(args, kw, 1, "mode")):
+        for t in texts(args[0] if args else Val()):
+            self.ctx.mark_executable(t)
     return Val()
 
 
@@ -2678,8 +2930,19 @@ def _h_zip(self, ref, args, kw, sc, ph, node):
         out = self.binop(ast.Add(), base, Val("." + (fmt if isinstance(fmt, str) else "zip")))
         self.taint_path(out, tags)
         return Val(out.c, out.tags | frozenset(tags), None, out.meta)
-    pv = args[0] if args else Val()
-    return V(NOVAL, frozenset(), "#zip", path=pv)
+    pv = _arg(args, kw, 0, "name" if ref == "tarfile.open" else "file")
+    src = kw.get("fileobj", pv)
+    # an archive of downloaded bytes or of a downloaded file (see the #zip methods)
+    net = NET in src.tags or NET_FILE in src.tags or (src.ref != "#file" and NET in self.open_file(src, "r", ph, node).tags)
+    return V(NOVAL, frozenset({NET}) if net else frozenset(), "#zip", path=pv)
+
+
+@_h("shutil.unpack_archive")
+def _h_unpack(self, ref, args, kw, sc, ph, node):
+    src, dst = _arg(args, kw, 0, "filename"), _arg(args, kw, 1, "extract_dir")
+    if NET in self.open_file(src, "r", ph, node).tags:
+        self.taint_path(dst, {NET})
+    return Val()
 
 
 # --- network
@@ -2732,8 +2995,7 @@ def _h_urlretrieve(self, ref, args, kw, sc, ph, node):
     url = _arg(args, kw, 0, "url")
     self.send(url, [url], ph, node)
     dst = _arg(args, kw, 1, "filename" if ref.startswith("urllib") else "out")
-    if dst.known or M(dst, "partial"):
-        self.taint_path(dst, {NET})
+    self.taint_path(dst, {NET})
     return Val((Val(dst.c, dst.tags | {NET_FILE}, None, dst.meta), V(NOVAL, {NET})), frozenset({NET}),
                None, {"pair": [Val(dst.c, dst.tags | {NET_FILE}, None, dst.meta), V(NOVAL, {NET})]})
 
@@ -2788,20 +3050,64 @@ def _h_regset(self, ref, args, kw, sc, ph, node):
     return Val()
 
 
+@_h("sysconfig.get_config_var", "sysconfig.get_config_vars", "distutils.sysconfig.get_config_var",
+    "distutils.sysconfig.get_config_vars", "setuptools._distutils.sysconfig.get_config_var",
+    "setuptools._distutils.sysconfig.get_config_vars")
+def _h_build_config(self, ref, args, kw, sc, ph, node):
+    """The interpreter's build configuration (CC, CFLAGS, LDSHARED ...): values of the build itself."""
+    return V(NOVAL, {BUILD})
+
+
+def _common_commands() -> set:
+    try:
+        import rule_engine
+        return rule_engine.current().common_commands
+    except Exception:                                       # noqa: BLE001 - used on its own, outside the guard folder
+        return set()
+
+
 @_h("setuptools.setup", "distutils.core.setup")
 def _h_setup(self, ref, args, kw, sc, ph, node):
-    """setup(cmdclass={...}): the command classes' methods run during the build / install."""
+    """setup(cmdclass={...}): the command classes' methods run during the build / install. At install, a class given
+    only for commands pip never runs (test, docs, publish: rules/behavior.json pip_commands) runs when someone types
+    that command, so its methods are read at "command". What the setup.py's commands are is kept for the verdict
+    (behavior.analyze: setup_cmdclass, command_spans).
+    setup(scripts=[...]): files copied into the environment's bin folder under their own name; one named like a common
+    command (python, pip, sh: signals.json "commands") runs instead of the real one once the environment is active
+    (the wheel form of this is the static rule command_shadowing)."""
+    sv = kw.get("scripts")
+    dist = re.sub(r"[-_.]+", "-", text(kw["name"]) or "").lower() if "name" in kw else ""
+    for item in (self.iter_items(sv) or []) if sv is not None and sv.known else []:
+        name = (text(item) or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if name and name in _common_commands() and not (dist and name.startswith(dist)):    # pip ships pip
+            self.emit("installs_shadowing_script", ph, node, f"scripts= installs {text(item)} as the command '{name}'")
     cmd = kw.get("cmdclass")
-    for cv in (cmd.c.values() if cmd is not None and cmd.known and isinstance(cmd.c, dict) else []):
+    known = cmd is not None and cmd.known and isinstance(cmd.c, dict) and not M(cmd, "open") and \
+        all(isinstance(k, str) and k != "**" for k in cmd.c)
+    pip = self.ctx.pol.pip_commands
+    opts = kw.get("options")
+    if pip is not None and (self.ctx.command_aliases(self.file) or "**" in kw or opts is not None and not (
+            opts.known and isinstance(opts.c, dict) and not M(opts, "open") and "aliases" not in opts.c)):
+        pip = None                                # aliases can make a command pip runs start any other one
+    if ph == "install" and self.depth == 0:
+        keys = tuple(cmd.c) if known and pip is not None else () if cmd is None and "**" not in kw else None
+        self.ctx.setup_cmdclass.append((self.file, keys))
+    by_cls: dict = {}
+    for key, cv in (cmd.c.items() if cmd is not None and cmd.known and isinstance(cmd.c, dict) else []):
         ci = M(cv, "cls")
-        if not isinstance(ci, ClassInfo):
-            continue
+        if isinstance(ci, ClassInfo):
+            other = ph == "install" and known and pip is not None and key not in pip
+            prev = by_cls.get(id(ci), (ci, True))
+            by_cls[id(ci)] = (ci, prev[1] and other)
+    for ci, other in by_cls.values():
         inst = V(ref="#inst", cls=ci)
         for v in list(ci.scope.vars.values()):
             fn = M(v, "func")
             if fn is not None and isinstance(fn.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if other and fn.interp.depth == 0:
+                    self.ctx.command_spans.add((fn.interp.file, fn.node.lineno, fn.node.end_lineno or fn.node.lineno))
                 n = len(fn.node.args.args) - 1
-                self.invoke(fn, [Val() for _ in range(max(n, 0))], {}, ph, inst)
+                self.invoke(fn, [Val() for _ in range(max(n, 0))], {}, "command" if other else ph, inst)
     return Val()
 
 
@@ -2889,6 +3195,9 @@ def analyze_source(ctx, source: str, file: str, phase: str, depth: int = 0, line
             if depth == 0:
                 ctx.not_analyzed.append((file, "syntax error"))
             return
+    keep = getattr(ctx, "gc_keep", None)
+    if keep is not None:
+        keep()                       # the new tree out of the cycle collector's walks (behavior._GcFrozen)
     interp = Interp(ctx, file, phase, depth, line_base, source)
     interp.loaded = loaded
     top = depth == 0 and line_base is None
@@ -2901,8 +3210,9 @@ def finish(ctx) -> None:
     """The functions no top-level code reached, analyzed with unknown arguments (see Interp.leftovers)."""
     import time
     while ctx.py_pending:
-        if time.monotonic() > ctx.deadline:
-            ctx.not_analyzed.append(("*", f"time limit: functions of {len(ctx.py_pending)} files not analyzed"))
+        if time.monotonic() > ctx.deadline or ctx.memory_over():
+            why = "memory limit" if ctx.memory_hit else "time limit"
+            ctx.not_analyzed.append(("*", f"{why}: functions of {len(ctx.py_pending)} files not analyzed"))
             ctx.py_pending.clear()
             break
         interp = ctx.py_pending.pop(0)

@@ -76,9 +76,9 @@ Use this when you cannot use plugins, or for Codex CLI.
 python3 ~/AegisPilot/guard/guard_cli.py snippet codex
 ```
 
-Merge the output into `<repo>/.codex/hooks.json` or `~/.codex/hooks.json`. Codex requires a project to be trusted before its project hooks run, and asks you to review new hooks with `/hooks`.
+Merge the output into `~/.codex/hooks.json` (every project) or `<repo>/.codex/hooks.json` (that project), not both: Codex runs the hooks of both files, so the guard would check every command twice. Codex requires a project to be trusted before its project hooks run, and asks you to review new hooks with `/hooks`. The hook path in the output is quoted because Codex runs the command through your shell (`$SHELL -lc`).
 
-Codex hooks cannot ask a person. Every action that would ask in Claude Code is refused in Codex, with the same reason.
+Codex hooks cannot ask a person. Every action that would ask in Claude Code is refused in Codex, with the same reason. What the guard tells the person (the line Claude Code shows on screen) is shown by Codex as a warning, also when a command goes ahead. Where Claude Code offers `/aegis`, Codex messages point to the decision record `.aegis/last_review.json` (`python3 ~/AegisPilot/guard/guard_cli.py report` prints it).
 
 ## System install for administrators
 

@@ -81,12 +81,12 @@ class NextStep(unittest.TestCase):
 
     def test_user_question_covers_every_held_package(self):
         q = M.user_question(self.HELD)
-        self.assertIn("without ctx", q)
+        self.assertIn("leave out ctx", q)
         self.assertIn("requests==2.33.0 instead of requests 2.32.3", q)
 
     def test_user_mode_block_asks_about_all_of_them(self):
         r = M.claude_reason("report", [("requests", "requests>=2.33.0")], ["known_malicious"], self.HELD, self.ALL)
-        self.assertIn("without ctx", r)
+        self.assertIn("leave out ctx", r)
         self.assertIn("Passed: rich 13.9.4", r)
 
     def test_review_without_another_version_is_left_to_decide(self):

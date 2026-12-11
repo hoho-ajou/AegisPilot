@@ -117,6 +117,7 @@ class ScanFeatures:
 
     setup_keyword_total: int = 0       # dangerous keywords inside setup.py only
     setup_import_keyword_total: int = 0   # ...and in the local modules setup.py imports (its install hook can run them)
+    setup_keyword_lines: list = field(default_factory=list)   # [(file, line, keyword, hits)] of setup_keyword_total
     setup_network: bool = False        # network call at install time
     setup_hidden_shell: bool = False   # powershell/EncodedCommand/pythonw at install time
 
@@ -131,6 +132,7 @@ class ScanFeatures:
     skipped_members: list = field(default_factory=list)   # [(name, reason)] members with unsafe names the extractor skipped
     dependencies: list = field(default_factory=list)   # direct deps that apply to a plain install [{name, spec, extras}]
     requires_dist: list = field(default_factory=list)  # the release's raw Requires-Dist (extras asked for are applied later)
+    url_dependencies: list = field(default_factory=list)   # [{name, url, where}] `name @ <url>` outside PyPI (collect.off_pypi)
     deps_error: str | None = None
 
     min_edit_distance: int | None = None
@@ -442,12 +444,20 @@ def scan_package(name: str, version: str | None = None) -> Verdict:
     def fetch(dest: Path, art: dict) -> list:
         _, files = pypi.fetch(name, version, dest, art, meta)
         features.artifact, features.artifact_kind = art.get("artifact"), art.get("artifact_kind")
+        # an sdist's dependencies may live only in setup.py (its PKG-INFO then has no Requires-Dist)
+        try:
+            for setup in rule_engine.install_time_setups(RULESET, files):
+                found = collect.parse_requires(collect.setup_py_requires(setup), own=name)
+                features.url_dependencies += collect.off_pypi(found, "setup.py install_requires")
+        except Exception:                                 # noqa: BLE001 - an extra reading; the scan goes on
+            pass
         return files
 
     def release(art: dict, stop) -> None:
         rel_box["rel"] = rel = collect.fetch_release(name, resolved, meta)
         features.requires_dist = list(rel.get("info", {}).get("requires_dist") or [])
         features.dependencies = collect.fetch_requires(name, resolved, meta, rel=rel)
+        features.url_dependencies += collect.off_pypi(features.dependencies, "release metadata (Requires-Dist)")
 
     def ml(art: dict, stop):
         art["release_done"].wait(60)
@@ -845,6 +855,44 @@ def scan_local_file(path: str | Path) -> Verdict:
                 raise ValueError("cannot unpack a package file of this format")
             files = list(root.rglob("*"))
             features.skipped_members = skipped
+        except Exception as e:
+            features.fetch_error = str(e)
+            return Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"fetch/analysis failed: {e}"], features)
+        return scan_files(files, features)
+
+
+LOCAL_DIR_SKIP = {".git", ".hg", ".svn", "node_modules", ".venv", "venv", "env", ".env", "__pycache__", ".tox", ".nox",
+                  ".mypy_cache", ".pytest_cache", ".ruff_cache", "site-packages", ".idea", ".vscode"}
+LOCAL_DIR_MAX_FILES = 3000
+
+
+def scan_local_dir(path: str | Path) -> Verdict:
+    """A folder installed from disk (`pip install ./downloaded`), scanned like an unpacked sdist: its files are copied
+    (never run, symlinks not followed) under the size limits of a package file, then the code rules apply."""
+    import shutil
+    path = Path(path)
+    features = ScanFeatures(name=path.name or "local folder", version=None)
+    features.artifact, features.artifact_kind = path.name, "sdist"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "dir.unpacked" / "pkg"
+        try:
+            total, count = 0, 0
+            for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+                dirnames[:] = sorted(d for d in dirnames if d not in LOCAL_DIR_SKIP and not d.endswith(".egg-info"))
+                for fn in sorted(filenames):
+                    src = Path(dirpath) / fn
+                    if src.is_symlink() or not src.is_file():
+                        continue
+                    count += 1
+                    total += src.stat().st_size
+                    if count > LOCAL_DIR_MAX_FILES or total > MAX_DOWNLOAD_BYTES:
+                        raise ValueError(f"folder too large, code not scanned (>{LOCAL_DIR_MAX_FILES} files or "
+                                         f">{MAX_DOWNLOAD_BYTES // 1024 // 1024}MB limit)")
+                    dst = root / src.relative_to(path)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, dst)
+            root.mkdir(parents=True, exist_ok=True)
+            files = [f for f in root.rglob("*") if f.is_file()]
         except Exception as e:
             features.fetch_error = str(e)
             return Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"fetch/analysis failed: {e}"], features)

@@ -17,9 +17,11 @@ scanned again (a release reported as malicious after the scan is the usual case,
 run after the scan (vulnerabilities, a fresh release, the allow / deny lists) run again on every reuse. A new guard version, new rules or ML models, or
 ML switched on or off empties the cache.
 
-The cache lives in <project>/.aegis/cache/ (a protected path: writing it through the agent's tools asks the person).
-An agent able to plant an entry by other means can already run code that installs around the guard; the entries are
-plain JSON (never pickle), and the OSV check still runs on a planted one.
+Verdicts and npm publish times are kept per user, in ~/.aegis/cache/verdicts.json: the same file installed in another
+project is not scanned again. What auto mode remembers about the agent's own holds (held_before / note_held) stays per
+project, in <project>/.aegis/cache/verdicts.json. Both are protected paths (writing them through the agent's tools asks
+the person). An agent able to plant an entry by other means can already run code that installs around the guard; the
+entries are plain JSON (never pickle), and the OSV check still runs on a planted one.
 """
 from __future__ import annotations
 
@@ -67,14 +69,19 @@ def fingerprint() -> str:
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:20]
 
 
-def _path(project_dir) -> Path:
-    return Path(project_dir) / ".aegis" / "cache" / "verdicts.json"
+def user_base() -> Path:
+    return Path.home() / ".aegis"
 
 
-def _read(project_dir) -> dict | None:
+def _path(base) -> Path:
+    """base: the user folder (~/.aegis) or a project's .aegis folder."""
+    return Path(base) / "cache" / "verdicts.json"
+
+
+def _read(base) -> dict | None:
     try:
-        doc = json.loads(_path(project_dir).read_text())
-        return doc if isinstance(doc, dict) and isinstance(doc.get("entries"), dict) else None
+        doc = json.loads(_path(base).read_text())
+        return doc if isinstance(doc, dict) else None
     except (OSError, ValueError):
         return None
 
@@ -86,9 +93,12 @@ def begin(project_dir) -> None:
         if not project_dir or not enabled():
             return
         fp = fingerprint()                              # once per command
-        doc = _read(project_dir)
-        if doc is None or doc.get("fp") != fp:
-            doc = {"fp": fp, "entries": {}, "held": {}}  # another guard, rules or models: start empty
+        user = _read(user_base()) or {}
+        if user.get("fp") != fp:
+            user = {}                                   # another guard, rules or models: start empty
+        proj = _read(Path(project_dir) / ".aegis") or {}
+        doc = {"fp": fp, "entries": dict(user.get("entries") or {}), "times": dict(user.get("times") or {}),
+               "aux": dict(user.get("aux") or {}), "held": dict(proj.get("held") or {})}
         _state.update(dir=str(project_dir), doc=doc, fp=fp)
 
 
@@ -109,33 +119,34 @@ def _merge(mine: dict, theirs: dict | None, now: float) -> dict:
     for k, e in (mine.get("times") or {}).items():
         if k not in times or float(e.get("t", 0)) >= float(times[k].get("t", 0)):
             times[k] = e
+    aux = dict(theirs.get("aux") or {})
+    for k, e in (mine.get("aux") or {}).items():
+        if k not in aux or float(e.get("t", 0)) >= float(aux[k].get("t", 0)):
+            aux[k] = e
+    aux = {k: e for k, e in aux.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
     entries = {k: e for k, e in entries.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
     held = {k: t for k, t in held.items() if now - abs(float(t)) < AS_IS_SECONDS}
     times = {k: e for k, e in times.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
     return {"fp": mine.get("fp"), "entries": dict(sorted(entries.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES]),
-            "held": held, "times": dict(sorted(times.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES])}
+            "held": held, "times": dict(sorted(times.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES]),
+            "aux": dict(sorted(aux.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES])}
 
 
-def end() -> None:
-    """Merge what this command added into the file (under a lock: hooks of parallel tool calls run at the same time)
-    and close."""
-    with _lock:
-        d, doc, dirty = _state["dir"], _state["doc"], _state["dirty"]
-        _state.update(dir=None, doc=None, dirty=False, fp=None)
-    if not (d and doc and dirty):
-        return
+def _write(base: Path, part: dict) -> None:
+    """Merge `part` into base/cache/verdicts.json under a lock (hooks of parallel tool calls run at the same time)."""
     lock_fd = None
     try:
         import safe_write                               # .aegis is agent-writable: never follow a planted link
-        folder = safe_write.real_dir(Path(d) / ".aegis", Path("cache"))
+        folder = safe_write.real_dir(base, Path("cache"))
         try:
             import fcntl
             lock_fd = os.open(str(folder / "verdicts.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
         except (ImportError, OSError):
             lock_fd = None                              # no lock (Windows): the merge still keeps most of both
-        merged = _merge(doc, _read(d), time.time())
-        safe_write.write_text(Path(d) / ".aegis", "cache/verdicts.json", json.dumps(merged, ensure_ascii=False))
+        merged = _merge(part, _read(base), time.time())
+        safe_write.write_text(base, "cache/verdicts.json", json.dumps(
+            {k: v for k, v in merged.items() if k == "fp" or part.get(k) is not None}, ensure_ascii=False))
     except Exception:
         pass
     finally:
@@ -144,6 +155,20 @@ def end() -> None:
                 os.close(lock_fd)
             except OSError:
                 pass
+
+
+def end() -> None:
+    """Merge what this command added into the files and close: verdicts and publish times per user, auto mode's holds
+    per project."""
+    with _lock:
+        d, doc, dirty = _state["dir"], _state["doc"], _state["dirty"]
+        _state.update(dir=None, doc=None, dirty=False, fp=None)
+    if not (d and doc and dirty):
+        return
+    _write(user_base(), {"fp": doc.get("fp"), "entries": doc.get("entries") or {}, "times": doc.get("times") or {},
+                         "aux": doc.get("aux") or {}})
+    if doc.get("held"):
+        _write(Path(d) / ".aegis", {"fp": doc.get("fp"), "held": doc.get("held") or {}})
 
 
 def key(ecosystem: str, name: str, version: str | None, file_id: str | None) -> str | None:
@@ -193,7 +218,6 @@ def put(k: str | None, verdict) -> None:
 
 
 AS_IS_SECONDS = 30 * 60      # auto mode: a held version sent again within this time is the agent going ahead as is
-
 
 def held_key(rec: dict) -> str | None:
     """A held package of a decision record: ecosystem, name, version (what the agent sends again to go ahead)."""
@@ -279,3 +303,31 @@ def note_published(name: str, version: str, when: str) -> None:
         doc.setdefault("times", {})[_tkey(name, version)] = {"t": time.time(), "p": when}
         _state["dirty"] = True
 
+
+def aux_get(k: str | None):
+    """Another result kept for a release file (the version comparison, checks/pypi._look_back): (found, value)."""
+    if not k:
+        return False, None
+    with _lock:
+        e = ((_state["doc"] or {}).get("aux") or {}).get(k)
+    try:
+        if e and time.time() - float(e["t"]) < TTL_SECONDS:
+            return True, e.get("v")
+    except (TypeError, ValueError, KeyError):
+        pass
+    return False, None
+
+
+def aux_put(k: str | None, value) -> None:
+    if not k:
+        return
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        return
+    with _lock:
+        doc = _state["doc"]
+        if doc is None:
+            return
+        doc.setdefault("aux", {})[k] = {"t": time.time(), "v": value}
+        _state["dirty"] = True

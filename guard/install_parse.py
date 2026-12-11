@@ -88,6 +88,8 @@ class Parsed:
         self.tools: set[str] = set()               # installers that run (pip, uv, poetry, pdm, pipenv): whose config files matter
         self.command_text = ""                     # the whole command (a script written in it is judged on this text)
         self.local_files: list[tuple[str, str]] = []   # (as written, absolute path) of local wheels / sdists: their code is scanned
+        self.local_dirs: list[tuple[str, str]] = []    # (as written, absolute path) of local folders other than the project: scanned too
+        self.project_root: Path | None = None          # the session's project (its own code is the person's, not scanned)
         self.ecosystem_packages: list[tuple[str, str, str | None]] = []   # (ecosystem, name, spec) outside PyPI: npm (npm_parse)
         self.npm_lock: list[tuple[str, str]] = []   # every (name, version) in package-lock.json of an npm project install
         self.bundles: list[dict] = []              # files on disk to scan as a bundle {label, kind, paths, texts}: an MCP
@@ -118,7 +120,7 @@ class Parsed:
             self.add_extras(name, extras)
         for u in other.unscanned:
             self.add_unscanned(u["kind"], u["text"], u["reason"], u.get("url"), u.get("origin"))
-        for attr in ("ecosystem_packages", "local_files", "bundles", "npm_lock", "project_installs", "direct_sources"):
+        for attr in ("ecosystem_packages", "local_files", "local_dirs", "bundles", "npm_lock", "project_installs", "direct_sources"):
             mine = getattr(self, attr)
             mine += [x for x in getattr(other, attr) if x not in mine]
         if other.npm_lock_scripts is not None:
@@ -721,7 +723,19 @@ def _local_source(spec: str, parsed: Parsed, cwd: Path | None) -> None:
             return
         path = cwd / path
     if path.is_dir():
+        seen = len(parsed.unscanned)
         _project(path, parsed, cwd, extras=extras, all_groups=False, use_lock=False, shown=spec)
+        root = parsed.project_root
+        try:
+            own = root is not None and path.resolve() == Path(root).resolve()
+        except OSError:
+            own = False
+        if not own and (spec, str(path)) not in parsed.local_dirs:
+            # a folder from elsewhere (a download, a clone) is code to install like an sdist: scanned before it runs.
+            # The project's own folder is the person's code (threat scope), so `pip install -e .` there is not.
+            parsed.local_dirs.append((spec, str(path)))
+            for item in parsed.unscanned[seen:]:
+                item["local_of"] = spec          # dropped when the folder itself is held (guard_core: one hold per source)
         return
     if path.name in parsed.written:      # `curl -O .../x.whl && pip install x.whl`: the file does not exist yet
         parsed.add_unscanned("requirements_unreadable", spec, "package file downloaded or made in the same command - its code cannot be checked before it runs")
@@ -740,6 +754,9 @@ def _local_source(spec: str, parsed: Parsed, cwd: Path | None) -> None:
             parsed.add_unscanned("requirements_unreadable", spec, why)
     else:
         parsed.add_unscanned("requirements_unreadable", spec, "dependencies of a local source archive are unknown until it is installed (built)")
+        for item in parsed.unscanned:
+            if item["text"] == spec[:200] and item["reason"].startswith("dependencies of a local source archive"):
+                item["local_of"] = spec          # dropped when the archive itself is held (guard_core: one hold per file)
 
 
 def _project(path: Path, parsed: Parsed, cwd: Path | None, extras=None, all_groups=False, use_lock=True,
@@ -1089,6 +1106,8 @@ def parse_install_command(command: str, cwd: str | Path | None = None, env: dict
     """env: the environment the command will run in (the hook's own), for index settings such as PIP_INDEX_URL."""
     parsed = _parsed if _parsed is not None else Parsed()
     base = Path(cwd) if cwd else None
+    if not _depth and parsed.project_root is None:
+        parsed.project_root = base
     try:
         redirects: list = []
         segments = _segments(command, redirects)
@@ -1164,8 +1183,11 @@ def parse_install_command(command: str, cwd: str | Path | None = None, env: dict
         if _other_installs(_strip_wrappers(seg), parsed, base):
             continue
         cmd_env: dict = dict(exported)
+        seen = len(parsed.unscanned)
         if npm_parse.handle(_strip_wrappers(seg, cmd_env), parsed, base, Path((env or {}).get("HOME") or Path.home()),
                             env=cmd_env, session_env=env):
+            for item in parsed.unscanned[seen:]:
+                item.setdefault("ecosystem", "npm")         # the messages name npm, not PyPI
             continue
         script = _python_script(_strip_wrappers(seg))
         if script is not None:

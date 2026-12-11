@@ -25,7 +25,11 @@ that would run at install, interpreter start or import is a finding of its own (
 from __future__ import annotations
 
 import codecs
+import gc
+import os
 import re
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -33,10 +37,27 @@ from .values import norm_path, policy
 
 ACTION_ORDER = {"block": 0, "review": 1, None: 2}
 SHELL_SUFFIXES = (".sh", ".bash")
+PH_PY, PH_JS = "XUNKX", "\x00"           # the front ends' placeholder for an unknown part of a string (python.py, js.py)
 
 
 class LimitExceeded(Exception):
     """A file went over a limit of rules/behavior.json; what was found before stays, the rest of the file is skipped."""
+
+
+def rss_mb() -> float | None:
+    """Memory this process holds now (MB): /proc where there is one, else the peak so far (resource), else None (no
+    memory limit then; the time limit still applies)."""
+    try:
+        with open("/proc/self/statm", "rb") as fh:
+            return int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2 ** 20
+    except (OSError, ValueError, IndexError, AttributeError):
+        pass
+    try:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return peak / 2 ** 20 if sys.platform == "darwin" else peak / 1024      # bytes on macOS, KB elsewhere
+    except Exception:                                    # noqa: BLE001 - no resource module (Windows)
+        return None
 
 
 class Context:
@@ -49,6 +70,8 @@ class Context:
         self.facts: dict[tuple, str] = {}          # (finding, phase, file, line) -> detail
         self.downloaded: set[str] = set()          # paths the code writes fetched data to (normalized)
         self.executable: set[str] = set()
+        self.written: dict[str, str] = {}          # path (normalized) -> the text the code writes there (a script it runs)
+        self.written_run: set[tuple] = set()       # (path, phase) of a written script already read
         self.modules: dict[str, tuple] = {}        # python: dotted module name -> (path, rel)  (local imports)
         self.module_phases: set[tuple] = set()     # (rel, phase) analyzed already
         self.py_scopes: dict[tuple, object] = {}   # python: (rel, phase) -> the module's interpreter (its globals)
@@ -59,7 +82,22 @@ class Context:
         self.pkg_root: Path | None = None         # the package root folder of the files given
         self._aside: dict[str, Path] | None = None
         self._left: set[str] = set()
+        self._heads: dict[str, str] = {}          # members left in the archive -> what their first bytes are
+        self.gc_keep = None                       # called after each Python file is parsed (_GcFrozen.keep)
         self.impure = False                       # the file being read asked about another file (facts_cache)
+        # Each Python file's syntax tree is kept until every file's top level ran (python.finish), so a package with
+        # tens of MB of source grew to several GB (tencentcloud-python-sdk: 67 MB of .py, ~6 GB). What the analysis
+        # adds on top of what the process held when it started is capped; packages scanned on threads of one process
+        # count each other's share too (stopping early only means review, never a pass).
+        self._mem_base = rss_mb()
+        self._mem_next = 0.0
+        self.memory_hit = False
+        # python setup.py, for the verdict (analyze): what each process call site did ({"build", "other", "elsewhere"}
+        # by (file, first line, last line)), the cmdclass keys of each setup() reached at install (None: not known),
+        # and the method spans of command classes given only for commands pip never runs
+        self.proc_sites: dict[tuple, set] = {}
+        self.setup_cmdclass: list[tuple] = []
+        self.command_spans: set[tuple] = set()
 
     def unread(self, rel: str, phase: str, why: str) -> None:
         """A file not (fully) analyzed; one that runs by itself (install, interpreter start, import) is a finding,
@@ -79,6 +117,20 @@ class Context:
     def check_time(self) -> None:
         if time.monotonic() > self.deadline:
             raise LimitExceeded("time limit")
+        if self.memory_over():
+            raise LimitExceeded("memory limit")
+
+    def memory_over(self) -> bool:
+        """The analysis went over limits["max_memory_mb"] (read at most every 0.2 s; stays true once hit)."""
+        if self.memory_hit:
+            return True
+        now = time.monotonic()
+        if self._mem_base is None or now < self._mem_next:
+            return False
+        self._mem_next = now + 0.2
+        cur = rss_mb()
+        self.memory_hit = cur is not None and cur - self._mem_base > float(self.limits.get("max_memory_mb") or "inf")
+        return self.memory_hit
 
     # ---------------------------------------------------------------- downloaded files
     @staticmethod
@@ -96,15 +148,108 @@ class Context:
         if self.downloaded:
             self.impure = True
         n = self._norm(path)
+        if len(re.sub(r"xunkx|\x00|[/.\\]", "", n)) < 3:    # (almost) only unknown parts (python.PH / js.PH): no name
+            return False
         known = {self._norm(d) for d in self.downloaded}
         if n in known:
             return True
         base = n.rsplit("/", 1)[-1]
+        if "xunkx" in base or "\x00" in base:             # an unknown part (python.PH / js.PH) is no name to match on
+            return False
         return len(base) > 2 and any(d.rsplit("/", 1)[-1] == base for d in known)
 
     def mark_executable(self, path) -> None:
         if isinstance(path, str):
             self.executable.add(self._norm(path))
+
+    # ---------------------------------------------------------------- scripts the code writes
+    def add_written(self, path, text) -> None:
+        if isinstance(path, str) and path.strip() and isinstance(text, str) and len(self.written) < 256:
+            self.written[self._norm(path)] = text[: int(self.limits["max_string"])]
+
+    def run_written(self, path, lang: str, phase: str, file: str, line, depth: int) -> bool:
+        """A file the code wrote a string to and then runs (`python3 /tmp/x.py`, exec(open(p).read())): that string is
+        read as code of `lang` at this phase. True if the path was such a file."""
+        if not self.written or not isinstance(path, str):
+            return False
+        self.impure = True
+        key = self._norm(path)
+        text = self.written.get(key)
+        if text is None:
+            return False
+        if (key, phase) in self.written_run or depth > self.limits["max_depth"]:
+            return True
+        self.written_run.add((key, phase))
+        if lang == "python":
+            self.nested_python(text, phase, file, line, depth + 1)
+        elif lang == "js":
+            self.nested_js(text, phase, file, line, depth + 1)
+        else:
+            self.shell(text, phase, file, line, depth + 1)
+        return True
+
+    def _made_executable(self, *paths) -> bool:
+        if self.executable:
+            self.impure = True
+        known = {self._norm(e) for e in self.executable}
+        for p in paths:
+            n = self._norm(p or "")
+            if not n:
+                continue
+            if n in known:
+                return True
+            base = n.rsplit("/", 1)[-1]
+            if len(base) > 2 and any(e.rsplit("/", 1)[-1] == base for e in known):
+                return True
+        return False
+
+    def shipped_binary(self, prog: str, file: str) -> str | None:
+        """Why `prog`, the program a command line starts (argv[0]), is an executable the package ships, or None: a file
+        of the package whose first bytes are an ELF / Mach-O / PE header, or one the code made executable (chmod +x)
+        whose content is not text. Files the extraction left in the archive are known by their first bytes
+        (safe_extract.native_list). Only a path with a folder counts (`bin/x`, `./x`, `<package dir>/x`): a bare name
+        is looked up on PATH, not in the package. Native extension modules that are imported (.so / .pyd / .node)
+        never reach here: they are not started as a process."""
+        import safe_extract
+        t = (prog or "").strip().strip("'\"").replace("\\", "/")
+        if not t or t.startswith(("-", "~", "$")) or "://" in t:
+            return None
+        ph = next((p for p in (PH_PY, PH_JS) if p in t), None)
+        if ph is None and ("/" not in t or t.startswith("/") or re.match(r"^[A-Za-z]:/", t)):
+            return None
+        self.impure = True                                  # the answer depends on the package's other files
+        self._side()
+        heads = self._heads
+        if ph is not None:                                  # leading folders unknown: one shipped file must end so
+            tail = norm_rel(t.split(ph)[-1])
+            if not tail:
+                return None
+            names = [r for r, _p in self.bundled_tail(tail)] + [r for r in heads if r == tail or r.endswith("/" + tail)]
+            if len(set(names)) != 1:
+                return None
+            cands = names[:1]
+        else:
+            here = file.rsplit("/", 1)[0] if "/" in file else ""
+            cands = [norm_rel(f"{base}/{t}" if base else t) for base in (("", here) if here else ("",))]
+        for rel in cands:
+            status, path = self.bundled(rel)
+            kind = None
+            if path is not None:
+                try:
+                    with open(path, "rb") as fh:
+                        kind = safe_extract.head_kind(fh.read(safe_extract.HEAD_BYTES))
+                except OSError:
+                    continue
+            elif rel in heads:
+                kind = heads[rel]
+            elif status == "absent":
+                continue
+            if kind and kind != "data":
+                return f"{rel}: {kind} executable shipped in the package"
+            if (kind == "data" or status == "left") and self._made_executable(t, rel):
+                return f"{rel}: made executable, not a text script"
+            return None
+        return None
 
     # ---------------------------------------------------------------- code inside code
     def nested_python(self, code, phase, file, line, depth, env=None) -> None:
@@ -127,6 +272,20 @@ class Context:
     def shell(self, text, phase, file, line, depth=0) -> dict:
         from . import shell
         return shell.analyze(text, self, phase, file, line, depth)
+
+    def command_aliases(self, setup_rel: str) -> bool:
+        """setup.cfg next to setup.py has [aliases] (or is too large to read): a command pip runs may start any other
+        command, so no command class counts as one pip never runs."""
+        here = setup_rel.rsplit("/", 1)[0] + "/" if "/" in setup_rel else ""
+        st, path = self.bundled(here + "setup.cfg")
+        if st == "left":
+            return True
+        if path is None:
+            return False
+        try:
+            return re.search(r"^\s*\[\s*aliases\s*\]", path.read_text(errors="ignore"), re.I | re.M) is not None
+        except OSError:
+            return True
 
     # ---------------------------------------------------------------- files of the package that are not planned
     def _side(self) -> dict[str, Path]:
@@ -153,6 +312,12 @@ class Context:
                         parts = ln.strip().split("/")
                         if len(parts) > above:
                             self._left.add("/".join(parts[above:]))
+                    heads = safe_extract.native_list(Path(*root.parts[:i + 1]))
+                    for ln in (heads.read_text(errors="replace").splitlines() if heads.is_file() else ()):
+                        kind, _, name = ln.partition("\t")
+                        parts = name.strip().split("/")
+                        if len(parts) > above:
+                            self._heads.setdefault("/".join(parts[above:]), kind)
                 except OSError:
                     pass
                 break
@@ -197,16 +362,19 @@ class Context:
             self.emit("encoded_source", phase, rel, 1, f"source encoding declared as {codec}")
         return text
 
-    def run_script(self, target: str, prog: str, phase: str, file: str) -> None:
+    def run_script(self, target: str, prog: str, phase: str, file: str, line=0, depth: int = 0) -> None:
         """A command line that starts an interpreter on a file (`node src/main.js`, `python x.py`, `sh x.sh`), from an
         install script, a lifecycle command, JavaScript's child_process or Python's subprocess: when the file is the
         package's own and the command runs by itself (install, interpreter start, import), read it at that phase. A
-        relative path is taken from the package root (where install scripts run), then from the calling file's folder."""
-        if phase not in ("install", "interpreter_start", "import"):
-            return
+        relative path is taken from the package root (where install scripts run), then from the calling file's folder.
+        A file the code itself wrote a string to is read as that string, at any phase (run_written)."""
         lang = ("js" if prog in ("node", "nodejs", "bun", "deno") else "python" if prog.startswith("python")
                 else "shell" if prog in ("sh", "bash", "zsh", "dash") else None)
         t = (target or "").strip("'\"").replace("\\", "/")
+        if lang is not None and self.run_written(t, lang, phase, file, line, depth):
+            return
+        if phase not in ("install", "interpreter_start", "import"):
+            return
         if lang is None or not t or t.startswith(("-", "/", "~", "$")) or "://" in t:
             return
         here = file.rsplit("/", 1)[0] if "/" in file else ""
@@ -522,10 +690,48 @@ def _read(path: Path, limit: int) -> str | None:
         return None
 
 
+_gc_lock = threading.Lock()
+_gc_users = 0                     # analyses running (threads of one process scan packages side by side)
+
+
+class _GcFrozen:
+    """The syntax trees kept until python.finish (millions of objects for a large package) made every full run of
+    Python's cycle collector walk all of them again: a third of the analysis time of transformers. After each Python
+    file is parsed (also one an import reaches) the objects that exist are frozen (gc.freeze: out of the collector's
+    view, nothing is freed or changed) and given back to it (gc.unfreeze) when the last running analysis ends. Only
+    when memory is reclaimed changes: the youngest garbage is collected before each freeze, so what stays frozen until
+    the end is the little cyclic garbage that already got older (objects freed by reference counting go as before)."""
+
+    def __enter__(self):
+        global _gc_users
+        with _gc_lock:
+            _gc_users += 1
+        return self
+
+    def keep(self) -> None:
+        if gc.isenabled():
+            gc.collect(0)
+            gc.freeze()
+
+    def __exit__(self, *exc):
+        global _gc_users
+        with _gc_lock:
+            _gc_users -= 1
+            if _gc_users == 0:
+                gc.unfreeze()
+        return False
+
+
 def analyze_files(files: list[Path], features, deadline: float | None = None, stop=None) -> Context:
     """Run the front ends over the package files; returns the Context with the facts. Never raises."""
+    with _GcFrozen() as gcf:
+        return _analyze_files(files, features, deadline, stop, gcf)
+
+
+def _analyze_files(files: list[Path], features, deadline, stop, gcf: _GcFrozen) -> Context:
     from . import js, python
     ctx = Context(deadline)
+    ctx.gc_keep = gcf.keep
     lim = ctx.limits
     try:
         import rule_engine
@@ -547,8 +753,9 @@ def analyze_files(files: list[Path], features, deadline: float | None = None, st
         if stop is not None and stop.is_set():          # OSV already lists the release as malicious: stop quietly
             break
         over = n >= int(lim["max_files"])
-        if over or time.monotonic() > ctx.deadline:
-            why = f"only the first {lim['max_files']} files analyzed" if over else f"time limit ({lim['seconds']}s)"
+        if over or time.monotonic() > ctx.deadline or ctx.memory_over():
+            why = (f"only the first {lim['max_files']} files analyzed" if over else
+                   f"memory limit ({lim['max_memory_mb']} MB)" if ctx.memory_hit else f"time limit ({lim['seconds']}s)")
             rest = [(r, ph) for _p, r, _l, ph in planned[n:] if (r, ph) not in ctx.module_phases]
             ctx.not_analyzed.append(("*", f"{why}: {len(rest)} files not analyzed"))
             for r, ph in rest:              # left over: every one that runs by itself is a finding
@@ -581,6 +788,8 @@ def analyze_files(files: list[Path], features, deadline: float | None = None, st
         python.finish(ctx)
     except Exception as e:                                   # noqa: BLE001
         ctx.not_analyzed.append(("*", f"analysis failed: {type(e).__name__}"))
+    if cache:
+        facts_cache.flush()                                  # the files' facts, in one write
     return ctx
 
 
@@ -630,6 +839,70 @@ def analyze(files: list[Path], features, stop=None) -> None:
         features.evidence.append({"rule": finding, "file": file, "line": line or 1, "snippet": detail[:rs.snippet_max],
                                   "phase": phase, "action": action, "label": f["label"], "text": f["text"]})
     features.behavior_not_analyzed = ctx.not_analyzed[:20]
+    try:
+        _setup_hook(ctx, files, features, rs, rule_engine)
+    except Exception:                                        # noqa: BLE001 - the text rules' result stands
+        pass
+
+
+# process keywords of setup.py (signals.json dangerous_keywords) a build step explains
+PROCESS_KEYWORDS = ("subprocess.", "os.system(")
+
+
+def _setup_hook(ctx: Context, files: list[Path], features, rs, rule_engine) -> None:
+    """The setup.py hard rule (scoring.json install_hook_with_keywords) with what the analysis read:
+    - has_install_hook stays only when a setup() reached at install maps a command pip runs (behavior.json
+      pip_commands) or its cmdclass is not known; a test / docs / publish cmdclass is no install hook. A setup.py
+      that never reached setup() with a known cmdclass, or that patches a command class (`install.run = ...`,
+      setattr), keeps the text rule's answer.
+    - setup_keyword_total leaves out subprocess / os.system keywords at process calls that were build steps (a
+      compiler or build tool with the build's own arguments) or that run only under a command pip never runs -
+      only when nothing else at install was found: no fact at install or interpreter start, no network or hidden
+      shell in setup.py, every file read."""
+    pol = ctx.pol
+    setups = {rule_engine.package_relative(p).replace("\\", "/") for p in rule_engine.install_time_setups(rs, files)}
+    if not setups or pol.pip_commands is None:
+        return
+    seen = [keys for f, keys in ctx.setup_cmdclass if f in setups]
+    if getattr(features, "has_install_hook", False) and seen and all(k is not None for k in seen) \
+            and any(seen) and not any(set(k) & pol.pip_commands for k in seen) \
+            and not any(_patches_commands(ctx.by_rel.get(f), pol.pip_commands) for f in setups):
+        features.has_install_hook = False
+        features.evidence = [e for e in features.evidence if e["rule"] != "install_hook"]
+    lines = [x for x in getattr(features, "setup_keyword_lines", ()) if x[2] in PROCESS_KEYWORDS and x[0] in setups]
+    if not lines or getattr(features, "setup_network", False) or getattr(features, "setup_hidden_shell", False):
+        return
+    if any(ph in ("install", "interpreter_start") for (_f, ph, _file, _line) in ctx.facts) or \
+            any(f in setups or f == "*" for f, _why in ctx.not_analyzed):
+        return
+    explained = 0
+    for rel, line, _kw, n in lines:
+        at = [st for (f, a, b), st in ctx.proc_sites.items() if f == rel and a <= line <= b]
+        if any("other" in st for st in at):
+            continue
+        if at or any(f == rel and a <= line <= b for f, a, b in ctx.command_spans):
+            explained += n
+    features.setup_keyword_total = max(0, features.setup_keyword_total - explained)
+
+
+def _patches_commands(path: Path | None, pip: set) -> bool:
+    """setup.py assigns a command's method or class (`install.run = f`, `cmd.install = C`) or calls setattr."""
+    import ast
+    if path is None:
+        return True
+    try:
+        tree = ast.parse(path.read_text(errors="ignore"))
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return True
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                if isinstance(t, ast.Attribute) and (t.attr == "run" or t.attr in pip) and \
+                        not (isinstance(t.value, ast.Name) and t.value.id == "self"):
+                    return True
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "setattr":
+            return True
+    return False
 
 
 __all__ = ["analyze", "analyze_files", "plan", "Context", "LimitExceeded"]

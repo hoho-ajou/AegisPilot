@@ -65,7 +65,10 @@ NO_CONFIRM_NOTE = " Refused because this agent cannot ask a person. If needed, a
 
 def refusal_text(reason: str) -> str:
     """A confirm text sent as a refusal: drop "if you approve ..." (nobody can approve) and say why it was refused."""
-    return _APPROVE_CLAUSE.sub("", reason).rstrip() + NO_CONFIRM_NOTE
+    text = _APPROVE_CLAUSE.sub("", reason).rstrip()
+    if text and text[-1] not in ".!?":         # "... Details: /aegis" ends without one: the note is its own sentence
+        text += "."
+    return text + NO_CONFIRM_NOTE
 
 
 def set_adapter(adapter) -> None:
