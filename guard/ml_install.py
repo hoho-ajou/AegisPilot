@@ -201,7 +201,7 @@ def auto_install(folder: Path, now: float | None = None, group: str = "pypi") ->
             except OSError:
                 stale = False
             if not stale:
-                return "another check is downloading the model files"
+                return f"another check is downloading the {'compiled module' if group == 'native' else 'model files'}"
             lock.unlink(missing_ok=True)
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)

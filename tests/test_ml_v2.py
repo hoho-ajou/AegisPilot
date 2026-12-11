@@ -401,9 +401,10 @@ class BridgeAndDisplay(unittest.TestCase):
 
     def test_no_third_party_imports(self):
         """The runtime modules import the standard library only (and, when it is there, the guard's own compiled
-        module beside them: code_features.native, which falls back to Python without it)."""
+        module, through the guard's loader native_load (standard library only): code_features.native, which falls back
+        to Python without it)."""
         allowed = set(sys.stdlib_module_names) | {"forest", "features", "code_features", "scan", "npm_features", "workers",
-                                                   "js_code_features", "aegis_native"}
+                                                   "js_code_features", "aegis_native", "native_load"}
         import ast
         for name in ("forest.py", "features.py", "code_features.py", "scan.py"):
             tree_ = ast.parse((ML / name).read_text())
