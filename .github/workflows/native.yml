@@ -4,14 +4,16 @@ name: native
 # A release does not carry it: guard/native.json lists one build per system with its SHA-256 and the guard downloads it
 # from the GitHub release native-<version>. Pushing the tag native-<version> (the version in guard/native.json) builds
 # every system, runs the tests on each build, and attaches the files and native-entries.json (the "files" block for
-# guard/native.json) to that release. docs/release.md has the order.
+# guard/native.json) to that release. docs/release.md has the order. A push of a release branch, or a pull request, runs the same builds and
+# keeps them as workflow artifacts (gh run download), without a release.
 #
 # Every build uses Python 3.12: native/gen_tables.py takes its Unicode tables from the Python that builds the module.
 # Linux builds run in the manylinux2014 image (glibc 2.17), so they load on older Linux systems too.
 on:
   push:
-    branches: ["work/rust-*"]
+    branches: ["work/rust-*", "release/*"]   # a release branch: builds and tests every system (artifacts only)
     tags: ["native-*"]
+  pull_request:                              # every system built and tested for a pull request too (artifacts only)
   workflow_dispatch:
 
 permissions:
