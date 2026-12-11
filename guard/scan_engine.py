@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import safe_extract
+import vdiff_handoff
 
 from sources import pypi  # noqa: E402  (PyPI's project JSON and release files: sources/pypi.py)
 MAX_DOWNLOAD_BYTES = pypi.MAX_DOWNLOAD_BYTES          # also the local-file ceiling (scan_local_file)
@@ -128,6 +129,7 @@ class ScanFeatures:
     pth_chain: bool = False            # ...and it is a decode->exec or download->execute chain
     artifact: str | None = None        # file name that was analyzed
     artifact_kind: str | None = None   # "wheel" | "sdist"
+    ml_not_applied: str | None = None  # an install source the ML model does not read (git, URL, local): rules only
     install_time_files: list = field(default_factory=list)   # npm: files the install scripts run (sources/npm.install_time_files)
     skipped_members: list = field(default_factory=list)   # [(name, reason)] members with unsafe names the extractor skipped
     dependencies: list = field(default_factory=list)   # direct deps that apply to a plain install [{name, spec, extras}]
@@ -285,16 +287,32 @@ def _ml_predict(name, version, handoff=None, stop=None):
         return {"ok": False, "error": f"ml_bridge error: {type(e).__name__}: {e}"}
 
 
-def _ml_predict_npm(name, version, pkg_dir, stop=None):
+def _ml_bridge():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ml_bridge", Path(__file__).with_name("ml_bridge.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _npm_doc_for_ml(name):
+    """The registry's full document for the npm model, fetched while the package downloads (sources/npm.full_document,
+    shared with the publish times); None: not wanted or not read (the model then fetches it itself). Never raises."""
+    try:
+        if not Path(__file__).with_name("ml_bridge.py").exists() or not _ml_bridge().npm_wanted():
+            return None
+        from sources import npm
+        return npm.full_document(name)
+    except Exception:
+        return None
+
+
+def _ml_predict_npm(name, version, pkg_dir, stop=None, packument=None):
     """The npm model on an unpacked npm package (ml_bridge.ml_predict_npm). Never raises."""
     if not Path(__file__).with_name("ml_bridge.py").exists():
         return {"ok": False, "error": "no ML model installed"}
     try:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("ml_bridge", Path(__file__).with_name("ml_bridge.py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod.ml_predict_npm(name, version, pkg_dir, stop=stop)
+        return _ml_bridge().ml_predict_npm(name, version, pkg_dir, stop=stop, packument=packument)
     except Exception as e:
         return {"ok": False, "error": f"ml_bridge error: {type(e).__name__}: {e}"}
 
@@ -413,6 +431,13 @@ def pypi_settled_version(meta: dict, resolved: str | None, hours: float, now: da
 def scan_package(name: str, version: str | None = None) -> Verdict:
     """Collection (one PyPI JSON), then the independent lookups run concurrently: the installed file's download and
     static analysis, OSV, the dependency list and (when enabled) the ML model. Verdict logic stays in compute_verdict."""
+    try:
+        return _scan_package(name, version)
+    finally:
+        vdiff_handoff.done(name, version)                  # not read here (cache, stop, error): version_diff downloads it
+
+
+def _scan_package(name: str, version: str | None = None) -> Verdict:
     from concurrent.futures import ThreadPoolExecutor
     import collect
 
@@ -440,10 +465,17 @@ def scan_package(name: str, version: str | None = None) -> Verdict:
 
     ml_artifact_policy = os.environ.get("AEGIS_ML_ARTIFACT", "model")   # "installed": hand the ML model the file we analyze; "model": it picks its own (sdist first)
     rel_box: dict = {}
+    # the model reads code (a release file of 20 MB or less): the analysis computes its per-file numbers (ml_files)
+    ml_code_wanted = os.environ.get("AEGIS_ML") != "0" and \
+        _ml_file((meta.get("releases") or {}).get(resolved) or []) is not None
+    if ml_code_wanted:
+        features.ml_code_wanted = True                      # not a dataclass field: never written to a record
 
     def fetch(dest: Path, art: dict) -> list:
         _, files = pypi.fetch(name, version, dest, art, meta)
         features.artifact, features.artifact_kind = art.get("artifact"), art.get("artifact_kind")
+        vdiff_handoff.offer(name, version, files)          # the hook's version_diff reads this copy (when it waits)
+        art["handoff"] = (name, version)
         # an sdist's dependencies may live only in setup.py (its PKG-INFO then has no Requires-Dist)
         try:
             for setup in rule_engine.install_time_setups(RULESET, files):
@@ -472,7 +504,31 @@ def scan_package(name: str, version: str | None = None) -> Verdict:
             art["fetched"].wait(60)
             if art.get("archive_path"):
                 handoff["artifact"] = {"path": art["archive_path"], "filename": art.get("artifact"), "kind": art.get("artifact_kind")}
-        return _ml_predict(name, resolved or version, handoff, stop=stop)
+        own = None
+        if ml_code_wanted:
+            # the model's numbers of the Python files the analysis reads come from the analysis (ml_files); the
+            # model's own release file is downloaded here meanwhile, and the model computes only the files the
+            # analysis did not read
+            import ml_files
+            f = ml_files.ml_file(rel_box["rel"].get("urls") or [])
+            if handoff["artifact"] is None and f is not None:
+                try:
+                    own = tempfile.TemporaryDirectory()
+                    p = ml_files.download(f, Path(own.name), stop)
+                    handoff["artifact"] = {"path": str(p), "filename": f.get("filename"), "kind": f.get("packagetype")}
+                except Exception:                     # noqa: BLE001 - the model downloads it itself
+                    pass
+            while not art["analyzed"].wait(0.2):
+                if stop.is_set():
+                    return None
+            known = features.__dict__.get("ml_file_features")
+            if known:
+                handoff["ml_file_features"] = known
+        try:
+            return _ml_predict(name, resolved or version, handoff, stop=stop)
+        finally:
+            if own is not None:
+                own.cleanup()
 
     def finish(vulns, ml_result) -> Verdict:
         return _finish(name, meta, features, vulns, ml_result)
@@ -705,7 +761,8 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
     """
     import threading
     from concurrent.futures import ThreadPoolExecutor
-    art: dict = {"fetched": threading.Event(), "release_done": threading.Event(), "archive_ready": None}
+    art: dict = {"fetched": threading.Event(), "release_done": threading.Event(), "analyzed": threading.Event(),
+                 "archive_ready": None}
     art["archive_ready"] = art["fetched"]            # sources/pypi.fetch sets it as soon as the archive is on disk
     if _command_stops(features.name, version):       # another package of this command is already a BLOCK
         return _command_stopped(features)
@@ -734,12 +791,15 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
 
     def artifact_task():
         try:
-            files = fetch(Path(tmp.name), art)
-            art["files"] = files
-            features.skipped_members = list(art.get("skipped", []))
+            try:
+                files = fetch(Path(tmp.name), art)
+                art["files"] = files
+                features.skipped_members = list(art.get("skipped", []))
+            finally:
+                art["fetched"].set()                 # never leave the ML stage waiting
+            static_analysis(files, features, stop)
         finally:
-            art["fetched"].set()                     # never leave the ML stage waiting
-        static_analysis(files, features, stop)
+            art["analyzed"].set()                    # the ML stage may wait for the analysis' per-file numbers
 
     def release_task():
         try:
@@ -782,14 +842,21 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
         if _command_stops(features.name, version) and verdict.verdict != "BLOCK":
             return _command_stopped(features)      # stopped part way: what was read is no verdict
         _block_command(verdict)
+        collected = features.__dict__.pop("capability_collector", None)
         if verdict.verdict != "ALLOW" and art.get("files"):
             try:                                   # what the code can do, for the attack paths (never part of the verdict)
                 import package_caps
-                features.package_capabilities = package_caps.extract(art["files"], install_files=features.install_time_files)
+                features.package_capabilities = package_caps.extract(art["files"], install_files=features.install_time_files,
+                                                                     collected=collected)
             except Exception as e:
                 features.package_capabilities = {"items": [], "counts": {}, "files": 0, "limits": [f"analysis failed: {type(e).__name__}"]}
         return verdict
     finally:
+        features.__dict__.pop("capability_collector", None)    # left on an early return: never part of the result
+        features.__dict__.pop("ml_file_features", None)
+        features.__dict__.pop("ml_code_wanted", None)
+        if art.get("handoff"):
+            vdiff_handoff.join(*art["handoff"])          # version_diff's reading of the files is over
         tmp.cleanup()
 
 
@@ -829,6 +896,19 @@ def local_name_version(path: Path) -> tuple[str, str | None]:
     return (m.group(1), m.group(2)) if m else (stem, None)
 
 
+ML_NOT_APPLIED = {"git": "a git repository", "url": "a URL", "local": "a local file or folder"}
+
+
+def _rules_only(verdict: Verdict, how: str) -> Verdict:
+    """An install source the ML model does not cover (its models read registry releases): the decision says so (ML
+    owner, 2026-12-05, question 6 - shown, not handled, for 1.0)."""
+    verdict.features.ml_not_applied = how
+    note = f"[ML] not applied to an install from {ML_NOT_APPLIED[how]}: decided by the rules only"
+    if note not in verdict.reasons:
+        verdict.reasons.append(note)
+    return verdict
+
+
 def scan_local_file(path: str | Path) -> Verdict:
     """A wheel or sdist already on disk (`pip install ./x.whl`), scanned like a PyPI release but without PyPI: the file
     is unpacked (never run) and only the code rules apply. Name-based checks (typosquat, new package, OSV, reputation,
@@ -858,7 +938,7 @@ def scan_local_file(path: str | Path) -> Verdict:
         except Exception as e:
             features.fetch_error = str(e)
             return Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"fetch/analysis failed: {e}"], features)
-        return scan_files(files, features)
+        return _rules_only(scan_files(files, features), "local")
 
 
 LOCAL_DIR_SKIP = {".git", ".hg", ".svn", "node_modules", ".venv", "venv", "env", ".env", "__pycache__", ".tox", ".nox",
@@ -896,7 +976,7 @@ def scan_local_dir(path: str | Path) -> Verdict:
         except Exception as e:
             features.fetch_error = str(e)
             return Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"fetch/analysis failed: {e}"], features)
-        return scan_files(files, features)
+        return _rules_only(scan_files(files, features), "local")
 
 
 def scan_files(files: list[Path], features: ScanFeatures) -> Verdict:
@@ -906,10 +986,12 @@ def scan_files(files: list[Path], features: ScanFeatures) -> Verdict:
     static_analysis(files, features)
     features.fetch_ok = True
     verdict = compute_verdict(features)
+    collected = features.__dict__.pop("capability_collector", None)
     if verdict.verdict != "ALLOW":
         try:
             import package_caps
-            features.package_capabilities = package_caps.extract(files, install_files=features.install_time_files)
+            features.package_capabilities = package_caps.extract(files, install_files=features.install_time_files,
+                                                                 collected=collected)
         except Exception as e:
             features.package_capabilities = {"items": [], "counts": {}, "files": 0, "limits": [f"analysis failed: {type(e).__name__}"]}
     return verdict
@@ -960,10 +1042,13 @@ def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
         features.dependencies = [{"name": n, "spec": str(v), "extras": []} for n, v in sorted(deps.items())]
 
     def ml(art: dict, stop):
+        doc = _npm_doc_for_ml(name)               # beside the download: the model needs it once the files are there
         art["fetched"].wait(120)
         if stop.is_set() or not art.get("root"):
             return None                           # OSV already decided, or nothing unpacked: no model run
-        return _ml_predict_npm(name, version, art["root"], stop=stop)
+        if doc is None:
+            return _ml_predict_npm(name, version, art["root"], stop=stop)
+        return _ml_predict_npm(name, version, art["root"], stop=stop, packument=doc)
 
     def finish(vulns, ml_result) -> Verdict:
         features.osv_vulns = vulns
@@ -977,6 +1062,7 @@ def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
         return hit
     verdict = _scan_release(features, "npm", version, fetch, release, ml, finish)
     _pick_alternative(features, verdict, "npm", meta, lambda: _npm_times(npm, name))
+    npm.drop_full_document(name)                      # its publish times stay (_TIMES)
     return _to_cache(ck, verdict)
 
 
@@ -1022,7 +1108,8 @@ def scan_direct(src: dict) -> Verdict:
                 return Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"fetch/analysis failed: {e}"], features)
             verdict = scan_local_file(path)
             verdict.features.artifact = direct.shown(src)
-            return verdict
+            verdict.reasons = [r for r in verdict.reasons if not r.startswith("[ML] not applied")]
+            return _rules_only(verdict, "url")
     features = ScanFeatures(name=src.get("name") or src["url"], version=src.get("ref"), ecosystem=eco)
     features.artifact, features.artifact_kind = direct.shown(src), src["kind"]
     with tempfile.TemporaryDirectory() as tmp:
@@ -1046,7 +1133,7 @@ def scan_direct(src: dict) -> Verdict:
         except Exception as e:
             features.fetch_error = str(e)
             return Verdict("NEEDS_HUMAN_REVIEW", 0.5, [f"fetch/analysis failed: {e}"], features)
-        return scan_files(files, features)
+        return _rules_only(scan_files(files, features), "git" if src["kind"] == "git" else "url")
 
 
 def scan_npm_scripts(name: str, texts: dict) -> Verdict:

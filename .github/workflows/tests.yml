@@ -22,5 +22,7 @@ jobs:
       - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b  # v5.3.0
         with:
           python-version: ${{ matrix.python }}
+      - name: Build the compiled part of the guard (native/, required; cargo is on the runner)
+        run: python3 scripts/build_native.py
       - name: Run the tests (some need network access to PyPI, npm and OSV)
         run: python3 scripts/run_tests.py

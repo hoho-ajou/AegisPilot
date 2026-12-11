@@ -216,6 +216,22 @@ class Forest:
             s += p1[n]
         return s / len(self.trees)
 
+    def shap_approx(self, x):
+        """Approximate contributions (Saabas; shap.TreeExplainer(...).shap_values(approximate=True)): along the path x
+        takes in each tree, the change of the malicious fraction at a split goes to the split's feature. One walk per
+        tree instead of exact TreeSHAP's many (about 6 s -> well under 0.1 s for an npm alert); base + sum(phi) ==
+        predict(x) as for the exact values. The ML owner's choice for the reasons of a decision (2026-12-05); the
+        exact values stay for the detailed report (shap)."""
+        phi = [0.0] * len(self.features)
+        for left, right, feat, thr, p1, _ in self.trees:
+            n = 0
+            while left[n] != -1:
+                c = left[n] if x[feat[n]] <= thr[n] else right[n]
+                phi[feat[n]] += p1[c] - p1[n]
+                n = c
+        k = len(self.trees)
+        return self.base, [p / k for p in phi]
+
     def shap(self, x):
         """Exact TreeSHAP (Lundberg et al. 2018, Algorithm 2), averaged over the trees.
         base + sum(phi) == predict(x) up to float rounding."""

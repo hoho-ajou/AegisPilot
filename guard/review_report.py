@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,7 +44,46 @@ def clean(text: object, limit: int = 120) -> str:
 # fixed explanation per rule. `risk` is phrased as a possibility on purpose: a
 # static finding shows what the code *could* do, not what it does.
 # ---------------------------------------------------------------------------
-RULES: dict[str, dict[str, str]] = {
+class _Rules(dict):
+    """The explanations, completed on first read with the behavior facts and the rule files' own wording
+    (_load_extras): loading the rule files takes most of a hook's start, and a command that is no install never reads
+    an explanation."""
+    __slots__ = ()
+
+    def __getitem__(self, k):
+        _load_extras()
+        return dict.__getitem__(self, k)
+
+    def get(self, k, default=None):
+        _load_extras()
+        return dict.get(self, k, default)
+
+    def __contains__(self, k):
+        _load_extras()
+        return dict.__contains__(self, k)
+
+    def __iter__(self):
+        _load_extras()
+        return dict.__iter__(self)
+
+    def __len__(self):
+        _load_extras()
+        return dict.__len__(self)
+
+    def keys(self):
+        _load_extras()
+        return dict.keys(self)
+
+    def items(self):
+        _load_extras()
+        return dict.items(self)
+
+    def values(self):
+        _load_extras()
+        return dict.values(self)
+
+
+RULES: dict[str, dict[str, str]] = _Rules({
     "decode_then_exec": {
         "label": "decode then exec",
         "path": "package code is imported/run → a decoded string is run with eval/exec",
@@ -205,7 +245,7 @@ RULES: dict[str, dict[str, str]] = {
         "reason": "flagged for review without a single code finding; see the other reasons",
         "benign": "an honest package that the ML model or a limit flagged",
     },
-}
+})
 
 # which finding leads, strongest first. A BLOCK-class chain outranks everything;
 # install_hook outranks plain keywords because it executes at install time.
@@ -219,7 +259,8 @@ def _rule_file_reports() -> list[tuple[str, dict]]:
     benign, lead). The rules above keep the wording written here; a broken rule file is reported by the scan itself."""
     try:
         import rule_engine
-        return [(r["id"], r["report"]) for r in rule_engine.current().rules if r.get("report") and r["id"] not in RULES]
+        return [(r["id"], r["report"]) for r in rule_engine.current().rules
+                if r.get("report") and not dict.__contains__(RULES, r["id"])]
     except Exception:
         return []
 
@@ -237,16 +278,46 @@ def _behavior_reports() -> dict[str, dict]:
                   "reason": f["text"], "benign": f.get("benign", "")} for fid, f in findings.items()}
 
 
-BEHAVIOR_RULES = _behavior_reports()
-RULES.update({k: v for k, v in BEHAVIOR_RULES.items() if k not in RULES})
 BEHAVIOR_WHEN = {"install": "at install", "interpreter_start": "at Python start", "import": "at import", "call": "on function call",
                  "command": "when run"}
-FILE_RULES = _rule_file_reports()
-for _rid, _rep in FILE_RULES:
-    RULES[_rid] = {k: str(_rep.get(k, "")) for k in ("label", "path", "risk", "reason", "benign")}
-LEAD_FILE_RULES = [rid for rid, r in FILE_RULES if r.get("lead")]        # shown right after the BLOCK code chains
-_PRIORITY[3:3] = LEAD_FILE_RULES
-_PRIORITY[_PRIORITY.index("osv"):_PRIORITY.index("osv")] = [rid for rid, r in FILE_RULES if not r.get("lead")]
+_EXTRAS = ("BEHAVIOR_RULES", "FILE_RULES", "LEAD_FILE_RULES")
+BEHAVIOR_RULES: dict[str, dict]                 # declared only: set by _load_extras (module __getattr__ until then)
+FILE_RULES: list[tuple[str, dict]]
+LEAD_FILE_RULES: list[str]
+_extras_lock = threading.RLock()
+_extras_done = False
+
+
+def _load_extras() -> None:
+    """RULES, _PRIORITY and BEHAVIOR_RULES / FILE_RULES / LEAD_FILE_RULES completed from the rule files, once (the
+    first explanation read; scans run in threads, so under a lock)."""
+    global _extras_done, BEHAVIOR_RULES, FILE_RULES, LEAD_FILE_RULES
+    if _extras_done:
+        return
+    with _extras_lock:
+        if _extras_done:
+            return
+        beh = _behavior_reports()
+        for k, v in beh.items():
+            dict.setdefault(RULES, k, v)
+        files = _rule_file_reports()
+        for rid, rep in files:
+            dict.__setitem__(RULES, rid, {k: str(rep.get(k, "")) for k in ("label", "path", "risk", "reason", "benign")})
+        lead = [rid for rid, r in files if r.get("lead")]        # shown right after the BLOCK code chains
+        _PRIORITY[3:3] = lead
+        _PRIORITY[_PRIORITY.index("osv"):_PRIORITY.index("osv")] = [rid for rid, r in files if not r.get("lead")]
+        BEHAVIOR_RULES, FILE_RULES, LEAD_FILE_RULES = beh, files, lead
+        _extras_done = True
+
+
+def __getattr__(name: str):
+    """review_report.BEHAVIOR_RULES / FILE_RULES / LEAD_FILE_RULES (loaded on that first read) and TRIED from outside."""
+    if name in _EXTRAS:
+        _load_extras()
+        return globals()[name]
+    if name == "TRIED":
+        return _tried()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _worst_vuln(vulns: list) -> dict | None:
@@ -262,6 +333,7 @@ def _worst_vuln(vulns: list) -> dict | None:
 
 def _findings(result) -> list[dict]:
     """Ordered findings for a Verdict: [{rule, location, snippet, headline, extra}]."""
+    _load_extras()
     f = result.features
     by_rule: dict[str, list] = {}
     for e in f.evidence:
@@ -537,7 +609,12 @@ FAILURE_LABELS = {
     "other": "unknown cause",
 }
 RETRYABLE_FAILURES = {"network", "registry"}     # retried inside the guard (net.py) before they are reported
-TRIED = f"tried {__import__('net').ATTEMPTS} times"
+
+
+def _tried() -> str:
+    """"tried 3 times" (net.ATTEMPTS; net, with urllib and ssl, is loaded only when a failure is explained)."""
+    import net
+    return f"tried {net.ATTEMPTS} times"
 REGISTRY_NAMES = {"pypi": "PyPI", "npm": "npm"}
 
 
@@ -589,6 +666,8 @@ def _coverage_notes(f) -> dict:
 def _ml_fields(features) -> dict:
     """ML result for the report: the score only when the ML model really ran, otherwise WHY there is none (never an invented number)."""
     ml = getattr(features, "ml", None)
+    if ml is None and getattr(features, "ml_not_applied", None):
+        return {"ml_status": "not_applied", "ml_note": clean(features.ml_not_applied, 20)}
     if ml is None:
         return {"ml_status": "not_run"}
     if ml.get("ok"):
@@ -839,7 +918,7 @@ def rule_description(name: str, rec: dict | None = None, when: bool = True) -> s
         return f"{label} {_WHEN_WORDS.get(phase, '')}".strip() if when else label
     if name.startswith("scan_failed."):
         kind = name.split(".", 1)[1]
-        extra = f" ({TRIED})" if kind in RETRYABLE_FAILURES else ""
+        extra = f" ({_tried()})" if kind in RETRYABLE_FAILURES else ""
         label = failure_label(kind, rec.get("ecosystem")) if kind in FAILURE_LABELS else kind.replace("_", " ")
         return f"could not scan: {label}{extra}"
     if name.startswith("unscanned."):
@@ -853,7 +932,7 @@ def rule_description(name: str, rec: dict | None = None, when: bool = True) -> s
     if name == "known_malicious":
         return "OSV records this release as malicious code"
     if name == "osv_unavailable":
-        return f"the vulnerability DB (OSV) could not be reached ({TRIED}): known vulnerabilities and malicious versions not checked"
+        return f"the vulnerability DB (OSV) could not be reached ({_tried()}): known vulnerabilities and malicious versions not checked"
     if name == "policy_deny":
         return "on the deny list of the organization or project"
     if name == "ml_score":

@@ -101,7 +101,8 @@ def ml_predict(name: str, version: str | None = None, handoff: dict | None = Non
     try:
         if handoff:
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as fh:
-                json.dump({"schema": "aegis.handoff/1", "package": name, "version": version, **handoff}, fh)
+                # one json.dumps (C encoder), not json.dump: that streams through the pure-Python encoder
+                fh.write(json.dumps({"schema": "aegis.handoff/1", "package": name, "version": version, **handoff}))
                 tmp_handoff = fh.name
             cmd += ["--handoff", tmp_handoff]
         return _run(cmd, stop)
@@ -113,9 +114,19 @@ def ml_predict(name: str, version: str | None = None, handoff: dict | None = Non
                 pass
 
 
-def ml_predict_npm(name: str, version: str | None, pkg_dir, stop=None) -> dict:
+NPM_DOC_MAX = 16 * 1024 * 1024      # ml/scan.py's limit for the registry document: a larger one is left to it
+
+
+def npm_wanted() -> bool:
+    """The npm model may run (so the scan fetches the registry document for it beside the download)."""
+    return os.environ.get("AEGIS_ML") != "0" and __import__("ml_install").has_group("npm")
+
+
+def ml_predict_npm(name: str, version: str | None, pkg_dir, stop=None, packument: bytes | None = None) -> dict:
     """Score one npm package version, unpacked by the guard in `pkg_dir` (never run). Always returns a dict; ok=False
-    means no ML verdict (no npm model released or installed, AEGIS_ML=0, failure)."""
+    means no ML verdict (no npm model released or installed, AEGIS_ML=0, failure). packument: the registry's full
+    document the scan already fetched (sources/npm.full_document), handed over as a file (--packument) so the model
+    does not download it again; without it (not fetched, too large) ml/scan.py fetches it itself, as before."""
     flag = os.environ.get("AEGIS_ML")
     if flag == "0":
         return {"ok": False, "disabled": True, "error": "ML is off (AEGIS_ML=0)"}
@@ -133,7 +144,20 @@ def ml_predict_npm(name: str, version: str | None, pkg_dir, stop=None) -> dict:
         return {"ok": False, "error": f"npm ML model files not used: {problem} (run guard_cli.py ml-install)"}
     cmd = [sys.executable or "python3", "-I", str(ML_CODE / "scan.py"), name] + ([version] if version else []) + \
           ["--ecosystem", "npm", "--dir", str(pkg_dir), "--json", "--models", str(models_dir())]
-    return _run(cmd, stop)
+    tmp_doc = None
+    try:
+        if packument is not None and len(packument) <= NPM_DOC_MAX:
+            with tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False) as fh:
+                fh.write(packument)
+                tmp_doc = fh.name
+            cmd += ["--packument", tmp_doc]
+        return _run(cmd, stop)
+    finally:
+        if tmp_doc:
+            try:
+                os.unlink(tmp_doc)
+            except OSError:
+                pass
 
 
 STOP_POLL_SECONDS = 0.1
@@ -213,6 +237,7 @@ def _result(r: dict) -> dict:
         "reasons": reasons.get("code_behavior", []) + reasons.get("package_profile", []),
         "notes": r.get("notes", []),
         "all_contributions": r.get("all_contributions", []),
+        "contributions": r.get("contributions", "exact"),   # how the reasons were computed (ml/scan.py judge)
         "elapsed_sec": r.get("elapsed_sec"),
     }
 

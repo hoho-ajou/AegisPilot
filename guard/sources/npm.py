@@ -16,6 +16,7 @@ from __future__ import annotations
 import net
 import json
 import re
+import threading
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -71,17 +72,40 @@ def release_age_hours(name: str, version: str, meta: dict, now=None) -> float | 
 _TIMES: dict = {}                                       # name -> the full document's `time` map, fetched once per process
 
 
+_DOCS: dict = {}                                        # name -> the full document's bytes (None: too large), until dropped
+_DOC_LOCKS: dict = {}
+_DOC_LOCK = threading.Lock()
+
+
+def full_document(name: str, timeout: float = TIMEOUT) -> bytes | None:
+    """The registry's full document of `name` as bytes, None when it is over FULL_DOC_MAX_BYTES; raises when it cannot be
+    read. Fetched once per name for both readers of this process - the publish times here and the npm model, which is
+    handed this copy (ml_bridge) - until drop_full_document(name)."""
+    with _DOC_LOCK:
+        lock = _DOC_LOCKS.setdefault(name, threading.Lock())
+    with lock:                                          # a second reader waits for the first download
+        if name in _DOCS:
+            return _DOCS[name]
+        url = f"{REGISTRY}/{urllib.parse.quote(name, safe='@')}"
+        with net.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=timeout) as resp:
+            body = resp.read(FULL_DOC_MAX_BYTES + 1)
+        _DOCS[name] = None if len(body) > FULL_DOC_MAX_BYTES else body
+        return _DOCS[name]
+
+
+def drop_full_document(name: str) -> None:
+    """The document is not needed any more (its `time` map stays in _TIMES once read)."""
+    _DOCS.pop(name, None)
+
+
 def _publish_times(name: str, max_bytes: int = FULL_DOC_MAX_BYTES) -> dict | None:
     """The full document's `time` map (version -> publish time), None if it is over `max_bytes`. Fetched once per name."""
     if name in _TIMES and (_TIMES[name] is not None or max_bytes <= FULL_DOC_MAX_BYTES):
         return _TIMES[name]
-    url = f"{REGISTRY}/{urllib.parse.quote(name, safe='@')}"
-    with net.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=TIMEOUT) as resp:
-        body = resp.read(max_bytes + 1)
-    times = None if len(body) > max_bytes else (json.loads(body).get("time") or {})
+    body = full_document(name)
+    times = None if body is None or len(body) > max_bytes else (json.loads(body).get("time") or {})
     if times is not None or max_bytes >= FULL_DOC_MAX_BYTES:
         _TIMES[name] = times
-    del body
     return times
 
 

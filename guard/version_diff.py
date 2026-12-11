@@ -26,6 +26,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -92,12 +93,28 @@ def import_time_calls(src: str) -> set[str] | None:
     One pass over everything outside function bodies (imports there set the aliases; calls there run at import)."""
     if not _QUICK.search(src):
         return set()                                       # no dangerous name at all: skip the parse (big projects)
-    try:
-        tree = ast.parse(src)
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return None
+    walked = _native_walk(src)
+    if walked is None:
+        try:
+            walked = _walk(ast.parse(src))
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return None
+    aliases, calls = walked
     alias = dict(RULES.vd_builtin_names)
-    calls = []
+    alias.update(aliases)                                  # in the walk's order: the last one set wins
+    found: set[str] = set()
+    for d, constant in calls:
+        root, _, rest = d.partition(".")
+        full = alias.get(root, root) + ("." + rest if rest else "")
+        if full.startswith(_DANGER_PREFIX) and not (full.startswith(RULES.vd_constant_ok) and constant):
+            found.add(full)                                # exec("from x import *") of a fixed string is not a payload
+    return found
+
+
+def _walk(tree) -> tuple[list, list]:
+    """One pass over everything outside function bodies and lambdas: ([(alias, module path)] in the order the walk
+    sets them, [(dotted callee, first argument a constant string)])."""
+    aliases, calls = [], []
     stack = [tree]
     while stack:
         node = stack.pop()
@@ -105,24 +122,37 @@ def import_time_calls(src: str) -> set[str] | None:
             continue                                       # runs only when called
         if isinstance(node, ast.Import):
             for a in node.names:
-                alias[(a.asname or a.name).split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+                aliases.append(((a.asname or a.name).split(".")[0], a.name if a.asname else a.name.split(".")[0]))
         elif isinstance(node, ast.ImportFrom) and node.module:
             for a in node.names:
-                alias[a.asname or a.name] = f"{node.module}.{a.name}"
+                aliases.append((a.asname or a.name, f"{node.module}.{a.name}"))
         elif isinstance(node, ast.Call):
-            calls.append(node)
+            d = _dotted(node.func)
+            if d:
+                first = node.args[0] if node.args else None
+                calls.append((d, isinstance(first, ast.Constant) and isinstance(first.value, str)))
         stack.extend(ast.iter_child_nodes(node))
-    found: set[str] = set()
-    for node in calls:
-        d = _dotted(node.func)
-        if not d:
-            continue
-        root, _, rest = d.partition(".")
-        full = alias.get(root, root) + ("." + rest if rest else "")
-        constant = node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
-        if full.startswith(_DANGER_PREFIX) and not (full.startswith(RULES.vd_constant_ok) and constant):
-            found.add(full)                                # exec("from x import *") of a fixed string is not a payload
-    return found
+    return aliases, calls
+
+
+_NATIVE = None          # aegis_native.vd_import_time (the same walk on the Rust tree); False: not there, Python walks
+
+
+def _native_walk(src: str):
+    """_walk's result from the compiled module; None when it declines (native/src/vdiff.rs) or is missing."""
+    global _NATIVE
+    if _NATIVE is None:
+        try:
+            from native_rx import NATIVE
+            _NATIVE = NATIVE.vd_import_time
+        except Exception:                                  # noqa: BLE001 - Python walks it
+            _NATIVE = False
+    if _NATIVE is False:
+        return None
+    try:
+        return _NATIVE(src, sys.version_info[1])
+    except Exception:                                      # noqa: BLE001
+        return None
 
 
 def _binary(lines: list[str]) -> bool:
@@ -292,7 +322,7 @@ def features(new: dict, prev: dict, days_between: float | None = None) -> dict:
 
 
 def check(name: str, version: str | None, meta: dict | None = None, fetch=fetch_code, now: datetime | None = None,
-          features_out: dict | None = None) -> dict | None:
+          features_out: dict | None = None, new_code=None) -> dict | None:
     """{"previous", "signals", "since", "safe_version"} when this release adds a narrow signal, else None.
     None (no opinion) as well when there is no earlier release or anything cannot be read.
 
@@ -301,7 +331,9 @@ def check(name: str, version: str | None, meta: dict | None = None, fetch=fetch_
     Downloads: 2 (this release and the previous one, in parallel). When nothing is new but the previous release came out
     within RECENT_DAYS, 1 more: the newest release from before that window. Whatever this release has that one did not
     appeared inside the window - possibly one attack over several releases (litellm 1.82.7 -> 1.82.8) - and a binary
-    search inside the window finds the first release that had it."""
+    search inside the window finds the first release that had it.
+    new_code: a callable that gives this release's code as the scan read it (vdiff_handoff: the same file, already
+    downloaded and unpacked), or None, which means: download it here."""
     from concurrent.futures import ThreadPoolExecutor
     from sources import pypi
     meta = meta or pypi.metadata(name)
@@ -313,8 +345,11 @@ def check(name: str, version: str | None, meta: dict | None = None, fetch=fetch_
         return None                                        # first release: the new-package rule covers it
     prev_v, prev_t = hist[-1]
     with ThreadPoolExecutor(2) as pool:
-        new_f, prev_f = pool.submit(fetch, name, version, meta), pool.submit(fetch, name, prev_v, meta)
-        new, prev = new_f.result(), prev_f.result()
+        prev_f = pool.submit(fetch, name, prev_v, meta)
+        new = new_code() if new_code is not None else None
+        if new is None:
+            new = fetch(name, version, meta)
+        prev = prev_f.result()
     if not new or prev is None:
         return None
     added = signals(new, prev)

@@ -20,13 +20,18 @@ VDIFF_WAIT_SECONDS = 30     # waited after the scan at most
 
 
 def _look_back(packages) -> tuple[dict, dict, dict, list]:
-    """version_diff for each package, in the background: (vdiff, late, features-for-ML, threads)."""
+    """version_diff for each package, in the background: (vdiff, late, features-for-ML, threads).
+    When the scans run in this process (scan_parallel: threads), version_diff reads this release from the scan's copy
+    (vdiff_handoff) and downloads only the previous one."""
     vdiff_box, late_box, vfeat_box, threads = {}, {}, {}, []
     try:
         from version_diff import check as vdiff_check
         from version_diff import late_file
+        import scan_parallel
+        import vdiff_handoff
+        shared = not scan_parallel._use_processes(packages)
 
-        def one(name, version):
+        def one(name, version, slot):
             try:
                 from sources import pypi
                 meta = pypi.metadata(name)
@@ -48,19 +53,36 @@ def _look_back(packages) -> tuple[dict, dict, dict, list]:
                         vfeat_box[(name, version)] = kept["feats"]
                     return
                 feats: dict = {}
-                vdiff_box[(name, version)] = diff = vdiff_check(name, version, meta, features_out=feats)
+                new_code = (lambda: vdiff_handoff.wait(slot)) if slot is not None else None
+                vdiff_box[(name, version)] = diff = vdiff_check(name, version, meta, features_out=feats, new_code=new_code)
                 if feats:
                     vfeat_box[(name, version)] = feats
                     verdict_cache.aux_put(ck, {"diff": diff, "feats": feats})   # both releases were read
             except Exception:
                 vdiff_box[(name, version)] = None
+        def run(name, version, slot):
+            try:
+                one(name, version, slot)
+            finally:
+                if slot is not None:
+                    vdiff_handoff.drop(slot)         # not needed any more (compared, cached, or failed)
+
         for name, version in packages[:VDIFF_MAX_PACKAGES]:
-            th = threading.Thread(target=one, args=(name, version), daemon=True)
+            slot = vdiff_handoff.expect(name, version) if shared else None
+            th = threading.Thread(target=run, args=(name, version, slot), daemon=True)
             th.start()
             threads.append(th)
     except Exception:
         threads = []
     return vdiff_box, late_box, vfeat_box, threads
+
+
+def _release_handoff() -> None:
+    try:
+        import vdiff_handoff
+        vdiff_handoff.release_all()
+    except Exception:                                   # noqa: BLE001
+        pass
 
 
 RANGE_WAIT_SECONDS = 20
@@ -130,7 +152,10 @@ def run(ctx) -> Outcome:
     ctx.start_osv()                                     # beside the scan, waited for after it
     vdiff_box, late_box, vfeat_box, threads = _look_back(parsed.packages)
     early = _start_dependencies(ctx, parsed)           # the dependency stage beside the scans, not after them
-    results = ctx.scan_packages(parsed.packages)       # verdict_cache: inside the scan, for every package and dependency
+    try:
+        results = ctx.scan_packages(parsed.packages)   # verdict_cache: inside the scan, for every package and dependency
+    finally:
+        _release_handoff()                             # a look-back still waiting for the scan's copy downloads it
     osv_ok = ctx.osv_ok()
     wait_until = time.monotonic() + VDIFF_WAIT_SECONDS     # after the scan; a slow look-back is skipped, never waited on
     import scan_engine as _se

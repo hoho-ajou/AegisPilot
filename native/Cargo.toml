@@ -1,0 +1,22 @@
+[package]
+name = "aegis_native"
+version = "0.1.0"
+edition = "2021"
+description = "The compiled part of the AegisPilot guard (required): the JS and Python interpreters' walks, the JS lexer and parser, rule patterns."
+
+[lib]
+name = "aegis_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }
+regex = "1"
+regex-syntax = "0.8"
+fancy-regex = "0.14"
+regex-automata = "0.4"
+aho-corasick = "1"
+memchr = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

@@ -1,6 +1,6 @@
 ---
 name: aegis
-description: Explains why AegisPilot stopped or flagged an install or a settings change, and shows what a flagged package could reach (attack paths). Use when the user runs /aegis, asks why something was blocked or flagged ("why?", "tell me more"), or asks what a flagged package could reach ("attack path", "how far could this go?"). Also use when the user asks to switch AegisPilot between user and auto mode, or to turn its ML model on or off. Not needed before an install: the hooks check every install when it runs. The user may ask in any language.
+description: 'Explains why AegisPilot stopped or flagged an install or a settings change, and shows what a flagged package could reach (attack paths). Use when the user runs /aegis, asks why something was blocked or flagged ("why?", "tell me more"), or asks what a flagged package could reach ("attack path", "how far could this go?"). Also use when the user asks to switch AegisPilot between user and auto mode, or to turn its ML model on or off. Not needed before an install: the hooks check every install when it runs. The user may ask in any language.'
 ---
 
 # AegisPilot

@@ -1,4 +1,5 @@
 """Offline tests: which release file is chosen, and the .pth / start-up-file rule."""
+import platform
 import sys
 import tempfile
 import unittest
@@ -40,7 +41,8 @@ class ChooseTests(unittest.TestCase):
         with mock.patch.object(A, "_tag_library", lambda: None):
             self.assertIsNotNone(A.wheel_rank("x-1-py3-none-any.whl"))
             self.assertIsNone(A.wheel_rank("x-1-cp27-cp27mu-win32.whl"))
-            self.assertIsNotNone(A.wheel_rank(f"x-1-cp{major}{minor}-cp{major}{minor}-manylinux_2_17_x86_64.whl")
+            arch = A._ARCH_ALIASES.get(platform.machine().lower(), (platform.machine().lower(),))[0]
+            self.assertIsNotNone(A.wheel_rank(f"x-1-cp{major}{minor}-cp{major}{minor}-manylinux_2_17_{arch}.whl")
                                  if sys.platform.startswith("linux") else 0)
 
     def test_compressed_tag_sets_expand(self):

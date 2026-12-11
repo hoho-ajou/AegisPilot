@@ -26,13 +26,10 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import sys
-import time
 from pathlib import Path
 
 GUARD = Path(__file__).resolve().parent
-MAX_FILES = 3000
 MAX_FILE_BYTES = 1_000_000
-MAX_SECONDS = 10.0
 MAX_KEPT = 60                       # capabilities kept in the record (sensitive targets and early phases first)
 PHASE_ORDER = {"install": 0, "interpreter_start": 1, "import": 2, "command": 3, "call": 4}
 KIND_ORDER = {"process_execute": 0, "shell_execute": 0, "dynamic_code": 1, "network_connect": 2, "file_read": 3,
@@ -44,13 +41,9 @@ _SECRET_ENV = __import__("re").compile(
     r"|^(AWS_|GITHUB_TOKEN|GH_TOKEN|OPENAI_|ANTHROPIC_|HF_TOKEN|NPM_TOKEN|PYPI_|TWINE_|DATABASE_URL)", __import__("re").I)
 
 
-def _called_at_module_level(source: str) -> set[str]:
+def _called_at_module_level(tree) -> set[str]:
     """Names of functions the module calls at its top level (`def f(): ...` then `f()`): their code runs on import."""
     import ast
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return set()
     out = set()
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -107,8 +100,9 @@ def patterns() -> dict:
     global _PATTERNS
     if _PATTERNS is None:
         import re
+        import native_rx
         from attack_path import _CAPS
-        _PATTERNS = {lang: [(k, re.compile(rx), t) for k, rx, t in rows]
+        _PATTERNS = {lang: [(k, native_rx.wrap(re.compile(rx)), t) for k, rx, t in rows]
                      for lang, rows in (_CAPS.get("code_patterns") or {}).items() if lang != "about"}
     return _PATTERNS
 
@@ -124,8 +118,63 @@ def _norm_target(t: str) -> str:
     return re.sub(r"^(?:\$HOME|\$\{HOME\})(?=/)", "~", t)
 
 
+_LINES: list = [None, None]                         # [the rule set, its compiled LinePatterns or None]
+
+
+def _line_patterns(rs):
+    """The capability patterns compiled for the rule set (native/src/rules.rs LinePatterns), None without it. A language
+    with a pattern neither compiled engine takes is left out: it runs in Python."""
+    if _LINES[0] is not rs:
+        lp = None
+        try:
+            import re
+            import native_rx
+            import rule_engine
+            if rs.native is not None:
+                kinds: dict = {}
+                langs = []
+                for lang, rows in patterns().items():
+                    if all(not (rx.flags & ~re.UNICODE) for _, rx, _ in rows):
+                        langs.append((lang, [(kinds.setdefault(k, len(kinds)), getattr(rx, "_rx", None),
+                                              rx.pattern if rule_engine._line_safe(rx) else None, rx.pattern)
+                                             for k, rx, _ in rows]))
+                lp = native_rx.NATIVE.LinePatterns(rs.native, langs)
+        except Exception:                                # noqa: BLE001 - Python then
+            lp = None
+        _LINES[:] = [rs, lp]
+    return _LINES[1]
+
+
 def _pattern_file(rs, rule_engine, lang: str, path: Path, text: str, phase: str) -> list[dict]:
-    """Capabilities of one non-Python file from the language's patterns: [{kind, target, when, _line, path_categories}]."""
+    """Capabilities of one non-Python file from the language's patterns: [{kind, target, when, _line, path_categories}].
+    The lines that hold one are found in one compiled call (LinePatterns.scan); the targets are read here."""
+    lp = _line_patterns(rs)
+    hits = lp.scan(lang, text) if lp is not None else None
+    if hits is None:
+        return _pattern_file_py(rs, rule_engine, lang, path, text, phase)
+    rows = patterns()[lang]
+    out = []
+    for no, k, start, line in hits:
+        kind, rx, how = rows[k]
+        when = "call" if phase == "import" and line[:1] in (" ", "\t") else phase
+        target = None
+        if how is not None:
+            m = getattr(rx, "_p", rx).match(line, start)  # the groups: re at the place the compiled engine found
+            if how == "home":
+                target = _home_target(m.group(1))
+            elif m.group(how):
+                target = _norm_target(m.group(how).strip())
+        out.append({"kind": kind, "target": target, "when": when, "_line": no, "confidence": "medium",
+                    "path_categories": _analyzer().path_categories(target) if target and kind.startswith("file_") else []})
+        if kind == "process_execute" and target and lang != "shell" and "shell" in patterns():
+            for c in _pattern_file(rs, rule_engine, "shell", path, target, when):   # execSync('curl ... | sh')
+                if c["kind"] != "process_execute" or c["target"] != target:
+                    out.append(dict(c, _line=no))
+    return out
+
+
+def _pattern_file_py(rs, rule_engine, lang: str, path: Path, text: str, phase: str) -> list[dict]:
+    """_pattern_file line by line in Python (the reference; a language the compiled patterns do not have)."""
     lines = text.splitlines()
     view = rule_engine.code_view(rs, lang, lines) or lines
     out = []
@@ -151,7 +200,7 @@ def _pattern_file(rs, rule_engine, lang: str, path: Path, text: str, phase: str)
             out.append({"kind": kind, "target": target, "when": when, "_line": no, "confidence": "medium",
                         "path_categories": _analyzer().path_categories(target) if target and kind.startswith("file_") else []})
             if kind == "process_execute" and target and lang != "shell" and "shell" in patterns():
-                for c in _pattern_file(rs, rule_engine, "shell", path, target, when):   # execSync('curl … | sh')
+                for c in _pattern_file_py(rs, rule_engine, "shell", path, target, when):   # execSync('curl … | sh')
                     if c["kind"] != "process_execute" or c["target"] != target:
                         out.append(dict(c, _line=no))
     return out
@@ -171,60 +220,91 @@ def _pth_source(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if line.startswith(("import ", "import\t")))
 
 
-def extract(files: list[Path], deadline: float | None = None, install_files=()) -> dict:
-    """{"items": [...], "counts": {kind: n}, "files": analyzed, "limits": [...]} for the unpacked package files.
-    install_files: package-relative files the install scripts run (npm: sources/npm.install_time_files)."""
+class Collector:
+    """The Python syntax trees the behavior analysis parsed, kept for this summary (each file is parsed once for
+    both). Nothing is computed while the package is analyzed: the summary is made only for a flagged package
+    (extract), from these trees; a file the analysis did not parse (over its limits, JavaScript, shell) is read there.
+    The trees are dropped with the collector (scan_engine pops it from the features once the verdict is known)."""
+
+    def __init__(self, files: list[Path], install_files=()):
+        self.files = list(files)
+        self.install_files = tuple(install_files)
+        self.trees: dict[Path, tuple] = {}
+        self._setups = None
+
+    @property
+    def install_setups(self) -> set:
+        if self._setups is None:
+            import rule_engine
+            self._setups = rule_engine.install_time_setups(rule_engine.current(), self.files)
+        return self._setups
+
+    def add_tree(self, path: Path, source: str, tree) -> None:
+        self.trees.setdefault(path, (source, tree))
+
+    def __getstate__(self):                  # never pickled with its trees (results cross process boundaries)
+        return {**self.__dict__, "trees": {}}
+
+
+def _file_caps(col: Collector, path: Path, text: str, tree=None) -> tuple | None:
+    """(rel, phase, found, evidence, limits, module_calls) of one file, None when it is not one this summary reads.
+    `text` is the file's text (a .pth: already its import lines when a tree comes with it)."""
     import rule_engine
     rs = rule_engine.current()
+    try:
+        if path.stat().st_size > MAX_FILE_BYTES:
+            return None
+    except OSError:
+        return None
+    lang = "python" if path.suffix in (".py", ".pth") else rule_engine.lang_of(rs, path)
+    rel = rule_engine.package_relative(path)
+    if lang != "python":
+        if lang not in patterns():
+            return None
+        phase = _other_phase(rs, rule_engine, lang, path, col.install_files)
+        if phase is None:
+            return None
+        return rel, phase, _pattern_file(rs, rule_engine, lang, path, text, phase), [], [], set()
+    phase = _phase(rs, rule_engine, path, col.install_setups)
+    if phase is None:
+        return None
+    source = _pth_source(text) if path.suffix == ".pth" and tree is None else text
     an = _analyzer()
-    deadline = deadline or (time.monotonic() + MAX_SECONDS)
-    install_setups = rule_engine.install_time_setups(rs, files)
+    try:
+        if tree is None:
+            import ast
+            tree = ast.parse(source, filename=rel)
+        found, ev, file_limits = an.analyze_tree(rel, tree, hashlib.sha256(text.encode()).hexdigest(), "", phase, [])
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    module_calls = _called_at_module_level(tree) if phase == "import" and any(c.get("symbol") for c in found) else set()
+    return rel, phase, found, ev, file_limits, module_calls
+
+
+def extract(files: list[Path], install_files=(), collected: Collector | None = None) -> dict:
+    """{"items": [...], "counts": {kind: n}, "files": analyzed, "limits": [...]} for the unpacked package files.
+    install_files: package-relative files the install scripts run (npm: sources/npm.install_time_files).
+    collected: what the behavior analysis already took while reading the files; the rest are read here. Every file is
+    analyzed (no file count or time limit): the summary stays the same from run to run."""
+    col = collected or Collector(files, install_files)
     items, limits, seen = [], [], set()
     counts: dict[str, int] = {}
     analyzed = 0
     for path in files:
-        if analyzed >= MAX_FILES:
-            limits.append(f"analyzed only the first {MAX_FILES} files")
-            break
-        if time.monotonic() > deadline:
-            limits.append("ran out of time before analyzing every file")
-            break
-        try:
-            if not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
-                continue
-        except OSError:
-            continue
-        lang = "python" if path.suffix in (".py", ".pth") else rule_engine.lang_of(rs, path)
-        if lang != "python":
-            if lang not in patterns():
-                continue
-            phase = _other_phase(rs, rule_engine, lang, path, install_files)
-            if phase is None:
-                continue
-            try:
-                text = path.read_text(errors="replace")
-            except OSError:
-                continue
-            found, _ev, file_limits = _pattern_file(rs, rule_engine, lang, path, text, phase), [], []
-            rel = rule_engine.package_relative(path)
-            analyzed += 1
-            module_calls = set()
+        if path in col.trees:
+            got = _file_caps(col, path, *col.trees[path])
         else:
-            phase = _phase(rs, rule_engine, path, install_setups)
-            if phase is None:
-                continue
             try:
+                if not path.is_file():
+                    continue
                 text = path.read_text(errors="replace")
             except OSError:
                 continue
-            source = _pth_source(text) if path.suffix == ".pth" else text
-            rel = rule_engine.package_relative(path)
-            try:
-                found, _ev, file_limits = an.analyze_file(rel, source, hashlib.sha256(text.encode()).hexdigest(), "", phase, [])
-            except (SyntaxError, ValueError, RecursionError, MemoryError):
-                continue
-            analyzed += 1
-            module_calls = _called_at_module_level(source) if phase == "import" and any(c.get("symbol") for c in found) else set()
+            got = _file_caps(col, path, text)
+        if got is None:
+            continue
+        rel, phase, found, _ev, file_limits, module_calls = got
+        analyzed += 1
         if "dynamic code not analyzed" in file_limits:
             found = list(found) + [{"kind": "dynamic_code", "target": None, "symbol": None,
                                     "path_categories": [], "confidence": "medium", "_line": None}]
