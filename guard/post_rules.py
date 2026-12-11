@@ -118,6 +118,9 @@ def known_malicious(result, version: str | None = None) -> list[str]:
             from scan_engine import query_osv
             eco = getattr(f, "ecosystem", "pypi")
             vulns = query_osv(f.name, ver) if eco == "pypi" else query_osv(f.name, ver, eco)
+            from scan_engine import osv_failed
+            if osv_failed(vulns):
+                f.osv_failed = True
         except Exception:
             vulns = []
     return malicious_ids(vulns)
@@ -136,7 +139,10 @@ def _fires(rule_id: str, result, version, osv_ok: bool, vdiff, late) -> dict | N
     if rule_id == "late_file":
         return dict(late) if late else None
     if rule_id == "osv_unavailable":
-        return {} if not osv_ok and not getattr(getattr(result, "features", None), "osv_vulns", None) else None
+        # the probe failed, or this package's own lookup failed after its retry (scan_engine.query_osv)
+        f = getattr(result, "features", None)
+        failed = not osv_ok or bool(getattr(f, "osv_failed", False))
+        return {} if failed and not getattr(f, "osv_vulns", None) else None
     if rule_id == "typosquat":
         squat = typosquat_of(result)
         return {"of": squat} if squat else None

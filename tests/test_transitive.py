@@ -99,10 +99,11 @@ class GuardCore(unittest.TestCase):
             transitive.walk, transitive.osv_malicious, se.scan_packages = saved
 
     def test_a_dependency_built_from_source_is_scanned(self):
-        # pip builds it from its sdist (its setup.py runs at install): not scanned by default (max_build_scans 0), and
-        # scanned like npm's install-script dependencies when max_build_scans is set
+        # without all_ages (the rule before 2026-12-09): pip builds it from its sdist (its setup.py runs at install), so
+        # it is scanned whatever its age, like npm's install-script dependencies, and not when max_build_scans is 0
         cfg = transitive.settings()
-        saved = (transitive.walk, transitive.osv_malicious, se.scan_packages, cfg["max_build_scans"])
+        saved = (transitive.walk, transitive.osv_malicious, se.scan_packages, cfg["max_build_scans"], cfg["all_ages"])
+        cfg["all_ages"] = 0
         try:
             transitive.walk = lambda direct, fetch, pins, deadline=None: (
                 [{"name": "old-sdist", "version": "0.1", "via": ["app"], "recent": False, "builds": True},
@@ -120,15 +121,77 @@ class GuardCore(unittest.TestCase):
 
             class P:
                 packages, lock_pins = [("app", "1")], {}
+            cfg["max_build_scans"] = 0
             check_pypi.transitive(P, [se.Verdict("ALLOW", 0.0, [], app)], True, Outcome())
-            self.assertEqual(asked, [])                              # off by default
-            cfg["max_build_scans"] = 15
+            self.assertEqual(asked, [])                              # turned off
+            cfg["max_build_scans"] = saved[3]
+            self.assertGreater(cfg["max_build_scans"], 0)            # on by default
             out = Outcome()
             check_pypi.transitive(P, [se.Verdict("ALLOW", 0.0, [], app)], True, out)
             self.assertEqual(asked, [("old-sdist", "0.1")])          # the wheel dependency (old, not malicious) is not
             self.assertTrue(out.dependencies[0][0].get("builds_from_source"))
         finally:
-            transitive.walk, transitive.osv_malicious, se.scan_packages, cfg["max_build_scans"] = saved
+            transitive.walk, transitive.osv_malicious, se.scan_packages, cfg["max_build_scans"], cfg["all_ages"] = saved
+
+    def test_every_dependency_is_scanned_whatever_its_age(self):
+        # all_ages 1 (tried 2026-12-09, off by default): an old wheel dependency OSV does not list is scanned too,
+        # judged like a named package - its own verdict (here the ML's review) holds the command
+        cfg = transitive.settings()
+        self.assertEqual(cfg["all_ages"], 0)                     # off by default (owner's decision 2026-12-10)
+        saved = (transitive.walk, transitive.osv_malicious, se.scan_packages)
+        cfg["all_ages"] = 1
+        try:
+            transitive.walk = lambda direct, fetch, pins, deadline=None: (
+                [{"name": "old-wheel", "version": "2.0", "via": ["app"], "recent": False, "builds": False,
+                  "uploaded_at": "2019-01-01T00:00:00+00:00"},
+                 {"name": "old-sdist", "version": "0.1", "via": ["app"], "recent": False, "builds": True}], [])
+            transitive.osv_malicious = lambda found: {}
+            asked = []
+
+            def fake_scan(items, budget=None):
+                asked.extend(items)
+                out = []
+                for n, v in items:
+                    f = se.ScanFeatures(name=n, version=v, resolved_version=v, fetch_ok=True)
+                    out.append(se.Verdict("NEEDS_HUMAN_REVIEW" if n == "old-wheel" else "ALLOW", 0.4,
+                                          ["[ML review] score 0.40 >= 0.30"] if n == "old-wheel" else [], f))
+                return out
+            se.scan_packages = fake_scan
+            app = se.ScanFeatures(name="app", version="1", resolved_version="1", fetch_ok=True)
+            app.dependencies = [{"name": "old-wheel", "spec": ""}, {"name": "old-sdist", "spec": ""}]
+
+            class P:
+                packages, lock_pins = [("app", "1")], {}
+            out = Outcome()
+            info = check_pypi.transitive(P, [se.Verdict("ALLOW", 0.0, [], app)], True, out)
+            self.assertEqual(asked, [("old-sdist", "0.1"), ("old-wheel", "2.0")])     # install-time code first
+            self.assertEqual(info["scanned"], 2)
+            held = [rec for rec, verdict in out.dependencies if verdict == "NEEDS_HUMAN_REVIEW"]
+            self.assertEqual([rec["package"] for rec in held], ["old-wheel"])
+            self.assertEqual(held[0]["via"], "app → old-wheel")
+        finally:
+            transitive.walk, transitive.osv_malicious, se.scan_packages = saved
+            cfg["all_ages"] = 0
+
+    def test_scan_order_and_limits(self):
+        found = [{"name": "old", "version": "1", "uploaded_at": "2019-01-01"},
+                 {"name": "newer-old", "version": "1", "uploaded_at": "2023-01-01"},
+                 {"name": "recent", "version": "1", "recent": True, "uploaded_at": "2026-10-20"},
+                 {"name": "recent2", "version": "1", "recent": True, "uploaded_at": "2026-10-22"},
+                 {"name": "sdist", "version": "1", "builds": True, "uploaded_at": "2015-01-01"},
+                 {"name": "bad", "version": "1", "uploaded_at": "2018-01-01"},
+                 {"name": "unresolved", "version": None, "error": "no matching version"}]
+        mal = {("bad", "1"): ["MAL-1"]}
+        base = dict(transitive.settings())
+        todo, notes = transitive.scan_targets(found, mal, {**base, "all_ages": 1, "max_scans": 100})
+        self.assertEqual([r["name"] for r in todo], ["bad", "sdist", "recent2", "recent", "newer-old", "old"])
+        self.assertEqual(notes, [])
+        todo, notes = transitive.scan_targets(found, mal, {**base, "all_ages": 1, "max_scans": 3})
+        self.assertEqual([r["name"] for r in todo], ["bad", "sdist", "recent2"])
+        self.assertIn("only 3 of 6 dependencies checked", notes[0])                  # named, never a silent pass
+        todo, notes = transitive.scan_targets(found, mal, {**base, "all_ages": 0, "max_scans": 1, "max_build_scans": 5})
+        self.assertEqual([r["name"] for r in todo], ["bad", "sdist", "recent2"])     # the rule before: no old ones
+        self.assertIn("only 1 of 2 latest-version", notes[0])
 
     def test_builds_from_source_follows_pips_choice(self):
         sdist = {"filename": "x-1.0.tar.gz", "packagetype": "sdist", "url": "u", "size": 10}

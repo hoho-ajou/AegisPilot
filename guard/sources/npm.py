@@ -791,27 +791,22 @@ def fetch(name: str, spec: str | None, dest: Path, meta: dict | None = None, inf
 
 # ------------------------------------------------------------------------------------------ the locked dependency tree
 
-OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
-OSV_BATCH_MAX = 1000
 
 
 def malicious_releases(pairs: list[tuple[str, str]]) -> dict[tuple[str, str], list[str]]:
     """{(name, version): [MAL- ids]} for the releases OSV's malicious-packages records name. One batch request per
-    1,000 releases; only the ids come back, which is enough (MAL- is the malicious-packages database)."""
+    1,000 releases, asked again in smaller pieces when it fails (osv_batch); raises when OSV still could not be asked.
+    Only the ids come back, which is enough (MAL- is the malicious-packages database)."""
+    import osv_batch
     import rule_engine
     prefixes = rule_engine.current().malicious_id_prefixes
     pairs = list(dict.fromkeys(pairs))
+    results = osv_batch.query([{"package": {"name": n, "ecosystem": "npm"}, "version": v} for n, v in pairs], TIMEOUT)
     out: dict = {}
-    for i in range(0, len(pairs), OSV_BATCH_MAX):
-        chunk = pairs[i:i + OSV_BATCH_MAX]
-        body = json.dumps({"queries": [{"package": {"name": n, "ecosystem": "npm"}, "version": v} for n, v in chunk]}).encode()
-        req = urllib.request.Request(OSV_BATCH_URL, data=body, headers={"Content-Type": "application/json"}, method="POST")
-        with net.urlopen(req, timeout=TIMEOUT) as resp:
-            results = json.loads(resp.read()).get("results", [])
-        for (n, v), r in zip(chunk, results):
-            ids = [x.get("id", "") for x in (r or {}).get("vulns", []) if str(x.get("id", "")).startswith(prefixes)]
-            if ids:
-                out[(n, v)] = ids
+    for (n, v), r in zip(pairs, results):
+        ids = [x.get("id", "") for x in (r or {}).get("vulns", []) if str(x.get("id", "")).startswith(prefixes)]
+        if ids:
+            out[(n, v)] = ids
     return out
 
 
@@ -954,8 +949,9 @@ def fits_platform(info: dict) -> bool:
     return _allowed(info.get("os"), osn) and _allowed(info.get("cpu"), cpu)
 
 
-RECENT_CHECK_WORKERS = 4
-RECENT_CHECK_MAX = 20             # full registry documents fetched per command to date candidate versions
+RECENT_CHECK_WORKERS = 8
+RECENT_CHECK_MAX = 200            # full registry documents fetched per command to date candidate versions (20 left
+                                  # most of a large tree undated: nuxt 159 candidates, 2026-12-09)
 RECENT_DOC_MAX_BYTES = 16 * 1024 * 1024   # larger ones (thousands of versions: old, popular packages) are not dated
                                           # here - noted; OSV still checks them
 
@@ -1038,15 +1034,18 @@ def recent_releases(tree: list[dict], days: int, deadline: float, skip: set | No
     return out, notes
 
 
-def lock_install_scripts(lock: dict) -> list[dict]:
-    """[{name, version, via}] of package-lock.json (v2/v3) entries marked hasInstallScript."""
+def lock_install_scripts(lock: dict, every: bool = False) -> list[dict]:
+    """[{name, version, via}] of package-lock.json (v2/v3) entries marked hasInstallScript. every: all installed
+    entries instead (post.json transitive all_ages), each with "script": whether it has an install script."""
     out = []
     for path, info in (lock.get("packages") or {}).items():
-        if not (path.startswith("node_modules/") and isinstance(info, dict) and info.get("hasInstallScript")
-                and info.get("version") and not info.get("link")):
+        if not (path.startswith("node_modules/") and isinstance(info, dict) and (every or info.get("hasInstallScript"))
+                and info.get("version") and not info.get("link") and fits_platform(info)):
             continue
         parts = path.split("node_modules/")
         name = parts[-1].rstrip("/")
         via = parts[1].rstrip("/") if len(parts) > 2 else None
         out.append({"name": name, "version": str(info["version"]), "via": via})
+        if every:
+            out[-1]["script"] = bool(info.get("hasInstallScript"))
     return out

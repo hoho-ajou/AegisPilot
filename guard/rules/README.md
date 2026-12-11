@@ -114,7 +114,7 @@ Lines starting with the `comment_prefixes` in `languages` (js: `//`, `/*`, `*`; 
 | `typosquat` | The name is close to a popular package name (distance threshold in `scoring.json`) | `typosquat` |
 | `new_package` | The package was first registered recently | `new_package` |
 
-`transitive` in `post.json` sets the scope of the transitive dependency check (dependencies pulled in by the package being installed directly): how many levels to follow (`max_depth`), how many packages (`max_packages`), how many days old a version can be and still get a full scan (`recent_days`), how many full scans at most (`max_scans`), and the time budget (`budget_seconds`). All dependencies found are sent to OSV in one query to find known malicious versions (`guard/transitive.py`).
+`transitive` in `post.json` sets the scope of the transitive dependency check (dependencies pulled in by the package being installed directly): how many levels to follow (`max_depth`), how many packages (`max_packages`), how many days old a version can be and still get a full scan (`recent_days`; dependencies whose code runs at install - npm install scripts, PyPI builds from source - get one whatever their age), how many full scans at most (`max_scans`, `max_npm_recent_scans`, `max_build_scans`), and the time budget of those scans (`budget_seconds`). `all_ages` 1 gives every dependency a full scan whatever its age (off by default). All dependencies found are sent to OSV in one query to find known malicious versions (`guard/transitive.py`, `guard/checks/npm.py`). A dependency not scanned within the budget is a REVIEW; one past a count limit is named in the decision's notes.
 
 ## Examples and the rule list
 

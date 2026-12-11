@@ -220,7 +220,9 @@ def _project(cwd: Path | None, parsed, registries: dict[str, str], shown: str, s
     try:
         lock = json.loads((cwd / "package-lock.json").read_text(errors="replace"))
         from sources import npm
-        parsed.npm_lock_scripts = npm.lock_install_scripts(lock)     # dependencies whose install scripts npm will run
+        import transitive                                              # the dependencies to scan: those whose install
+        every = bool(transitive.settings()["all_ages"])                # scripts npm will run, or (all_ages) all of them
+        parsed.npm_lock_scripts = npm.lock_install_scripts(lock, every)
         for path, info in (lock.get("packages") or {}).items():
             if path.startswith("node_modules/") and isinstance(info, dict) and info.get("version") and not info.get("link"):
                 name = path.rsplit("node_modules/", 1)[1]

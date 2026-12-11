@@ -20,7 +20,15 @@ META = {"info": {"name": "app", "version": "1.0"},
 DEPS = [{"name": "lib", "spec": ">=1", "extras": []}]
 events = {}
 saved = (guard_core.scan_packages, pypi.metadata, collect.fetch_release, collect.fetch_requires, transitive.walk,
-         transitive.osv_malicious, post_rules.osv_reachable)
+         transitive.osv_malicious, post_rules.osv_reachable, se.scan_packages)
+dep_scans = []
+
+
+def dep_scan(items, budget=None, workers=None):
+    """The dependency stage's scans (none here: the dependency is old and has no install-time code)."""
+    dep_scans.extend(items)
+    return [se.Verdict("ALLOW", 0.0, [], se.ScanFeatures(name=n, version=v, resolved_version=v, fetch_ok=True))
+            for n, v in items]
 
 
 def slow_scan(items, budget=None, workers=None):
@@ -42,6 +50,7 @@ def walk(direct, fetch, pins, deadline=None):
 
 try:
     guard_core.scan_packages = slow_scan
+    se.scan_packages = dep_scan
     pypi.metadata = lambda name: META
     collect.fetch_release = lambda *a, **k: {"info": {"requires_dist": ["lib>=1"]}}
     collect.fetch_requires = lambda *a, **k: list(DEPS)
@@ -51,6 +60,7 @@ try:
     with tempfile.TemporaryDirectory() as d:
         r = guard_core.check_command("pip install app==1.0", d)
     assert r.action == "allow", r.action
+    assert dep_scans == [], dep_scans                                         # old, no install-time code: OSV only
     # the dependency walk started while the direct scan was still running
     assert events["walk_started"] < events["scan_done"], events
     assert events["direct"][0]["name"] == "app" and events["direct"][0]["dependencies"] == DEPS
@@ -63,5 +73,5 @@ try:
     assert events["direct"][0]["dependencies"] == DEPS, events["direct"]     # walked again on the scan's list
 finally:
     (guard_core.scan_packages, pypi.metadata, collect.fetch_release, collect.fetch_requires, transitive.walk,
-     transitive.osv_malicious, post_rules.osv_reachable) = saved
+     transitive.osv_malicious, post_rules.osv_reachable, se.scan_packages) = saved
 print("ok")
