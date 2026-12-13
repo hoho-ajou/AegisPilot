@@ -33,7 +33,7 @@ _INSTALL = {"npm": {"install", "i", "in", "ins", "inst", "insta", "instal", "isn
 _RUNNERS = {"npx", "pnpx", "bunx"}
 _RUN_SUBS = {"npm": {"exec", "x"}, "yarn": {"dlx"}, "pnpm": {"dlx"}, "bun": {"x"}}
 _CREATE_SUBS = {"npm": {"init", "create", "innit"}, "yarn": {"create"}, "pnpm": {"create"}, "bun": {"create"}}
-_VALUE_FLAGS = {"--registry", "--globalconfig", "--prefix", "-C", "--cache", "--workspace", "-w", "--tag", "--userconfig", "--omit",
+_VALUE_FLAGS = {"--location", "--registry", "--globalconfig", "--prefix", "-C", "--cache", "--workspace", "-w", "--tag", "--userconfig", "--omit",
                 "--include", "--loglevel", "--install-strategy", "--before", "--cwd", "--filter", "-F", "--dir",
                 "--network-timeout", "--modules-folder", "--global-folder", "--cache-folder", "--call", "-c"}
 _PACKAGE_FLAGS = {"--package", "-p"}                      # npx -p <pkg> / npm exec --package=<pkg>
@@ -198,9 +198,12 @@ def _add(parsed, spec: str, registries: dict[str, str], shown: str) -> None:
         parsed.ecosystem_packages.append(item)
 
 
-def _project(cwd: Path | None, parsed, registries: dict[str, str], shown: str, scripts: bool = True) -> None:
+def _project(cwd: Path | None, parsed, registries: dict[str, str], shown: str, scripts: bool = True,
+             named: set | None = None) -> None:
     """A bare install: package.json dependencies (+ dev/optional), pinned by package-lock.json when present, and the
-    project's own install scripts (unless scripts is False: --ignore-scripts)."""
+    project's own install scripts (unless scripts is False: --ignore-scripts).
+    named: an install that names packages (`npm install x`) brings the rest of package.json along when node_modules does
+    not have it yet. Only those missing packages are added then; the project's own scripts do not run."""
     if cwd is None:
         parsed.add_unscanned("requirements_unreadable", shown, "working folder unknown, so package.json was not checked")
         return
@@ -211,6 +214,14 @@ def _project(cwd: Path | None, parsed, registries: dict[str, str], shown: str, s
     except (OSError, ValueError):
         parsed.add_unscanned("requirements_unreadable", "package.json", "could not read package.json")
         return
+    if named is not None and isinstance(doc, dict):
+        for key in ("dependencies", "devDependencies", "optionalDependencies"):
+            if isinstance(doc.get(key), dict):
+                doc[key] = {n: s for n, s in doc[key].items()
+                            if n not in named and not (cwd / "node_modules" / str(n) / "package.json").is_file()}
+        if "package.json" not in parsed.written and not any(
+                doc.get(k) for k in ("dependencies", "devDependencies", "optionalDependencies")):
+            return
     if "package.json" in parsed.written:
         parsed.add_unscanned("requirements_unreadable", "package.json", "the same command writes package.json - its contents are unknown before it runs")
         return
@@ -222,7 +233,8 @@ def _project(cwd: Path | None, parsed, registries: dict[str, str], shown: str, s
         from sources import npm
         import transitive                                              # the dependencies to scan: those whose install
         every = bool(transitive.settings()["all_ages"])                # scripts npm will run, or (all_ages) all of them
-        parsed.npm_lock_scripts = npm.lock_install_scripts(lock, every)
+        if named is None:                                              # else the named ones are not in the lock: the
+            parsed.npm_lock_scripts = npm.lock_install_scripts(lock, every)    # tree is read from the registry
         for path, info in (lock.get("packages") or {}).items():
             if path.startswith("node_modules/") and isinstance(info, dict) and info.get("version") and not info.get("link"):
                 name = path.rsplit("node_modules/", 1)[1]
@@ -287,6 +299,12 @@ def _create_package(initializer: str) -> str:
     else:
         pkg = f"create-{name}"
     return f"{pkg}@{ver}" if ver else pkg
+
+
+def _global(tool: str, args: list[str]) -> bool:
+    """An install outside the project (`npm i -g x`, `yarn global add x`): package.json is not read."""
+    return any(a in ("-g", "--global", "--location=global", "--global=true") for a in args) or \
+        "global" in _flag_value(args, {"--location"}) or (tool == "yarn" and args[:1] == ["global"])
 
 
 def _ignore_scripts(rest: list[str], env: dict | None) -> bool:
@@ -379,6 +397,8 @@ def handle(toks: list[str], parsed, cwd: Path | None, home: Path | None = None, 
     if specs and rest[0] not in ("ci", "clean-install", "install-clean"):
         for spec in specs:
             _add(parsed, spec, registries, shown)
+        if cwd is not None and not _global(tool, toks[1:]):
+            _project(cwd, parsed, registries, shown, False, {split_spec(s)[0] for s in specs})
     else:
         _project(cwd, parsed, registries, shown, not _ignore_scripts(rest, env))
     return True

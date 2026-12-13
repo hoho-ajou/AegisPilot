@@ -32,7 +32,12 @@ with tempfile.TemporaryDirectory() as d:
         p = parse_install_command(c, d, env=env or {"HOME": d})
         return p.ecosystem_packages, [u["kind"] for u in p.unscanned], p
 
-    assert eco("npm install lodash@^4 @types/node react@18.2.0")[0] == [("npm", "lodash", "^4"), ("npm", "@types/node", None), ("npm", "react", "18.2.0")]
+    # named packages, and what package.json lists that is not in node_modules yet: npm installs both
+    pk, un, p = eco("npm install lodash@^4 @types/node react@18.2.0")
+    assert pk == [("npm", "lodash", "^4"), ("npm", "@types/node", None), ("npm", "react", "18.2.0"), ("npm", "jest", "^29")], pk
+    assert [s["url"] for s in p.direct_sources] == ["https://github.com/a/b"] and p.npm_lock_scripts is None
+    for c in ("npm install -g react", "npm i --location=global react", "npm i --location global react", "yarn global add react"):
+        assert eco(c)[0] == [("npm", "react", None)] and not eco(c)[2].direct_sources, c
     pk, un, p = eco("npm ci")
     assert ("npm", "lodash", "4.17.21") in pk and ("npm", "jest", "^29") in pk and un == [], (pk, un)
     assert [s["url"] for s in p.direct_sources] == ["https://github.com/a/b"]      # github:a/b is fetched and scanned
@@ -42,6 +47,11 @@ with tempfile.TemporaryDirectory() as d:
     assert eco("npx --package=@playwright/mcp playwright-mcp")[0] == [("npm", "@playwright/mcp", None)]
     assert eco("npm init vite@latest my")[0] == [("npm", "create-vite", "latest")]
     assert eco("bunx cowsay hi")[0] == [("npm", "cowsay", None)]
+    for n in ("lodash", "jest", "x"):                            # all there already: only the named one is installed
+        Path(d, "node_modules", n).mkdir(parents=True)
+        Path(d, "node_modules", n, "package.json").write_text("{}")
+    _, _, p = eco("npm install react")
+    assert p.ecosystem_packages == [("npm", "react", None)] and not p.direct_sources and not p.npm_lock, p.ecosystem_packages
     assert eco("npm install --registry https://npm.corp.example lodash")[1] == ["custom_index"]
     Path(d, ".npmrc").write_text("@corp:registry=https://npm.corp.example\n")
     assert eco("npm install @corp/a left-pad")[0:2] == ([("npm", "left-pad", None)], ["custom_index"])
@@ -50,7 +60,7 @@ with tempfile.TemporaryDirectory() as d:
     assert eco("npm install ./x.tgz")[1] == ["requirements_unreadable"]
     for c in ("npm run build", "npm test", "yarn build", "npm init", "pnpm run dev"):
         assert eco(c)[0:2] == ([], []), c
-    Path(d, "node_modules/.bin").mkdir(parents=True)
+    Path(d, "node_modules/.bin").mkdir(parents=True, exist_ok=True)
     Path(d, "node_modules/.bin/tsc").write_text("")
     assert eco("npx tsc")[0] == []                               # the project's own copy runs: nothing is fetched
 
