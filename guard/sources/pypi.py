@@ -56,6 +56,8 @@ def fetch(name: str, version: str | None, dest_dir: Path,
     import artifact_select
     candidates = releases[resolved]
     chosen, kind, reason = artifact_select.choose(candidates, ARTIFACT_POLICY)
+    if chosen is None:              # only eggs or other old formats: pip installs none of them
+        raise ValueError(f"release file format not read ({os.path.basename(str(candidates[0].get('filename') or ''))}), code not scanned")
     # the file name comes from registry JSON and is joined onto dest_dir: "../x" or "/abs/x" would write outside it
     # (seen in testing), so keep only the last path component
     chosen = dict(chosen, filename=os.path.basename(chosen["filename"].replace("\\", "/")) or "artifact")
