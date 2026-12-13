@@ -15,6 +15,7 @@ import mcp_guard  # noqa: E402
 import tempfile as _tf  # noqa: E402
 mcp_guard.SNAPSHOT_PATH = Path(_tf.mkdtemp()) / "mcp_snapshot.json"   # not the real ~/.aegis one
 import scan_engine as se  # noqa: E402
+from sources import npm  # noqa: E402
 
 # ---- which setting a path is
 kinds = lambda p: sorted({(a, k) for a, k, _ in AC.specs_for(p)})  # noqa: E731
@@ -42,6 +43,7 @@ def fake(verdict):
 
 orig = (se.ECOSYSTEM_SCANNERS["npm"], guard_core.check_integrity, dict(os.environ))
 guard_core.check_integrity = lambda: []
+npm.install_script_deps = lambda *a, **k: ([], [])      # no registry walk: the result must not depend on today's releases
 try:
     with tempfile.TemporaryDirectory() as d:
         home = Path(d, "home")

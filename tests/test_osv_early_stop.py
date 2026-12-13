@@ -1,6 +1,7 @@
 """A release OSV lists as malicious is a BLOCK by definition, so its code is not analyzed and the ML model's result is
 not used (run: python3 tests/test_osv_early_stop.py). The download, the analysis and the model check a stop signal that
-the OSV lookup sets; the model starts without waiting for OSV and its process is killed on the signal. Other packages,
+the OSV lookup sets; the model starts once the analysis is done (it uses its numbers), without waiting for OSV, and its
+process is killed on the signal. Other packages,
 and releases OSV does not list, are analyzed as before."""
 import sys
 import tempfile
@@ -96,9 +97,9 @@ try:
     rec = package_record("evx", "1.0", v)
     assert any("OSV already lists" in n for n in rec["coverage"]["notes"]), rec["coverage"]
 
-    # OSV slower than the release info (the release info is instant here): the model starts first, then is stopped
+    # OSV slower than the download and the analysis (about 0.4 s here): the model starts first, then is stopped
     def slow_osv(name, version, *a):
-        time.sleep(0.2)
+        time.sleep(2)
         calls["osv"] += 1
         return list(MAL)
     se.query_osv = slow_osv
