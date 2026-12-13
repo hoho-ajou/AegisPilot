@@ -5,14 +5,14 @@
   "models": {
     "full": {
       "file": "aegis-ml-full-3.json.gz",
-      "size": 1631812,
-      "sha256": "efc577c43dc08ed5a1c3754c6971f90c18b650f9e25d98937e56c3ba9167763b"
+      "size": 1994203,
+      "sha256": "760f7883f7a69ebeb0a54fb158256eb6461cb7e50970f74715c0fb75ff64b9dc"
     }
   },
   "thresholds": {
     "full": {
-      "alert": 0.3903,
-      "review": 0.3903,
+      "alert": 0.3119,
+      "review": 0.3119,
       "review_rule": "alert and a code behavior signal (a SEVERE feature present, or another BEHAVIOR feature present with a positive SHAP contribution); an alert without one is a note"
     }
   },
@@ -20,10 +20,11 @@
     "algorithm": "random forest (scikit-learn 1.9.1, 300 trees, min_samples_leaf=2), converted to JSON (ml/convert.py)",
     "features": 30,
     "not_inputs": "age_days, n_versions (newness is not a model input; the rules and vdiff cover it, as for npm)",
-    "malicious": "pypi_malregistry and DataDog PyPI samples with an upload record, uploaded before 2026-03-01, compromised_lib and the benchmark names left out, identical rows capped at three (4,027 rows)",
-    "benign": "popular, long tail and new packages (75% of 4,626) and their dependencies in scan scope (4,914 rows)",
-    "threshold_rule": "lowest threshold meeting every goal (all <= 3%, top/longtail/new <= 4% false alarms per install command) on 5-fold GroupKFold out-of-fold scores of the training rows",
-    "trained_at": "2026-12-13"
+    "malicious": "pypi_malregistry and DataDog samples with an upload record, the b14 benchmark included; compromised_lib and the names set aside for the 1.0.0 benchmark left out; identical rows capped at three (3,857 rows)",
+    "benign": "popular, long tail and new packages (75% of them, b14 benchmark included) and their dependencies in scan scope (6,379 rows)",
+    "threshold_rule": "lowest threshold keeping false REVIEWs at or under 3% of distinct ordinary packages, direct and dependencies counted apart, on 5-fold GroupKFold out-of-fold scores",
+    "trained_at": "2026-12-14",
+    "detection": "trained on malware published before 2025-07, it flags 66.7% of the 468 published later at this threshold (name-grouped cross-validation says 95.5%, which overstates it)"
   },
   "npm": {
     "about": "npm model (docs/ml-npm.md): npm_full only; a version whose registry document cannot be read gets no ML verdict. Downloaded on the first npm check, apart from the PyPI models.",
