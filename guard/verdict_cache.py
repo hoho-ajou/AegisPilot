@@ -11,7 +11,7 @@ guard_cli scan or the benchmark never reads or writes it):
   - keyed by the file the installer would get: PyPI name, version, file name and its SHA-256 (a wheel and an sdist are
     separate entries, so a file added to an old release later - pyyaml 6.0.1 got musllinux wheels 184 days on - is a
     new entry), npm name, version and the registry's integrity hash;
-  - never for a release under a day old (its rules depend on the hour) or a scan that did not finish.
+  - a release under a day old like any other (its age is read again on every reuse); never a scan that did not finish.
 On every reuse OSV is asked again: when its records of the version differ from those at the scan, the version is
 scanned again (a release reported as malicious after the scan is the usual case, not a changed file). The rules that
 run after the scan (vulnerabilities, a fresh release, the allow / deny lists) run again on every reuse. A new guard version, new rules or ML models, or

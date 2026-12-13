@@ -80,12 +80,26 @@ try:
         VC.begin(d); se.scan_package("good", "2.0"); VC.end()
         assert len(scans) == 7
 
-        # a release under a day old is never cached
+        # a release under a day old is cached like any other; its age is the one of now, so the 24-hour rule still runs
         fresh = dict(WHEEL, upload_time_iso_8601=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         META["releases"]["3.0"] = [fresh]
         VC.begin(d); se.scan_package("good", "3.0"); VC.end()
         VC.begin(d); se.scan_package("good", "3.0"); VC.end()
-        assert scans[-2:] == [("good", "3.0"), ("good", "3.0")]
+        assert scans.count(("good", "3.0")) == 1, scans
+        VC.begin(d); v = se.scan_package("good", "3.0"); VC.end()
+        assert v.features.from_cache and v.features.release_age_hours < 1
+        import post_rules
+        assert post_rules.apply(v, "3.0", True, None, None)[1]["rule"] == "fresh_release"
+        # a day later by the registry's date, the same entry: the rule and the older version it named are gone
+        doc = json.loads(UF.read_text())
+        for k, e in doc["entries"].items():
+            if "==3.0#" in k:
+                e["v"]["features"]["safe_version"] = "2.0"
+        UF.write_text(json.dumps(doc))
+        fresh["upload_time_iso_8601"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 25 * 3600))
+        VC.begin(d); v = se.scan_package("good", "3.0"); VC.end()
+        assert v.features.from_cache and v.features.safe_version is None
+        assert post_rules.apply(v, "3.0", True, None, None)[1] is None
 
         # every finished verdict is stored (a held package is held again at once); failed and stopped scans are not
         VC.begin(d)

@@ -548,7 +548,7 @@ def _scan_package(name: str, version: str | None = None) -> Verdict:
     def finish(vulns, ml_result) -> Verdict:
         return _finish(name, meta, features, vulns, ml_result)
 
-    ck = None if _fresh(features) else _cache_key_pypi(name, meta, resolved)
+    ck = _cache_key_pypi(name, meta, resolved)
     hit = _from_cache(ck, features, "pypi", resolved)
     if hit is not None:
         return hit
@@ -666,10 +666,6 @@ def scan_replacements(items: list, workers: int = 4) -> list:
             _EXEMPT.difference_update(keys)
 
 
-def _fresh(features: ScanFeatures) -> bool:
-    return features.release_age_hours is None or features.release_age_hours < _fresh_hours()
-
-
 def _cache_key_pypi(name: str, meta: dict, version: str | None) -> str | None:
     """verdict_cache key of the file pip installs for this version (its name and SHA-256: wheel and sdist apart)."""
     try:
@@ -716,7 +712,10 @@ def _from_cache(ck: str | None, features: ScanFeatures, ecosystem: str, version:
     vulns = [] if failed else vulns
     f.osv_vulns, f.osv_max_severity = vulns, _severity_rank(vulns)
     f.osv_failed = failed
-    f.release_age_hours = features.release_age_hours    # the hour-dependent facts of now, not of the cached scan
+    # the hour-dependent facts of now, not of the cached scan: the 24-hour rule (post rule fresh_release) runs on them
+    f.release_age_hours, f.settled_version = features.release_age_hours, features.settled_version
+    if not f.osv_vulns and f.release_age_hours is not None and f.release_age_hours >= _fresh_hours():
+        f.safe_version = None                           # named because the release was under a day old; it no longer is
     f.from_cache = True
     if cached.verdict == "BLOCK":
         command_blocked()
@@ -1079,7 +1078,7 @@ def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
         features.ml = ml_result
         return compute_verdict(features)
 
-    ck = None if _fresh(features) else _cache_key_npm(name, meta, version)
+    ck = _cache_key_npm(name, meta, version)
     hit = _from_cache(ck, features, "npm", version)
     if hit is not None:
         return hit
