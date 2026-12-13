@@ -259,7 +259,7 @@ def status(folder: Path) -> str:
     if problem and none_there and failed:
         return f"not installed: the last automatic download failed ({failed[1]}). To retry now: guard_cli.py ml-install" + tail
     if problem and none_there:
-        return "not installed yet: downloaded automatically on the first PyPI check (about 9MB; AEGIS_ML=0 turns ML off)" + tail
+        return "not installed yet: downloaded automatically on the first PyPI check (about 2MB; AEGIS_ML=0 turns ML off)" + tail
     if problem:
         return f"not used: {problem} (run guard_cli.py ml-install)" + tail
     return f"installed in {folder}" + tail

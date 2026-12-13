@@ -72,7 +72,7 @@ This is a protected file, so Claude Code asks the person to approve the write; t
 another way around it. A missing or unreadable file, or an unknown value, means `user`. The person can also set the
 environment variable `AEGIS_MODE=auto` (or `user`) in their own settings; it wins over the file.
 
-The ML model is on by default: its two model files are downloaded on the first PyPI check. To turn it off, the person
+The ML model is on by default: its model file is downloaded on the first PyPI check. To turn it off, the person
 sets `AEGIS_ML=0` in their settings (nothing is downloaded), or runs
 `python3 -I "${CLAUDE_PLUGIN_ROOT}/guard_cli.py" ml-uninstall` in their own terminal (it stays off until `ml-install`).
 Do not change these yourself to get past a decision.

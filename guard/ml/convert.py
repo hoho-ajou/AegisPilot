@@ -1,7 +1,7 @@
 """
 AegisPilot ML - converts a trained scikit-learn bundle (joblib) into the JSON the guard reads (forest.py).
 
-    python convert.py BUNDLE.joblib OUT.json.gz --alert 0.2352 --review 0.2352 --log-features a,b,... [--data TEXT]
+    python convert.py BUNDLE.joblib OUT.json.gz --alert 0.3119 --review 0.3119 --log-features a,b,... [--data TEXT]
 
 Needs scikit-learn (requirements.txt: for conversion and training only). The guard itself never loads joblib/pickle.
 Floats are written as Python repr (json.dump default): no rounding, so the guard predicts exactly what scikit-learn does.
@@ -41,7 +41,7 @@ def convert(bundle, log_features, alert, review, data=""):
         "features": feats,
         "log_features": [f for f in feats if f in set(log_features)],
         "thresholds": {"alert": float(alert), "review": float(review)},
-        "age_definition": "age_days = log1p(floor((scan time UTC - first upload of the project) / 1 day))",
+        "age_definition": None,                  # no model reads the project age any more (features.NOT_MODEL_INPUTS)
         "trees": [tree_json(e) for e in m.estimators_],
         "source": {"variant": bundle.get("variant"), "trained_at": bundle.get("trained_at"), "data": data,
                    "sklearn": sklearn.__version__, "n_estimators": len(m.estimators_),

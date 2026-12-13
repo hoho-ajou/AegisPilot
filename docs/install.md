@@ -129,7 +129,7 @@ Offline, `native-install --from DIR` takes the file from a folder (still checked
 
 ## The ML model
 
-The ML models add a learned score for PyPI and npm packages. Nothing is installed for them: the guard downloads the PyPI model (two files, about 9 MB) on its first PyPI check and the npm model (one file, about 6 MB) on its first npm check, checks their SHA-256 and reads them with the Python standard library. `ml-install` downloads both. To download them ahead of time (for example before going offline), run in your own terminal:
+The ML models add a learned score for PyPI and npm packages. Nothing is installed for them: the guard downloads the PyPI model (one file, about 2 MB) on its first PyPI check and the npm model (one file, about 6 MB) on its first npm check, checks their SHA-256 and reads them with the Python standard library. `ml-install` downloads both. To download them ahead of time (for example before going offline), run in your own terminal:
 
 ```bash
 python3 <guard>/guard_cli.py ml-install
