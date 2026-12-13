@@ -55,7 +55,7 @@ def _tree_malicious(ctx, out: Outcome, tree: list, skip: set, osv_ok: bool, note
     """The resolved tree of a fresh install (no lock file) against OSV's malicious-packages records, in one batch: npm
     installs every package of it, and a malicious dependency does its harm when imported, install script or not (the
     same check the lock file gets, and every PyPI dependency gets). Returns the (name, version) pairs found."""
-    pairs = list(dict.fromkeys((d["name"], d["version"]) for d in tree if d["name"] not in skip))
+    pairs = list(dict.fromkeys((d["name"], d["version"]) for d in tree if (d["name"], d["version"]) not in skip))
     if not pairs:
         return set()
     if not osv_ok:
@@ -146,17 +146,23 @@ def script_deps(ctx, out: Outcome) -> dict | None:
         from sources import npm
         cfg = transitive.settings()
         every = bool(cfg["all_ages"])
-        skip = {n for n, _ in names}
+        skip: set = set()                  # (name, version) the command itself installs, scanned as named packages: the
+        #                                    same name at another version is another copy in node_modules
         if scan_engine.COMMAND_STOP.is_set():
             return {"notes": [scan_engine.COMMAND_STOP_NOTE]}
         tree: list = []
         off: list = []
         if from_lock is not None:          # with all_ages every locked entry, "script" saying which have install scripts
-            found, notes = [d for d in from_lock if d["name"] not in skip], []
+            named = {n for n, _ in names}
+            skip = {(n, str(s)) for n, s in names}
+            found, notes = [d for d in from_lock if (d["name"], d["version"]) not in skip
+                            and (d.get("via") or d["name"] not in named)], []        # a top-level entry is the named one
             found.sort(key=lambda d: not d.get("script", True))           # install scripts first (a stable sort)
         else:
             found, notes = npm.install_script_deps(names, _t.monotonic() + NPM_TREE_SECONDS, skip, resolved=tree,
                                                    off_registry=off)
+            skip = {(d["name"], d["version"]) for d in tree if not d.get("via")}
+            found = [d for d in found if (d["name"], d["version"]) not in skip]
         _off_registry_records(out, off)
         malicious = _tree_malicious(ctx, out, tree, skip, osv_ok, notes)
         found = [d for d in found if (d["name"], d["version"]) not in malicious]      # already BLOCK: no scan needed
@@ -182,7 +188,7 @@ def script_deps(ctx, out: Outcome) -> dict | None:
             have = {(d["name"], d["version"]) for d in found} | set(malicious)
             for d in tree:
                 key = (d["name"], d["version"])
-                if d["name"] not in skip and key not in have:
+                if key not in skip and key not in have:
                     have.add(key)
                     found.append({**d, "script": False})
             if len(found) > cfg["max_scans"]:
@@ -217,7 +223,7 @@ def script_deps(ctx, out: Outcome) -> dict | None:
             info["all_ages"] = True
             info["selected"] = len(found)
         if from_lock is None:
-            info["tree_osv_checked"] = len({(d["name"], d["version"]) for d in tree if d["name"] not in skip}) if osv_ok else 0
+            info["tree_osv_checked"] = len({(d["name"], d["version"]) for d in tree} - skip) if osv_ok else 0
             info["tree_malicious"] = len(malicious)
         return info
     except Exception as e:

@@ -880,7 +880,9 @@ def install_script_deps(roots: list[tuple[str, str | None]], deadline: float, sk
                         resolved: list | None = None, off_registry: list | None = None) -> tuple[list[dict], list[str]]:
     """([{name, version, via}] of packages in the dependency tree of `roots` (name, spec) whose resolved version has an
     install script, [notes]). The tree is resolved like npm does for a fresh install (dependencies + optionalDependencies,
-    highest version in range); `skip` = names already scanned. Stops at TREE_MAX_PACKAGES or `deadline` (noted).
+    highest version in range; a package that is itself one of `roots` is not fetched again when the version named there
+    fits the range, and is another copy in the tree when it does not). `skip` = names, or (name, version) pairs, already
+    scanned. Stops at TREE_MAX_PACKAGES or `deadline` (noted).
     `resolved`, when given, receives every {name, version, via} of the tree (for the OSV check of the whole tree).
     `off_registry`, when given, receives {name, spec, host, of, via} for each dependency fetched from a URL or a git
     repository, github / gitlab / bitbucket included (off_registry_source, hosted_git_source): npm installs it, the
@@ -892,7 +894,18 @@ def install_script_deps(roots: list[tuple[str, str | None]], deadline: float, sk
     names: set = set()                    # distinct packages - what the limit counts
     found: list[dict] = []
     notes: list[str] = []
+    roots = list(dict.fromkeys(tuple(r) for r in roots))
     queue = [(n, s, None) for n, s in roots]
+    root_names = {n for n, _ in roots}
+    roots_left = set(roots)               # until their versions are known, a dependency on one of them waits
+    root_versions: dict = {}              # name -> versions the roots install
+    waiting: list = []
+
+    def root_fits(name, spec) -> bool:
+        try:
+            return any(pick_version({"versions": {v: {}}}, spec) == v for v in root_versions.get(name, ()))
+        except Exception:
+            return False
     meta_cache: dict = {}
 
     def resolve(name, spec):
@@ -904,10 +917,19 @@ def install_script_deps(roots: list[tuple[str, str | None]], deadline: float, sk
 
     with ThreadPoolExecutor(TREE_WORKERS) as pool:
         running: dict = {}
-        while queue or running:
+        while queue or running or waiting:
+            if waiting and not roots_left:
+                queue, waiting = waiting + queue, []
             while queue and len(running) < TREE_WORKERS * 2:
                 name, spec, via = queue.pop(0)
+                if via is not None and name in root_names:
+                    if roots_left:
+                        waiting.append((name, spec, via))
+                        continue
+                    if root_fits(name, spec):
+                        continue                  # npm keeps the copy the command installs
                 if (name, spec) in seen or not valid_name(name):
+                    roots_left.discard((name, spec))
                     continue
                 if name not in names and len(names) >= TREE_MAX_PACKAGES:
                     notes.append(f"many dependencies: only the first {TREE_MAX_PACKAGES} distinct packages checked")
@@ -915,8 +937,10 @@ def install_script_deps(roots: list[tuple[str, str | None]], deadline: float, sk
                     break
                 seen.add((name, spec))
                 names.add(name)
-                running[pool.submit(resolve, name, spec)] = (name, via)
+                running[pool.submit(resolve, name, spec)] = (name, spec, via)
             if not running:
+                if waiting and not roots_left:
+                    continue
                 break
             left = deadline - time.monotonic()
             if left <= 0:
@@ -924,16 +948,20 @@ def install_script_deps(roots: list[tuple[str, str | None]], deadline: float, sk
                 break
             done, _ = wait(list(running), timeout=left, return_when=FIRST_COMPLETED)
             for fut in done:
-                name, via = running.pop(fut)
+                name, spec, via = running.pop(fut)
+                if via is None:
+                    roots_left.discard((name, spec))
                 try:
                     version, info, modified = fut.result()
                 except Exception:
                     continue                      # an unreadable dependency: npm itself would fail on it
                 if not version or not fits_platform(info):
                     continue                      # npm skips a package built for another OS / CPU (and its tree)
+                if via is None:
+                    root_versions.setdefault(name, []).append(version)
                 if resolved is not None:
                     resolved.append({"name": name, "version": version, "via": via, "modified": modified})
-                if info.get("hasInstallScript") and name not in skip:
+                if info.get("hasInstallScript") and name not in skip and (name, version) not in skip:
                     found.append({"name": name, "version": version, "via": via})
                 for key in ("dependencies", "optionalDependencies"):
                     for dep, dspec in (info.get(key) or {}).items() if isinstance(info.get(key), dict) else []:
@@ -1008,7 +1036,7 @@ def recent_releases(tree: list[dict], days: int, deadline: float, skip: set | No
     cands, notes = [], []
     for d in tree:
         m = when(d.get("modified"))
-        if d["name"] in skip or (m is not None and m < cut):
+        if d["name"] in skip or (d["name"], d["version"]) in skip or (m is not None and m < cut):
             continue                              # unchanged for longer than `days`: no recent version
         cands.append(d)
     cands = list({(d["name"], d["version"]): d for d in cands}.values())
