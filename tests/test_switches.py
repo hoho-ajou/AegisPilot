@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory() as t:
                        text=True, env=env)
     assert p.stdout.strip() and json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask", p.stdout + p.stderr
     # the settings file is how the user switches a check off; the environment stays ignored
-    (home / ".aegis").mkdir(parents=True)
+    (home / ".aegis").mkdir(parents=True, exist_ok=True)
     (home / ".aegis" / "config.json").write_text(json.dumps({"env": {"AEGIS_MCP_SCAN": "0"}}))
     p = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, env=env)
     assert "'AEGIS_MCP_SCAN': '0'" in p.stdout and "'AEGIS_RULES_DIR': None" in p.stdout, p.stdout
