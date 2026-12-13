@@ -410,6 +410,9 @@ class BridgeAndDisplay(unittest.TestCase):
         self.assertEqual((r["model"], r["level"]), ("ml_full", "review"), p.stderr)
         # checked on its first read, then kept as NPZ (the .json.gz removed); the next run reads the NPZ
         self.assertTrue((d / "full.npz").is_file() and not (d / "full.json.gz").exists())
+        # the NPZ alone counts as installed: the model is not downloaded a second time
+        self.assertTrue(self.b.installed())
+        self.assertIsNone(self.i.check_models(d))
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=self.tmp.name)
         self.assertEqual(json.loads(p.stdout)["level"], "review", p.stderr)
         # a model file that differs from models.json is refused before it is ever kept

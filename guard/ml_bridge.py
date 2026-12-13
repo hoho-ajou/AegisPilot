@@ -53,11 +53,13 @@ def timeout() -> int:
 
 
 def installed() -> bool:
-    """The model files of models.json are there (not yet checked against their hashes)."""
+    """The model files of models.json are there (not yet checked against their hashes), as downloaded or as the NPZ that
+    ml/forest.load keeps in place of a file it has read once."""
     try:
         import ml_install
         models = ml_install.spec()["models"]
-        return all((models_dir() / m["file"]).is_file() for m in models.values())
+        return all((models_dir() / m["file"]).is_file()
+                   or ml_install._npz_source(models_dir() / m["file"]) == m["sha256"] for m in models.values())
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
