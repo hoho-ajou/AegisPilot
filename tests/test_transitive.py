@@ -200,6 +200,38 @@ class GuardCore(unittest.TestCase):
         self.assertFalse(transitive.builds_from_source({"releases": {"1.0": [sdist, wheel]}}, "1.0"))
         self.assertFalse(transitive.builds_from_source({"releases": {}}, "1.0"))
 
+    def test_a_dependency_pinned_in_the_command_keeps_that_version(self):
+        """`pip install app idna==3.21`: pip installs 3.21 only, so the newest 3.22 is not checked (nor held for its
+        age), although idna itself has no dependencies."""
+        from sources import pypi
+        wheel = lambda n, v: [{"filename": f"{n}-{v}-py3-none-any.whl", "packagetype": "bdist_wheel", "url": "u",   # noqa: E731
+                               "size": 10, "upload_time_iso_8601": "2024-01-01T00:00:00Z"}]
+        metas = {"app": {"info": {"version": "1"}, "releases": {"1": wheel("app", "1")}},
+                 "idna": {"info": {"version": "3.22"}, "releases": {v: wheel("idna", v) for v in ("3.21", "3.22")}}}
+        needs = {"app": [{"name": "idna", "spec": ">=2.5,<4", "extras": []}], "idna": []}
+        saved = (pypi.metadata, collect.fetch_release, collect.fetch_requires)
+        try:
+            pypi.metadata = lambda n: metas[n]
+            collect.fetch_release = lambda *a, **k: {}
+            collect.fetch_requires = lambda n, *a, **k: list(needs[n])
+
+            def walked(*packages):
+                class P:
+                    lock_pins = {}
+                P.packages = list(packages)
+                results = []
+                for n, v in packages:
+                    f = se.ScanFeatures(name=n, version=v, resolved_version=v, fetch_ok=True)
+                    f.dependencies = list(needs[n])
+                    results.append(se.Verdict("ALLOW", 0.0, [], f))
+                early, scanned = check_pypi._early_direct(P), check_pypi._direct_list(P, results)
+                self.assertTrue(check_pypi._same_direct(early, scanned))
+                return [[(r["name"], r["version"]) for r in transitive.walk(d, pypi.metadata)[0]] for d in (early, scanned)]
+            self.assertEqual(walked(("app", "1")), [[("idna", "3.22")]] * 2)
+            self.assertEqual(walked(("app", "1"), ("idna", "3.21")), [[]] * 2)
+        finally:
+            pypi.metadata, collect.fetch_release, collect.fetch_requires = saved
+
     def test_failure_never_raises(self):
         saved = transitive.walk
         try:
