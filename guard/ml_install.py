@@ -2,7 +2,7 @@
 AegisPilot - installs the ML model (guard/ml) for this user: on the first PyPI check (auto_install), or ahead of time
 with `guard_cli.py ml-install`.
 
-  ~/.aegis/ml/models: the two model files of ml/models.json (JSON, read by the standard library only), downloaded from
+  ~/.aegis/ml/models: the model files of ml/models.json (JSON, read by the standard library only), downloaded from
   the GitHub release named there, or copied from a folder (--from DIR, e.g. offline). A file whose SHA-256 differs from
   models.json is refused. Nothing else is installed: no environment, no pip.
 

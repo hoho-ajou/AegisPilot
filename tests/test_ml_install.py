@@ -20,9 +20,9 @@ with tempfile.TemporaryDirectory() as t:
     import ml_bridge  # noqa: E402
     import ml_install  # noqa: E402
 
-    # the shipped list names two models with their SHA-256, downloaded from an https release
+    # the shipped list names the PyPI model with its SHA-256, downloaded from an https release
     real = ml_install.spec()
-    assert set(real["models"]) == {"full", "meta"} and real["release_url"].startswith("https://github.com/")
+    assert set(real["models"]) == {"full"} and real["release_url"].startswith("https://github.com/")
     assert all(len(m["sha256"]) == 64 for m in real["models"].values())
 
     # not installed: on by default, downloaded on first use. Offline here: the download fails, the check goes on with

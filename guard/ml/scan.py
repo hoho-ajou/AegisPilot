@@ -8,14 +8,14 @@ reasons a developer is shown.
     python3 -I scan.py demo 0.1.0 --artifact demo-0.1.0.tar.gz --meta meta.json   # no PyPI at all (demo / offline)
     python3 -I scan.py left-pad 1.3.0 --ecosystem npm --dir ./left-pad-1.3.0.tgz.unpacked --json   # npm (unpacked)
 
-Standard library only: guard/ml_bridge.py runs it with the guard's own python3 (-I) as a separate process. The models
-are the full model when the code could be read and the metadata model otherwise (loaded only then); --models names
-their folder. Each model file is loaded only after its SHA-256 matches models.json (forest.load).
+Standard library only: guard/ml_bridge.py runs it with the guard's own python3 (-I) as a separate process. A release
+whose code could not be read gets no ML verdict (the rules still check it); --models names the folder of the model
+files. Each model file is loaded only after its SHA-256 matches models.json (forest.load), and a model that reads the
+age or the version count is refused (NOT_MODEL_INPUTS).
 
 Two stages:
-  full  score >= alert threshold and a code behavior signal (a SEVERE feature present, or another BEHAVIOR feature
-        present with a positive SHAP contribution) -> review; an alert without one -> note
-  meta  score >= review threshold -> review; >= alert threshold -> note
+  score >= alert threshold and a code behavior signal (a SEVERE feature present, or another BEHAVIOR feature
+  present with a positive SHAP contribution) -> review; an alert without one -> note
 SHAP (TreeSHAP) runs only for an alert.
 
 npm (--ecosystem npm): the npm models of models.json's "npm" block, with the features of npm_features.py. They read
@@ -57,10 +57,12 @@ def _load(kind):
         m = model_entry(kind)
         model = forest.load(Path(MODELS_DIR) / m["file"], m["sha256"])
         if kind.startswith("npm_"):
-            import npm_features as NF
-            used = [f for f in NF.NOT_MODEL_INPUTS if f in model.features]
-            if used:
-                raise forest.ModelError(f"{m['file']}: reads {', '.join(used)}, which are not npm model inputs")
+            from npm_features import NOT_MODEL_INPUTS
+        else:
+            from features import NOT_MODEL_INPUTS
+        used = [f for f in NOT_MODEL_INPUTS if f in model.features]
+        if used:
+            raise forest.ModelError(f"{m['file']}: reads {', '.join(used)}, which are not model inputs")
         _cache[kind] = model
     return _cache[kind]
 
@@ -136,9 +138,9 @@ def _item(f, raw, c=None, desc=None):
     return {"feature": f, "value": v, "contribution": None if c is None else round(float(c), 3), "desc": d(v)}
 
 
-def judge(model, raw, two_stage, severe=SEVERE, behavior=BEHAVIOR, present=_present, desc=None, top_k=3, exact=False):
+def judge(model, raw, severe=SEVERE, behavior=BEHAVIOR, present=_present, desc=None, top_k=3, exact=False):
     """Score, level and reasons of one feature dict with one model (shared by PyPI and npm).
-    two_stage: review needs a code behavior signal (models that read the code); otherwise review >= review threshold.
+    An alert is a review only with a code behavior signal, a note without one.
     exact: the contributions by exact TreeSHAP (the detailed report: this file run as a command); otherwise the
     approximate ones (forest.shap_approx), the ML owner's choice for a decision (2026-12-05: 137 of 138 alerts gave
     the same verdict, the other one fewer false alarms, against 16-24 s per alert). A severe signal counts whatever its
@@ -166,10 +168,7 @@ def judge(model, raw, two_stage, severe=SEVERE, behavior=BEHAVIOR, present=_pres
     else:
         # 3) passed, but with a severe signal: reported as a note without contributions (the verdict stays)
         notes = [_item(f, raw, None, desc) for f in severe if f in model.features and present(f, raw)]
-    if two_stage:
-        level = ("review" if code_behavior else "note") if alert else "pass"
-    else:
-        level = "review" if score >= th["review"] else "note" if alert else "pass"
+    level = ("review" if code_behavior else "note") if alert else "pass"
     return {"ml_score": round(score, 3), "ml_score_exact": score, "threshold": th["alert"],
             "contributions": "exact" if exact else "approximate",
             "review_threshold": th["review"], "alert": alert, "level": level,
@@ -193,14 +192,17 @@ def scan(name, version=None, artifact_path=None, top_k=3, meta_path=None, handof
         feat = compute_local(name, version or "0.0.0", meta, artifact_path=artifact_path)
     else:
         feat = compute(name, version, artifact_path=artifact_path, now=now)
-    kind = "full" if feat["code_ok"] else "meta"
-    model = _load(kind)
-    j = judge(model, feat["raw"], two_stage=kind == "full", top_k=top_k, exact=exact)
+    if not feat["code_ok"]:                    # the package profile alone never decides: no ML verdict, quietly
+        return {"package": feat["package"], "version": feat["version"], "skipped": True,
+                "error": f"the code was not read ({feat['code_source'] or 'no release file'})",
+                "elapsed_sec": round(time.perf_counter() - t0, 2)}
+    model = _load("full")
+    j = judge(model, feat["raw"], top_k=top_k, exact=exact)
     return {
         "package": feat["package"], "version": feat["version"],
         **j,
-        "model": f"ml_{kind}",
-        "code_analyzed": feat["code_ok"],
+        "model": "ml_full",
+        "code_analyzed": True,
         "code_source": feat["code_source"],
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
@@ -282,7 +284,7 @@ def scan_npm(name, version, pkg_dir, packument_path=None, now=None, top_k=3, off
                 "error": f"no npm model without the registry document ({why or 'not read'})",
                 "elapsed_sec": round(time.perf_counter() - t0, 2)}
     model = _load(kind)
-    j = judge(model, feat["raw"], two_stage=True, severe=NF.SEVERE, behavior=NF.BEHAVIOR, present=_npm_present, exact=exact,
+    j = judge(model, feat["raw"], severe=NF.SEVERE, behavior=NF.BEHAVIOR, present=_npm_present, exact=exact,
               desc=NPM_DESC, top_k=top_k)
     return {
         "package": name, "version": version or feat["version"],
@@ -296,9 +298,11 @@ def scan_npm(name, version, pkg_dir, packument_path=None, now=None, top_k=3, off
 
 
 def _print_human(r):
+    if r.get("skipped"):
+        print(f"[AegisPilot ML] {r['package']}: no ML verdict, {r['error']}")
+        return
     status = {"review": "REVIEW: risk detected (ML), may be an unknown malicious package",
-              "note": "note: score above the alert threshold, but no risky behavior in the code" if r["model"] != "ml_meta"
-                      else "note: metadata score above the alert threshold, below the review threshold",
+              "note": "note: score above the alert threshold, but no risky behavior in the code",
               "pass": "passed: no strong risk signal"}[r["level"]]
     print(f"\n[AegisPilot ML] {r['package']}{'@' if r.get('ecosystem') == 'npm' else '=='}{r['version']}")
     print(f"  ml_score  : {r['ml_score']:.3f}  (alert at {r['threshold']:.4f}, review at {r['review_threshold']:.4f})")
