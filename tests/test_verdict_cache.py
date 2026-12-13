@@ -113,13 +113,6 @@ try:
         VC.put(VC.key("pypi", "stopped", "1.0", "x.whl:3"), se.Verdict("NEEDS_HUMAN_REVIEW", 0.5, [], stopped))
         assert VC.get(k3) is None and VC.get(VC.key("pypi", "stopped", "1.0", "x.whl:3")) is None
 
-        # auto mode "as is": the same held versions within 30 minutes, then the hold has to come again
-        hk = ["pypi:bad==1.0"]
-        assert not VC.held_before(hk)
-        VC.note_held(hk)
-        assert VC.held_before(hk) and not VC.held_before(hk + ["pypi:other==1.0"])
-        VC.forget_held(hk)
-        assert not VC.held_before(hk)
         VC.end()
 
         # a damaged file is a miss, never a crash; AEGIS_CACHE=0 turns it off
@@ -134,8 +127,7 @@ finally:
     pypi.metadata, se._scan_release, se.query_osv = saved
 print("verdict_cache: all cases passed")
 
-# the decision: auto mode goes ahead when the same held version comes back within 30 minutes (once), user mode asks
-# every time, a BLOCK never goes ahead
+# the decision: a held install sent again is held again, whatever held it: auto mode refuses, user mode asks, every time
 import guard_core  # noqa: E402
 
 
@@ -143,7 +135,10 @@ def fake_scan(items, budget=None, workers=None):
     out = []
     for n, v in items:
         f = se.ScanFeatures(name=n, version=v, resolved_version=v, fetch_ok=True)
-        verdict = {"held": "NEEDS_HUMAN_REVIEW", "evil": "BLOCK"}.get(n, "ALLOW")
+        verdict = {"held": "NEEDS_HUMAN_REVIEW", "code": "NEEDS_HUMAN_REVIEW", "evil": "BLOCK"}.get(n, "ALLOW")
+        f.verdict_rules = {"held": ["known_vulnerability"], "code": ["download_exec@import"]}.get(n, [])
+        if n == "new":
+            f.release_age_hours = 2.0
         out.append(se.Verdict(verdict, 0.5, ["test hold"], f))
     return out
 
@@ -153,7 +148,7 @@ guard_core.scan_packages = fake_scan
 import post_rules  # noqa: E402
 post_rules.osv_reachable = lambda *a, **k: True
 try:
-    for mode, expect in (("auto", ["refuse", "allow", "refuse"]), ("user", ["confirm", "confirm", "confirm"])):
+    for mode, expect in (("auto", ["refuse", "refuse", "refuse"]), ("user", ["confirm", "confirm", "confirm"])):
         with tempfile.TemporaryDirectory() as d:
             Path(d, ".aegis").mkdir()
             Path(d, ".aegis", "policy.json").write_text(json.dumps({"mode": mode}))
@@ -164,24 +159,28 @@ try:
         Path(d, ".aegis", "policy.json").write_text(json.dumps({"mode": "auto"}))
         got = [guard_core.check_command("pip install evil==1.0", d).action for _ in range(2)]
         assert got == ["refuse", "refuse"], got
-        r = guard_core.check_command("pip install held==1.0", d)
-        r2 = guard_core.check_command("pip install held==1.0", d)
-        assert r2.action == "allow" and "went ahead" in r2.notice, r2
+        for pkg in ("held", "code", "new"):                 # a known vulnerability, its code, under a day old
+            for c in ("pip download", "pip install", "pip install", "pip install"):
+                r = guard_core.check_command(f"{c} {pkg}==1.0", d)
+                assert r.action == "refuse" and "the same install is refused again" in r.reason, (pkg, r)
+                assert "within 30 minutes" not in r.reason and "ack id" not in r.reason, (pkg, r)
+        os.environ["AEGIS_CACHE"] = "0"                           # the same with the verdict cache off
+        try:
+            for _ in range(2):
+                r = guard_core.check_command("pip install held==1.0", d)
+                assert r.action == "refuse" and "ack id" not in r.reason, r
+        finally:
+            os.environ.pop("AEGIS_CACHE")
 finally:
     guard_core.scan_packages = keep
 print("verdict_cache decisions: all cases passed")
 
-# two hooks at the same time (parallel tool calls): both sets of entries survive, each with its own expiry, and a
-# hold one of them used up stays used up
+# two hooks at the same time (parallel tool calls): both sets of entries survive, each with its own expiry
 with tempfile.TemporaryDirectory() as d:
-    VC.begin(d)
-    VC.note_held(["pypi:a==1"])
-    VC.end()
-    VC.begin(d)                                                     # hook B reads the file (a==1 held)
+    VC.begin(d)                                                     # hook B reads the file
     snapshot_b = json.loads(json.dumps(VC._state["doc"]))
     VC.end()
-    VC.begin(d)                                                     # hook A uses up the hold and adds an entry
-    VC.forget_held(["pypi:a==1"])
+    VC.begin(d)                                                     # hook A adds an entry
     VC.put(VC.key("pypi", "x", "1.0", "x.whl:1"), se.Verdict("ALLOW", 0.0, [], se.ScanFeatures(name="x", version="1.0", fetch_ok=True)))
     VC.end()
     VC.begin(d)                                                     # hook B ends later with its older view + its entry
@@ -190,12 +189,8 @@ with tempfile.TemporaryDirectory() as d:
     VC.end()
     doc = json.loads(UF.read_text())
     assert {"pypi:x==1.0#x.whl:1", "pypi:y==1.0#y.whl:1"} <= set(doc["entries"]), doc["entries"].keys()
-    VC.begin(d)
-    assert not VC.held_before(["pypi:a==1"]), doc["held"]
-    VC.end()
 
-# auto mode, a hold with no name and version (an index the guard cannot scan): the same command again goes ahead;
-# the same command held for something else is a new hold
+# auto mode, a hold with no name and version (an index the guard cannot scan): stays refused
 keep = guard_core.scan_packages
 guard_core.scan_packages = fake_scan
 try:
@@ -204,8 +199,8 @@ try:
         Path(d, ".aegis", "policy.json").write_text(json.dumps({"mode": "auto"}))
         c = "pip install --index-url https://evil.example/simple good==2.0"
         first = guard_core.check_command(c, d)
-        assert first.action == "refuse" and "same install again" in first.reason, first
-        assert guard_core.check_command(c, d).action == "allow"
+        assert first.action == "refuse" and "refused again" in first.reason, first
+        assert guard_core.check_command(c, d).action == "refuse"
         other = "pip install --index-url https://other.example/simple good==2.0"
         assert guard_core.check_command(other, d).action == "refuse"
 finally:
@@ -222,7 +217,7 @@ with tempfile.TemporaryDirectory() as d:
     VC.end()
 print("verdict_cache merge and holds: all cases passed")
 
-# per user: a verdict found in one project is reused in another; auto mode's holds stay with their project
+# per user: a verdict found in one project is reused in another
 scans.clear()
 UF.unlink(missing_ok=True)                 # earlier cases left good==2.0 in the user cache
 saved2 = (pypi.metadata, se._scan_release, se.query_osv)
@@ -231,13 +226,10 @@ try:
     se._scan_release = fake_release
     se.query_osv = lambda name, version, *a: []
     with tempfile.TemporaryDirectory() as p1, tempfile.TemporaryDirectory() as p2:
-        VC.begin(p1); se.scan_package("good", "2.0"); VC.note_held(["pypi:bad==1.0"]); VC.end()
+        VC.begin(p1); se.scan_package("good", "2.0"); VC.end()
         VC.begin(p2); v = se.scan_package("good", "2.0")
         assert v.features.from_cache and scans == [("good", "2.0")], scans      # scanned once, in p1
-        assert not VC.held_before(["pypi:bad==1.0"])                             # p1's hold is not p2's
         VC.end()
-        VC.begin(p1); assert VC.held_before(["pypi:bad==1.0"]); VC.end()
-        assert "entries" not in json.loads((Path(p1) / ".aegis/cache/verdicts.json").read_text())
 finally:
     pypi.metadata, se._scan_release, se.query_osv = saved2
 print("verdict_cache per user: all cases passed")

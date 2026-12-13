@@ -18,8 +18,7 @@ run after the scan (vulnerabilities, a fresh release, the allow / deny lists) ru
 ML switched on or off empties the cache.
 
 Verdicts and npm publish times are kept per user, in ~/.aegis/cache/verdicts.json: the same file installed in another
-project is not scanned again. What auto mode remembers about the agent's own holds (held_before / note_held) stays per
-project, in <project>/.aegis/cache/verdicts.json. Both are protected paths (writing them through the agent's tools asks
+project is not scanned again. It is a protected path (writing it through the agent's tools asks
 the person). An agent able to plant an entry by other means can already run code that installs around the guard; the
 entries are plain JSON (never pickle), and the OSV check still runs on a planted one.
 """
@@ -127,9 +126,8 @@ def begin(project_dir) -> None:
         user = _read(user_base()) or {}
         if user.get("fp") != fp:
             user = {}                                   # another guard, rules or models: start empty
-        proj = _read(Path(project_dir) / ".aegis") or {}
         doc = {"fp": fp, "entries": dict(user.get("entries") or {}), "times": dict(user.get("times") or {}),
-               "aux": dict(user.get("aux") or {}), "held": dict(proj.get("held") or {})}
+               "aux": dict(user.get("aux") or {})}
         _state.update(dir=str(project_dir), doc=doc, fp=fp)
 
 
@@ -137,15 +135,11 @@ def _merge(mine: dict, theirs: dict | None, now: float) -> dict:
     """The file as it is now (other hooks may have written it since this one read it) and this command's view, merged:
     every entry keeps its own time and expires on its own; the newer of two wins."""
     if not theirs or theirs.get("fp") != mine.get("fp"):
-        theirs = {"entries": {}, "held": {}}
+        theirs = {"entries": {}}
     entries = dict(theirs.get("entries") or {})
     for k, e in (mine.get("entries") or {}).items():
         if k not in entries or float(e.get("t", 0)) >= float(entries[k].get("t", 0)):
             entries[k] = e
-    held = dict(theirs.get("held") or {})          # time noted; -time = used up then (the newer one wins)
-    for k, t in (mine.get("held") or {}).items():
-        if abs(float(t)) >= abs(float(held.get(k, 0))):
-            held[k] = t
     times = dict(theirs.get("times") or {})
     for k, e in (mine.get("times") or {}).items():
         if k not in times or float(e.get("t", 0)) >= float(times[k].get("t", 0)):
@@ -156,10 +150,9 @@ def _merge(mine: dict, theirs: dict | None, now: float) -> dict:
             aux[k] = e
     aux = {k: e for k, e in aux.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
     entries = {k: e for k, e in entries.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
-    held = {k: t for k, t in held.items() if now - abs(float(t)) < AS_IS_SECONDS}
     times = {k: e for k, e in times.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
     return {"fp": mine.get("fp"), "entries": dict(sorted(entries.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES]),
-            "held": held, "times": dict(sorted(times.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES]),
+            "times": dict(sorted(times.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES]),
             "aux": dict(sorted(aux.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES])}
 
 
@@ -189,8 +182,7 @@ def _write(base: Path, part: dict) -> None:
 
 
 def end() -> None:
-    """Merge what this command added into the files and close: verdicts and publish times per user, auto mode's holds
-    per project."""
+    """Merge what this command added into the user's file and close."""
     with _lock:
         d, doc, dirty = _state["dir"], _state["doc"], _state["dirty"]
         _state.update(dir=None, doc=None, dirty=False, fp=None)
@@ -198,8 +190,6 @@ def end() -> None:
         return
     _write(user_base(), {"fp": doc.get("fp"), "entries": doc.get("entries") or {}, "times": doc.get("times") or {},
                          "aux": doc.get("aux") or {}})
-    if doc.get("held"):
-        _write(Path(d) / ".aegis", {"fp": doc.get("fp"), "held": doc.get("held") or {}})
 
 
 def key(ecosystem: str, name: str, version: str | None, file_id: str | None) -> str | None:
@@ -248,58 +238,6 @@ def put(k: str | None, verdict) -> None:
         if _state["doc"] is None:
             return
         _state["doc"]["entries"][k] = {"t": time.time(), "v": v}
-        _state["dirty"] = True
-
-
-AS_IS_SECONDS = 30 * 60      # auto mode: a held version sent again within this time is the agent going ahead as is
-
-def held_key(rec: dict) -> str | None:
-    """A held package of a decision record: ecosystem, name, version (what the agent sends again to go ahead)."""
-    name, version = str(rec.get("package") or ""), str(rec.get("version") or "")
-    if not name or not version:
-        return None
-    eco = rec.get("ecosystem") or "pypi"
-    # PyPI names are compared normalized (PEP 503); npm's `foo.bar`, `foo_bar` and `foo-bar` are different packages
-    return f"{eco}:{re.sub(r'[-_.]+', '-', name).lower() if eco == 'pypi' else name}=={version}"
-
-
-def held_before(keys: list) -> bool:
-    """Every one of these held packages was held (and shown to the agent) by an earlier command within AS_IS_SECONDS."""
-    if not keys or None in keys:
-        return False
-    with _lock:
-        held = ((_state["doc"] or {}).get("held") or {})
-    now = time.time()
-    try:
-        return all(k in held and float(held[k]) > 0 and now - float(held[k]) < AS_IS_SECONDS for k in keys)
-    except (TypeError, ValueError):
-        return False
-
-
-def note_held(keys: list) -> None:
-    """Remember that these packages were held and shown to the agent now (auto mode)."""
-    with _lock:
-        doc = _state["doc"]
-        if doc is None:
-            return
-        held = doc.setdefault("held", {})
-        now = time.time()
-        for k in keys:
-            if k:
-                held[k] = now
-        doc["held"] = {k: t for k, t in held.items() if now - abs(float(t)) < AS_IS_SECONDS}
-        _state["dirty"] = True
-
-
-def forget_held(keys: list) -> None:
-    """A held package the agent went ahead with: not passed again by the same rule without a new hold."""
-    with _lock:
-        doc = _state["doc"]
-        if doc is None:
-            return
-        now = time.time()
-        for k in keys:
-            doc.setdefault("held", {})[k] = -now        # used up now (kept, so an older copy elsewhere cannot revive it)
         _state["dirty"] = True
 
 

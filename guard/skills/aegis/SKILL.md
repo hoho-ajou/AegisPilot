@@ -62,8 +62,8 @@ Paths explain a decision; they never change it.
 
 Two modes, chosen per project:
 - `user` (default): every REVIEW is the person's approval dialog; a BLOCK is refused and the person sees the guard's notice.
-- `auto` (for unattended runs): a REVIEW comes to you as an evidence card and you decide; a BLOCK stays refused (use
-  another package or version, or go on without it). Either way you report a one-line summary.
+- `auto` (for unattended runs): a held install (REVIEW or BLOCK) stays refused: use another package or version, or go on
+  without it. Either way you report a one-line summary.
   Changes to the guard itself still need the person in both modes.
 
 To switch when the user asks, write `"mode"` into `<project>/.aegis/policy.json`, keeping any other keys in it (allow and

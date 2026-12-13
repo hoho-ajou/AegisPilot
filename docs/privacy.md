@@ -39,7 +39,6 @@ Downloaded files are unpacked into a temporary folder, read as text and deleted.
 | `.aegis/attack_paths.json`, `.aegis/attack_paths/<decision id>.json` | install decisions; `guard_cli.py paths` | attack paths for the decision |
 | `.aegis/osv/` | `guard_cli.py paths --judge` | OSV advisory texts for the agent to quote |
 | `.aegis/reports/*.md` | every BLOCK; `guard_cli.py report --format md` | a Markdown report of the decision |
-| `.aegis/cache/verdicts.json` | auto mode, when an install is held | the held packages the agent was shown in the last 30 minutes (so the same install sent again goes ahead once) |
 | `.aegis/policy.json` | only when you create it | mode, allow and deny lists |
 
 `.aegis-ai/cve_judgments.json` is written by the agent during `paths --judge`, not by the guard.

@@ -102,12 +102,13 @@ direct.download = download_of(wheel_bytes("import base64\nexec(base64.b64decode(
 v = se.scan_direct(P("https://h.example/x-1.0-py3-none-any.whl"))
 assert v.verdict == "NEEDS_HUMAN_REVIEW" and "download_exec@import" in v.features.verdict_rules, (v.verdict, v.reasons)
 
-# the decision: a git source held for its code is a REVIEW (auto mode: refused once with an ack id), a source that cannot be
+# the decision: a git source held for its code is a REVIEW (auto mode: refused, no ack), a source that cannot be
 # fetched is "not scanned"
 direct.checkout = repo_with({"setup.py": EVIL_SETUP})
 with tempfile.TemporaryDirectory() as d:
     r = guard_core.check_command("pip install git+https://github.com/o/r@v1", d)
-    assert r.action == "refuse" and "run the same install again, unchanged" in r.reason, r      # the agent may go ahead
+    assert r.action == "refuse" and "the same install is refused again" in r.reason and "ack id" not in r.reason, r
+    assert guard_core.check_command("pip install git+https://github.com/o/r@v1", d).action == "refuse"
     rec = json.loads(Path(d, ".aegis", "last_review.json").read_text())["packages"][0]
     assert rec["direct_source"] == "https://github.com/o/r@v1" and rec["verdict"] == "NEEDS_HUMAN_REVIEW", rec
 

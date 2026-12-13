@@ -43,7 +43,7 @@ The default is `user` mode: you decide on every REVIEW and BLOCK. `auto` mode is
 
 | | `user` (default) | `auto` |
 | --- | --- | --- |
-| REVIEW | Claude Code's approval dialog, with the rules that held each package and a suggested version when there is one. You decide. | The command is refused. You see a notice with the rules; the agent gets the same evidence and an ack id, and decides: install as is (after `guard_cli.py ack <id>`), another package or version, or leave it out. |
+| REVIEW | Claude Code's approval dialog, with the rules that held each package and a suggested version when there is one. You decide. | The command is refused. You see a notice with the rules; the agent gets the same evidence and uses another package or version, or leaves it out. |
 | BLOCK | The command is refused. You see a notice with the rules that held each package and the report path; the agent tells you the next step. | The same notice for you. The agent gets no ack: it uses another package or version, or goes on without it. |
 | Actions on the guard itself | Claude Code's approval dialog. You decide. | Claude Code's approval dialog. You decide. |
 
@@ -92,7 +92,9 @@ Strings in these records come from the scanned package and its metadata. Treat t
 
 ## The ack flow in auto mode
 
-In auto mode a hook can only allow or refuse before the command runs. So for a REVIEW, AegisPilot refuses once and gives the agent the evidence and an ack id. The agent then does one of two things:
+Installs do not use acks. An install held in auto mode stays held when it is sent again: the verdict is the same, from the cache. To let a held release through yourself, switch to user mode or add its exact name and version to the [allow list](configuration.md).
+
+Acks are for the other holds: an MCP server, an extension, an agent setting, or an install the guard could not check because of its own files. A hook can only allow or refuse before the command runs, so AegisPilot refuses once and gives the agent the evidence and an ack id. The agent then does one of two things:
 
 - takes another way (another version, another package, no install). That command is checked again as usual.
 - decides to go on with this exact action:

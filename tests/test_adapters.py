@@ -186,12 +186,12 @@ for mode in ("user", "auto"):
         # a plain added file: silent
         assert run_full("codex_pretooluse.py", codex_event("apply_patch", patch_text("*** Add File: notes.md\n+hi"), d), mode, home) is None
 
-# 4) auto mode: the same held install again within 30 minutes goes ahead, and the person is told (systemMessage alone)
+# 4) auto mode: an install the guard could not read stays refused when sent again
 with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
     first = run_full("codex_pretooluse.py", codex_event("Bash", "uv sync", d), "auto", home)
     assert first["hookSpecificOutput"]["permissionDecision"] == "deny" and first.get("systemMessage"), first
     again = run_full("codex_pretooluse.py", codex_event("Bash", "uv sync", d), "auto", home)
-    assert set(again) == {"systemMessage"} and "went ahead" in again["systemMessage"], again
+    assert again["hookSpecificOutput"]["permissionDecision"] == "deny", again
     # user mode: refused with the reason (Codex cannot ask); Claude Code text keeps "/aegis", Codex's names the record
     user = run_full("codex_pretooluse.py", codex_event("Bash", "uv sync", d), "user", home)
     r = user["hookSpecificOutput"]["permissionDecisionReason"]

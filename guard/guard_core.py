@@ -39,7 +39,7 @@ class Decision:
     action: str = ALLOW
     reason: str = ""
     detail: str = ""        # the person-facing report for a side channel (user-mode BLOCK); the adapter decides where
-    final: bool = False     # an install BLOCK: no ack, in any mode - a forbidden install is not the agent's to allow
+    final: bool = False     # a held install (REVIEW or BLOCK): no ack, in any mode
     notice: str = ""        # what the person sees on screen whatever the agent does with the reason (Claude Code: systemMessage)
 
 
@@ -552,20 +552,13 @@ def _check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dic
                 clean(integrity_findings[0], 80), len(review))
         elif mode == "auto":
             # auto mode = no person in the loop: nothing is asked. The REVIEW is handed to the agent as a card with the
-            # evidence and the next step. The same held versions sent again within 30 minutes are the agent going ahead
-            # as is: they pass, the person is told and the decision record says so (verdict_cache.held_before).
-            as_is = _as_is(review, report_data, project_dir, command)
-            if as_is is not None:
-                return as_is
+            # evidence and the next step. Sent again, it is held again (the cached verdict); there is no ack for it.
             try:
-                from output.render import as_is_instruction, auto_reason, person_notice
+                from output.render import auto_reason, person_notice
                 card = auto_reason(review[0], review[1:], records)
                 if _reads_a_file(parsed, command):
                     from output.render import file_install_hint
                     card += "\n" + file_install_hint()
-                import verdict_cache
-                if verdict_cache.active():
-                    card += "\n" + as_is_instruction()
             except Exception:
                 card = None
             if card:
@@ -573,9 +566,7 @@ def _check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dic
                     notice = person_notice("REVIEW", review, None, records)
                 except Exception:
                     notice = ""
-                import verdict_cache
-                final = verdict_cache.active()          # no ack: going ahead as is = the same install again
-                return Decision(REFUSE, _with_decision_id(card, report_data), notice=notice, final=final)
+                return Decision(REFUSE, _with_decision_id(card, report_data), notice=notice, final=True)
             reason = one_liner(review[0], extra_packages=len(review) - 1)   # the card could not be built: ask the person as before
         else:
             reason = _text_or("popup_line", one_liner(review[0], extra_packages=len(review) - 1), review[0], len(review) - 1)
@@ -602,36 +593,6 @@ def _reads_a_file(parsed, command: str) -> bool:
     import re
     return bool(getattr(parsed, "project_installs", None) or getattr(parsed, "npm_lock", None) or
                 re.search(r"(^|\s)(-r|--requirement|-c|--constraint)(\s|=|$)", command or ""))
-
-
-def _as_is(review: list, report_data: dict, project_dir: str, command: str = "") -> "Decision | None":
-    """auto mode: every held package of this command was held, and shown to the agent, by an earlier command within
-    30 minutes - the agent read the evidence and sent the same versions again: it goes ahead as is. ALLOW, with a
-    notice to the person and the decision record updated. Otherwise the holds are remembered and None.
-    A hold with no name and version (a custom index, a command that could not be read, a URL source) is keyed by the
-    whole command instead: the same command again within 30 minutes goes ahead."""
-    try:
-        import verdict_cache
-        if not verdict_cache.active():
-            return None
-        import hashlib
-        from review_report import verdict_rule_names
-
-        def cmd_key(r):                               # the command and what held it: another hold of it is new
-            what = f"{r.get('package')}\0{','.join(sorted(verdict_rule_names(r)))}"
-            return "cmd:" + hashlib.sha256(f"{Path(project_dir).resolve()}\0{command}\0{what}".encode()).hexdigest()[:24]
-        keys = list(dict.fromkeys(verdict_cache.held_key(r) or cmd_key(r) for r in review))
-        if verdict_cache.held_before(keys):
-            verdict_cache.forget_held(keys)
-            from output.render import as_is_notice
-            report_data["went_ahead_as_is"] = [clean(f"{r.get('package')} {r.get('version')}", 80) for r in review][:9]
-            report_data["verdict"] = "ALLOW"
-            write_report(project_dir, report_data)
-            return Decision(ALLOW, notice=as_is_notice(review))
-        verdict_cache.note_held(keys)
-    except Exception:
-        return None
-    return None
 
 
 def _attack_paths(project_dir, record: dict, thread, box: dict) -> None:
