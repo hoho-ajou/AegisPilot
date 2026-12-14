@@ -20,11 +20,11 @@
     "algorithm": "random forest (scikit-learn 1.9.1, 300 trees, min_samples_leaf=2), converted to JSON (ml/convert.py)",
     "features": 30,
     "not_inputs": "age_days, n_versions (newness is not a model input; the rules and vdiff cover it, as for npm)",
-    "malicious": "pypi_malregistry and DataDog samples with an upload record, the b14 benchmark included; compromised_lib and the names set aside for the 1.0.0 benchmark left out; identical rows capped at three (3,857 rows)",
+    "malicious": "pypi_malregistry and DataDog samples with an upload record, the b14 benchmark included; compromised_lib and the names set aside for the 0.1.5 benchmark left out; identical rows capped at three (3,857 rows)",
     "benign": "popular, long tail and new packages (75% of them, b14 benchmark included) and their dependencies in scan scope (6,379 rows)",
     "threshold_rule": "lowest threshold keeping false REVIEWs at or under 3% of distinct ordinary packages, direct and dependencies counted apart, on 5-fold GroupKFold out-of-fold scores",
     "trained_at": "2026-12-14",
-    "detection": "trained on malware published before 2025-07, it flags 66.7% of the 468 published later at this threshold (name-grouped cross-validation says 95.5%, which overstates it)"
+    "detection": "trained on malware published before 2025-07, it flags 66.7% of the 468 published later at this threshold (name-grouped cross-validation says 95.5%, which overstates it); all but one of the malicious training rows have an author e-mail address, because the public upload records hold no upload without one, and with the address taken away the same 468 reach 48.9%"
   },
   "npm": {
     "about": "npm model (docs/ml-npm.md): npm_full only; a version whose registry document cannot be read gets no ML verdict. Downloaded on the first npm check, apart from the PyPI models.",

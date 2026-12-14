@@ -51,7 +51,7 @@ An ML result has a level:
 | `note` — `[ML note]` | score ≥ 0.3119 without such a behavior | shown with its reasons; does not change the verdict |
 | `pass` | below 0.3119 | nothing (an install-time behavior is still listed as a note) |
 
-The model needs the code. When it cannot be read (no release file of 20 MB or less, an unreadable or AES-encrypted archive), the package gets no ML verdict and the rules decide alone: how a release was published never decides by itself. Version 2 had a second model for this case that scored the publishing profile alone; it was removed in 1.0.0, as the npm model never had one.
+The model needs the code. When it cannot be read (no release file of 20 MB or less, an unreadable or AES-encrypted archive), the package gets no ML verdict and the rules decide alone: how a release was published never decides by itself. Version 2 had a second model for this case that scored the publishing profile alone; it was removed in 0.1.5, as the npm model never had one.
 
 "Risky behavior in the code" means one of the severe install-time signals is present (code decoded and run, commands, code or network run at install or import, `setup.py` that runs commands, decodes, goes online, takes over the installation, or traces of data theft), or another behavior signal (network access, `exec`/`eval`, decoding, long encoded strings, external commands, a line over 1,000 characters, hiding signals) is present and raised the score.
 
@@ -68,7 +68,8 @@ Results of the whole guard (rules and model together) are in [benchmark/README.m
 | | |
 | --- | --- |
 | Malware published after July 2025, model trained only on earlier malware (468 releases) | 66.7% reach REVIEW |
-| The same, measured by name-grouped cross-validation (malware of one campaign under several names lands on both sides) | 95.5%: this overstates it |
+| The same 468 releases with the author e-mail address taken away | 48.9% |
+| Detection measured by name-grouped cross-validation (malware of one campaign under several names lands on both sides) | 95.5%: this overstates it |
 | Ordinary packages wrongly raised to REVIEW, out-of-fold (each package counted once) | direct 3.0%, dependencies 2.0% |
 | Ordinary packages held out from training (1,546: popular, long tail and new) | 2.7% raised to REVIEW (42), new packages 0.4% (2/520) |
 
@@ -77,6 +78,8 @@ The threshold is the lowest score that keeps ordinary packages wrongly raised to
 Limits:
 
 - **New malware unlike what was seen before** is the weak spot: about a third of the later malware above scores under the threshold. The rules, OSV and the 24-hour rule still check it.
+- **Releases without an author e-mail address** score too low. The public upload records the malware details come from hold no such upload, while about a third of the ordinary training rows have no address, so the model learned a missing address as a sign of an ordinary package. The next model should not read the e-mail and author features.
+- **Small or old ordinary packages** are raised to REVIEW more often than the average: 28.5% of the small ones (under 10 KB or at most three Python files) whose code uses the network, commands or similar, and 9.1% of those published before 2025 (1.2% of the later ones).
 - **Taken-over packages** (a malicious release of an old, popular project) look like the project's history: the model rarely flags them.
 - **Dependency attacks**: dependencies are scored only when they get the full scan (released within the last 30 days, or with code that runs at install); the others are checked against OSV for known vulnerabilities and malicious versions.
 - **Agent-facing text** (instructions hidden in a README or docstring for a coding agent) is not a feature of the model.
@@ -90,7 +93,7 @@ Limits:
 | Training rows | 3,857 malicious (pypi_malregistry and DataDog samples with an upload record, at most three with identical features), 6,379 ordinary (popular, long tail and new packages and their dependencies in scan scope) |
 | Threshold | 0.3119, and a code behavior signal for REVIEW |
 
-A random forest (300 trees), trained with scikit-learn 1.9.1 on 2026-12-14 by [training/pypi](../training/pypi/README.md) and converted to JSON ([guard/ml/convert.py](../guard/ml/convert.py)). The converted forest gives the same scores as scikit-learn (largest difference below 1e-12). The publishing details of the malware come from PyPI's own upload records (a public copy of PyPI's release metadata), since the releases are no longer on PyPI; they are what the guard saw for such a release. The packages of the earlier benchmark (b14) are in the training data; the names of the 1.0.0 benchmark were set aside before training.
+A random forest (300 trees), trained with scikit-learn 1.9.1 on 2026-12-14 by [training/pypi](../training/pypi/README.md) and converted to JSON ([guard/ml/convert.py](../guard/ml/convert.py)). The converted forest gives the same scores as scikit-learn (largest difference below 1e-12). The publishing details of the malware come from PyPI's own upload records (a public copy of PyPI's release metadata), since the releases are no longer on PyPI. That copy holds no upload without an author e-mail address (none of 416 ordinary ones checked), so all but one of the malicious training rows have one: see the limits above. The packages of the 0.1.4 benchmark are in the training data; the names of the 0.1.5 benchmark were set aside before training.
 
 The project's age and its number of versions are not model inputs: a model that reads them is refused when it is loaded ([guard/ml/features.py](../guard/ml/features.py) `NOT_MODEL_INPUTS`). The age is still shown in the record, and new releases are covered by the 24-hour rule and the version comparison.
 

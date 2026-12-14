@@ -1,6 +1,47 @@
 # Benchmark
 
-Measurements of AegisPilot against public malicious-package datasets and recent benign releases, compared with other open-source tools. The latest results (0.1.3, 2026-11-19) come first; the earlier file-scan results (2026-10-23/24, 0.1.1 rules) and their scripts follow.
+Measurements of AegisPilot against public malicious-package datasets and recent benign releases, compared with other open-source tools. The latest results (0.1.5) come first, then 0.1.3 (2026-11-19, with other tools and install times), then the earlier file-scan results (2026-10-23/24, 0.1.1 rules) and their scripts.
+
+## 0.1.5 results (2026-12-13 and 2026-12-14)
+
+### What was measured
+
+- **The real hook in auto mode:** `pip install <name>==<version>` or `npm install <name>@<version>` in a fresh empty project, with the rules and models of the release. "Held" is every install the hook refuses (REVIEW or BLOCK).
+- **Malicious samples are served to the hook from local files** by a proxy that answers like the registry. No package code is run.
+- **Main numbers: 24-hour rule off and no OSV record.** That leaves what the code analysis, the version comparison and the ML model find by themselves. The other situations stand beside it.
+- 0.1.4 was measured on the same packages.
+
+| Set | Count | Source |
+|---|---|---|
+| Malicious npm | 1,400 | Datadog dataset, found 2026-03 to 2026-10, at random, names of the npm model's training data left out |
+| Malicious PyPI | 1,630 | pypi_malregistry and the Datadog dataset: 1,515 names set aside before model 3 was trained |
+| Ordinary npm, ordinary PyPI | 1,500 each | 500 popular, 500 long tail, 500 newly created; the PyPI names are not in the training data |
+
+### Malicious packages held
+
+| Situation | npm 0.1.5 | npm 0.1.4 | PyPI 0.1.5 | PyPI 0.1.4 |
+|---|---|---|---|---|
+| **24-hour rule off, no OSV record** | **86.6%** (1,213) | 86.6% (1,213) | **98.1%** (1,599) | 98.2% (1,601) |
+| Within 24 hours of the release, default rules | 98.4% | 98.4% | 100% | 100% |
+| OSV as it is today, 24-hour rule off | 94.9% | 94.9% | 99.4% | 99.5% |
+
+### Ordinary packages held (false positives)
+
+| Situation | npm 0.1.5 | npm 0.1.4 | PyPI 0.1.5 | PyPI 0.1.4 |
+|---|---|---|---|---|
+| **24-hour rule off** | **9.0%** (135) | 9.0% (135) | **7.9%** (118) | 6.8% (102) |
+| Default rules (24-hour rule on) | 19.3% (289) | 18.5% (278) | 25.9% (389) | 24.7% (370) |
+
+PyPI 0.1.5 with the 24-hour rule off, by group: popular 26, long tail 71, new 21 of 500 each (0.1.4: 17, 48, 37). By reason: ML score alone 48 (0.1.4: 32), rules 68 (68), release not read 2 (2). Ten of the 68 are old releases with a known vulnerability.
+
+### How to read these numbers
+
+- **The PyPI detection rate is high because the set is easy.** 1,198 of the 1,630 samples were uploaded in 2023, many of them near copies of each other. Of the 132 uploaded in 2025 and 2026, 0.1.5 holds 111 (84%) and 0.1.4 holds 114 (86%).
+- 51 of the PyPI samples are zip files named `.tar.gz`. They are held because they cannot be read, not because they were recognized.
+- The publishing details of the malicious PyPI samples come from a public table that holds no upload without an author e-mail address. The PyPI model scores a release without one lower, so its part of the detection is overstated ([docs/ml.md](../docs/ml.md#how-well-it-works)).
+- With the 24-hour rule on, the share held depends on the day: one new release of a common dependency holds every install that pulls it in. The runs of the two versions were not made at the same moment.
+- "Held" is the hook's answer. What an agent does after a refusal was not measured again for 0.1.5.
+- The npm results were measured before the PyPI model was replaced; nothing on the npm side changed after that.
 
 ## 0.1.3 results (2026-11-19)
 

@@ -41,11 +41,11 @@ Before step 6, write `$AEGIS_PYPI_DATA/bench15_mal_names.json` (`{"names": [...]
 ## How the model is chosen
 
 - **Inputs**: 30 features (upload, packaging, code). The project's age and its number of versions are measured but are not inputs (`guard/ml/features.py` `NOT_MODEL_INPUTS`; the guard refuses a model that reads them).
-- **Malicious rows**: samples with an upload record only, since the publishing details must be what PyPI showed. At most three rows with identical features.
+- **Malicious rows**: samples with an upload record only, since the publishing details must be what PyPI showed. The public table of these records holds no upload without an author e-mail address, so the e-mail and author features separate the two classes better than they should (docs/ml.md, Limits). At most three rows with identical features.
 - **Threshold**: the lowest score at which ordinary packages wrongly raised to REVIEW stay at or under 3%, direct packages and dependencies counted apart, each package once, on 5-fold out-of-fold scores (folds grouped by name). A REVIEW also needs a code behavior signal, as in the guard.
 - **Detection** is reported on a time split: a model trained on malware published before 2025-07 scores the malware published later. Name-grouped cross-validation is also reported but overstates it, because one campaign's malware under several names lands on both sides.
 - 25% of the ordinary names (by `crc32(name) % 100 < 25`) are held out and reported apart.
 
 ## Model 3 (2026-12-14)
 
-3,857 malicious and 6,379 ordinary training rows; threshold 0.3119. Out-of-fold false REVIEWs: direct 3.0%, dependencies 2.0%. Later malware (468) reaching REVIEW: 66.7% (name-grouped cross-validation: 95.5%). Held-out ordinary packages raised to REVIEW: 42 of 1,546 (2.7%).
+3,857 malicious and 6,379 ordinary training rows; threshold 0.3119. Out-of-fold false REVIEWs: direct 3.0%, dependencies 2.0%. Later malware (468) reaching REVIEW: 66.7%, and 48.9% with the author e-mail address taken away (name-grouped cross-validation: 95.5%). Held-out ordinary packages raised to REVIEW: 42 of 1,546 (2.7%).
