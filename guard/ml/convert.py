@@ -1,7 +1,7 @@
 """
 AegisPilot ML - converts a trained scikit-learn bundle (joblib) into the JSON the guard reads (forest.py).
 
-    python convert.py BUNDLE.joblib OUT.json.gz --alert 0.3119 --review 0.3119 --log-features a,b,... [--data TEXT]
+    python convert.py BUNDLE.joblib OUT.json.gz --alert 0.3677 --review 0.3677 --log-features a,b,... [--data TEXT]
 
 Needs scikit-learn (requirements.txt: for conversion and training only). The guard itself never loads joblib/pickle.
 Floats are written as Python repr (json.dump default): no rounding, so the guard predicts exactly what scikit-learn does.

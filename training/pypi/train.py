@@ -1,5 +1,5 @@
-"""PyPI model on the same terms as npm model 7: no age, no version count, threshold from out-of-fold scores of the training rows per install command
-(all 3%, popular / long tail / new 4%), a REVIEW needs a code behavior signal. venv/bin/python train.py <mal.jsonl> <benign.jsonl> <tree.json> <out dir>"""
+"""PyPI model on the same terms as npm model 7: no age, no version count, threshold from out-of-fold scores of the training rows, each package once
+(3%, direct packages and dependencies apart), a REVIEW needs a code behavior signal. venv/bin/python train.py <mal.jsonl> <benign.jsonl> <tree.json> <out dir>"""
 import gzip,hashlib,json,math,sys,zlib,datetime
 from collections import Counter,defaultdict
 from pathlib import Path
@@ -9,12 +9,15 @@ G=GUARD_ML;sys.path.insert(0,str(G))
 import convert, forest, scan
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import GroupKFold
-FEATS=['free_email', 'email_count', 'author_empty', 'has_wheel', 'total_size', 'n_requires', 'has_home', 'has_license', 'n_classifiers', 'summary_len', 'n_py', 'code_lines', 'max_line_len', 'obfuscation_rate', 'exec_cnt', 'decode_cnt', 'long_blob_cnt', 'process_cnt', 'network_cnt', 'sensitive_cnt', 'setup_exec', 'setup_decode', 'setup_process', 'setup_network', 'setup_sensitive', 'install_hook', 'auto_process', 'auto_network', 'auto_exec', 'decode_exec_chain']   # features.NOT_MODEL_INPUTS (age_days, n_versions) are not among them
-LOGS=['total_size', 'summary_len', 'n_py', 'code_lines', 'max_line_len', 'obfuscation_rate', 'exec_cnt', 'decode_cnt', 'long_blob_cnt', 'process_cnt', 'network_cnt', 'sensitive_cnt', 'auto_process', 'auto_network', 'auto_exec', 'decode_exec_chain']
+FEATS=['total_size', 'n_py', 'code_lines', 'max_line_len', 'obfuscation_rate', 'exec_cnt', 'decode_cnt', 'long_blob_cnt', 'process_cnt', 'network_cnt', 'sensitive_cnt', 'setup_exec', 'setup_decode', 'setup_process', 'setup_network', 'setup_sensitive', 'install_hook', 'auto_process', 'auto_network', 'auto_exec', 'decode_exec_chain']   # size and code only: no author or other package metadata, no features.NOT_MODEL_INPUTS (age_days, n_versions)
+LOGS=['total_size', 'n_py', 'code_lines', 'max_line_len', 'obfuscation_rate', 'exec_cnt', 'decode_cnt', 'long_blob_cnt', 'process_cnt', 'network_cnt', 'sensitive_cnt', 'auto_process', 'auto_network', 'auto_exec', 'decode_exec_chain']
+CAP=5   # a behavior counted more often than this counts as this many: a large honest library has hundreds of network calls. The split
+        # thresholds then all lie below CAP, so the guard gives the model the uncapped counts and gets the same score
+CAPPED=[f for f in FEATS if f not in ('total_size','n_py','code_lines','max_line_len','obfuscation_rate')]
 GOALS={"direct":.03,"dependency":.03}           # false REVIEWs per distinct ordinary package, out-of-fold (2026-12-14)
 TIME_CUT="2025-07"   # detection is measured on malware published after this, by a model trained on the earlier malware
 SEED=20261213
-load=lambda p:[r for r in map(json.loads,open(p)) if "raw" in r]
+load=lambda p:[{**r,"uncapped":r["raw"],"raw":{k:min(v,CAP) if k in CAPPED else v for k,v in r["raw"].items()}} for r in map(json.loads,open(p)) if "raw" in r]
 loads=lambda a:[r for p in a.split(",") for r in load(p)]
 BENCH=set(json.load(open(D/"bench15_mal_names.json"))["names"])     # set aside for the fresh benchmark
 mal,ben=[r for r in loads(sys.argv[1]) if r["name"] not in BENCH],loads(sys.argv[2]);tree={k:v for p in sys.argv[3].split(",") for k,v in json.load(open(p)).items()}
@@ -72,12 +75,12 @@ def measure(rows):
     q=m.predict_proba(X(rows))[:,1];fl=flags(m,X(rows),rows,q);return q,fl
 alld=bte+[r for r in ben if r["kind"]=="dep"];q,fl=measure(bte);res["held_out_benign_alone"]={g:[int(sum((a>=thr and b) for r,a,b in zip(bte,q,fl) if g in(r["kind"],"all"))),sum(g in(r["kind"],"all") for r in bte)] for g in("all","top","longtail","new")}
 res["importance"]=[(a,round(float(b),4)) for a,b in sorted(zip(FEATS,m.feature_importances_),key=lambda t:-t[1])[:12]]
-d=convert.convert({"model":m,"features":FEATS,"variant":"full","trained_at":str(datetime.date.today()),"age_definition":None},LOGS,thr,thr,f"{len(mtr)} malicious (pypi_malregistry and DataDog with an upload record, earlier benchmark included, 1.0.0 benchmark names left out), {len(btr)} benign rows")
+d=convert.convert({"model":m,"features":FEATS,"variant":"full","trained_at":str(datetime.date.today()),"age_definition":None},LOGS,thr,thr,f"{len(mtr)} malicious (pypi_malregistry and DataDog with an upload record, earlier benchmark included, 0.1.5 benchmark names left out), {len(btr)} benign rows")
 d["age_definition"]=None
 with open(out/"aegis-ml-full-3.json.gz","wb") as raw,gzip.GzipFile(fileobj=raw,mode="wb",mtime=0,filename="") as g: g.write(json.dumps(d,separators=(",",":")).encode())
 b=(out/"aegis-ml-full-3.json.gz").read_bytes();res["file"]={"size":len(b),"sha256":hashlib.sha256(b).hexdigest()}
-pf=forest.Forest(d);s=train[::max(1,len(train)//400)];res["parity"]=max(abs(pf.predict(pf.vector(r["raw"]))-z) for r,z in zip(s,m.predict_proba(X(s))[:,1]))
+pf=forest.Forest(d);s=train[::max(1,len(train)//400)];res["parity"]=max(abs(pf.predict(pf.vector(r["uncapped"]))-z) for r,z in zip(s,m.predict_proba(X(s))[:,1]))
 rng=np.random.default_rng(SEED);pick=[train[i] for i in rng.choice(len(train),24,replace=False)];pr=m.predict_proba(X(pick))[:,1]
-(out/"pinned.json").write_text(json.dumps({"about":"scikit-learn predict_proba of the PyPI model (before conversion to JSON) for 24 training rows; the pure forest must give the same (|diff| < 1e-12). raw: feature values before log1p.","models":{"full":"aegis-ml-full-3.json.gz"},"items":[{"model":"full","source":r["kind"],"raw":{f:float(r["raw"][f]) for f in FEATS},"sklearn":float(z),"name":r["kind"]+" "+str(i)} for i,(r,z) in enumerate(zip(pick,pr))]},indent=1)+"\n")
+(out/"pinned.json").write_text(json.dumps({"about":"scikit-learn predict_proba of the PyPI model (before conversion to JSON) for 24 training rows; the pure forest must give the same (|diff| < 1e-12). raw: feature values before log1p.","models":{"full":"aegis-ml-full-3.json.gz"},"items":[{"model":"full","source":r["kind"],"raw":{f:float(r["uncapped"][f]) for f in FEATS},"sklearn":float(z),"name":r["kind"]+" "+str(i)} for i,(r,z) in enumerate(zip(pick,pr))]},indent=1)+"\n")
 import joblib;joblib.dump({"model":m,"features":FEATS,"threshold":thr},out/"full.joblib")
 (out/"metrics.json").write_text(json.dumps(res,indent=1));print(json.dumps(res,indent=1));print("TRAIN DONE")
