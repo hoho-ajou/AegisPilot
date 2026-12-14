@@ -12,7 +12,7 @@ When the model could not be used for a check (for example, the download failed b
 
 The first PyPI check downloads the model file by itself. It waits at most 30 seconds per file; if the download fails, that check and the checks of the next 6 hours use the rules alone, and then it is tried again.
 
-To download them ahead of time, or to retry at once, run in your own terminal (not through the agent):
+To download it ahead of time, or to retry at once, run in your own terminal (not through the agent):
 
 ```bash
 python3 <guard>/guard_cli.py ml-install
@@ -116,5 +116,5 @@ The reasons shown for an alert are the features that raised the score most for t
 | Switch | Default | Effect |
 | --- | --- | --- |
 | `AEGIS_ML` | on (downloaded on first use), off after `ml-uninstall` | `0`: do not use or download the ML model; `1`: use it |
-| `AEGIS_ML_DIR` | `~/.aegis/ml` | another folder for the models. It names the model files the guard loads, so a built guard reads it from a settings file only ([configuration.md](configuration.md#switches-that-a-built-guard-ignores-in-the-environment)) |
+| `AEGIS_ML_DIR` | `~/.aegis/ml` | another folder for the model. It names the model files the guard loads, so a built guard reads it from a settings file only ([configuration.md](configuration.md#switches-that-a-built-guard-ignores-in-the-environment)) |
 | `AEGIS_ML_TIMEOUT` | `45` | seconds per package |

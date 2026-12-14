@@ -45,7 +45,7 @@ Applied top to bottom; this is the order evidence piles up in.
 
 ## 2. Score and verdict (`scoring.json`)
 
-The score is shown with the verdict and decides nothing (review threshold 0.25). No rule of the scan blocks: BLOCK comes only from a release OSV lists as malicious (a MAL- record) (post.json) or the deny list.
+The score is shown with the verdict and decides nothing (review threshold 0.25). No rule of the scan blocks: BLOCK comes only from a release OSV lists as malicious (a MAL- record; post.json) or the deny list.
 
 | subscore | weight |
 |---|---|

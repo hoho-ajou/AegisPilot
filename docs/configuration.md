@@ -155,7 +155,7 @@ What is cached:
 - every verdict of a completed scan (ALLOW, REVIEW, BLOCK), PyPI and npm, named packages and dependencies alike: a held package that comes back is held again at once. Failed or stopped scans are not kept.
 - the exact file the installer gets: for PyPI the file name and its SHA-256 (a wheel and an sdist are separate entries, so a file added to an old release later is a new entry), for npm the version's integrity hash.
 - a release under a day old like any other: its age is read again on every reuse, so the 24-hour rule holds it only while it is under a day old.
-- OSV is asked again every time an entry is reused; a version with any OSV record is scanned again.
+- OSV is asked again every time an entry is reused; when its records of the version are not those of the scan, the version is scanned again.
 - a new guard version, new rules, new ML models, or ML switched on or off empties the cache.
 - only within the guard's install decision: `guard_cli.py scan` and the benchmark always scan.
 

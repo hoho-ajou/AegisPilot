@@ -61,6 +61,7 @@ AegisPilot runs in **user mode** by default: every REVIEW is decided by you, and
 - [docs/configuration.md](docs/configuration.md): allow and deny lists, rule modules, private indexes, switches, cache
 - [docs/how-it-works.md](docs/how-it-works.md): the pipeline, the behavior check, integrity checks, limits
 - [docs/ml.md](docs/ml.md): the ML model: download, what it changes, the model and its training data, how to turn it off
+- [docs/ml-npm.md](docs/ml-npm.md): the npm model
 - [docs/privacy.md](docs/privacy.md): what is sent over the network and what is written to disk
 - [guard/rules/README.md](guard/rules/README.md): rule files and how to write rule modules
 - [benchmark/README.md](benchmark/README.md): detection, false-positive and latency measurements
@@ -72,7 +73,7 @@ AegisPilot runs in **user mode** by default: every REVIEW is decided by you, and
 | `guard/` | The plugin: hooks, decision engine, rules. This folder is what gets installed. |
 | `docs/` | User documentation |
 | `native/` | Rust source of the compiled part (`aegis_native`); released builds are downloaded, not shipped |
-| `training/` | How the npm ML model is trained |
+| `training/` | How the PyPI and npm ML models are trained |
 | `tests/` | Tests. Run with `python3 scripts/run_tests.py` |
 | `benchmark/` | Measurement scripts and results against public malware datasets and GuardDog |
 | `scripts/` | `run_tests.py`, and `build_dist.py` for builds and release tags |

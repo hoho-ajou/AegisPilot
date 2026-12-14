@@ -30,7 +30,7 @@ Measurements of AegisPilot against public malicious-package datasets and recent 
 | Situation | npm 0.1.5 | npm 0.1.4 | PyPI 0.1.5 | PyPI 0.1.4 |
 |---|---|---|---|---|
 | **24-hour rule off** | **9.0%** (135) | 9.0% (135) | **7.9%** (118) | 6.8% (102) |
-| Default rules (24-hour rule on) | 19.3% (289) | 18.5% (278) | 25.9% (389) | 24.7% (370) |
+| Default rules (24-hour rule on) | 19.3% (289) | 19.1% (287) | 25.9% (389) | 24.7% (370) |
 
 PyPI 0.1.5 with the 24-hour rule off, by group: popular 26, long tail 71, new 21 of 500 each (0.1.4: 17, 48, 37). By reason: ML score alone 48 (0.1.4: 32), rules 68 (68), release not read 2 (2). Ten of the 68 are old releases with a known vulnerability.
 
