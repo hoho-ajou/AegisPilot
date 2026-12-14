@@ -38,6 +38,16 @@ with tempfile.TemporaryDirectory() as d:
     assert [s["url"] for s in p.direct_sources] == ["https://github.com/a/b"] and p.npm_lock_scripts is None
     for c in ("npm install -g react", "npm i --location=global react", "npm i --location global react", "yarn global add react"):
         assert eco(c)[0] == [("npm", "react", None)] and not eco(c)[2].direct_sources, c
+    # the folder named by a flag is the project: its package.json is read, not the one of the current folder
+    Path(d, "web").mkdir()
+    Path(d, "web", "package.json").write_text(json.dumps({"dependencies": {"left-pad": "1.3.0"}}))
+    for c in ("npm install --prefix web", "npm --prefix web install", "npm --prefix=web ci", "npm -C web i",
+              "pnpm -C web install", "pnpm --dir web install", "yarn --cwd web install", "yarn --cwd web",
+              "bun install --cwd web", f"npm install --prefix {d}/web"):
+        assert eco(c)[0:2] == ([("npm", "left-pad", "1.3.0")], []), (c, eco(c)[0:2])
+    assert eco("npm install --prefix web react")[0] == [("npm", "react", None), ("npm", "left-pad", "1.3.0")]
+    assert eco("npm install -g --prefix web react")[0] == [("npm", "react", None)]
+    assert eco("npm install --prefix $D")[0:2] == ([], ["requirements_unreadable"])          # not known before it runs
     pk, un, p = eco("npm ci")
     assert ("npm", "lodash", "4.17.21") in pk and ("npm", "jest", "^29") in pk and un == [], (pk, un)
     assert [s["url"] for s in p.direct_sources] == ["https://github.com/a/b"]      # github:a/b is fetched and scanned

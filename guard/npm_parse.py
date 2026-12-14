@@ -341,6 +341,24 @@ def _subcommand_first(rest: list[str]) -> list[str]:
     return [rest[i]] + rest[:i] + rest[i + 1:]
 
 
+_DIR_FLAGS = {"npm": {"--prefix", "-C"}, "pnpm": {"--dir", "-C"}, "yarn": {"--cwd"}, "bun": {"--cwd"}}
+
+
+def _project_dir(tool: str, rest: list[str], cwd: Path | None) -> Path | None:
+    """The folder an install works in: `npm --prefix web install`, `pnpm -C web i`, `yarn --cwd web`. None (unknown) when
+    the folder is only known at run time (`--prefix $D`)."""
+    if "--" in rest:
+        rest = rest[:rest.index("--")]
+    where = _flag_value(rest, _DIR_FLAGS[tool])
+    if not where:
+        return cwd
+    path = where[-1]
+    if not path or re.search(r"[$`*?]", path):
+        return None
+    folder = Path(path).expanduser()
+    return folder if folder.is_absolute() else (cwd / folder if cwd is not None else None)
+
+
 def handle(toks: list[str], parsed, cwd: Path | None, home: Path | None = None, env: dict | None = None,
            session_env: dict | None = None) -> bool:
     """True if `toks` is an npm-family install (parsed is filled in), False otherwise. env: variables the command sets
@@ -352,6 +370,10 @@ def handle(toks: list[str], parsed, cwd: Path | None, home: Path | None = None, 
     if tool not in _INSTALL:
         return False
     shown = " ".join(toks)[:120]
+    if head not in _RUNNERS:
+        first = _subcommand_first(rest)[:1]
+        if first and (first[0] in _INSTALL[tool] or (tool == "yarn" and first[0].startswith("-"))):
+            cwd = _project_dir(tool, rest, cwd)
     registries = _Registries(_npmrc_registries(cwd, home, tool))
     _env_registries(registries, session_env, "session_env", parsed)
     _env_registries(registries, env, "command", parsed)
