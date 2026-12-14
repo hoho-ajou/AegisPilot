@@ -358,6 +358,8 @@ def compute_verdict(features: ScanFeatures) -> Verdict:
         if key(with_ml) > key(rules):
             names = list(getattr(features, "_fired_ml", [])) or (["ml_score"] if with_ml.verdict != "ALLOW" else [])
             rules = with_ml
+        if not names and rule_engine.ml_level(ml) == "review":      # the rules' score was higher, but the model holds it
+            names = ["ml_score"]
     features.verdict_rules = names if rules.verdict != "ALLOW" else []
     return rules
 

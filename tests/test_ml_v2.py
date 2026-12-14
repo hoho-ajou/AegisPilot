@@ -306,6 +306,17 @@ class Scoring(unittest.TestCase):
         self.assertTrue(rule_engine.ml_reasons({**base, "ml_score": 0.5, "level": "review"})[0].startswith("[ML review]"))
         self.assertTrue(rule_engine.ml_reasons({**base, "ml_score": 0.5, "level": "note"})[0].startswith("[ML note]"))
 
+    def test_a_model_hold_is_named_also_when_the_rules_score_higher(self):
+        import scan_engine as se
+        f = se.ScanFeatures(name="x", version="1", keyword_total=2, keyword_hits={"subprocess.": 2}, maintainer_count=0,
+                            package_age_days=1)
+        f.ml = {"ok": True, "ml_score": 0.313, "ml_score_exact": 0.313, "threshold": 0.3119, "review_threshold": 0.3119,
+                "level": "review", "alert": True, "code_analyzed": True, "reasons": []}
+        v = se.compute_verdict(f)
+        self.assertEqual((v.verdict, f.verdict_rules), ("NEEDS_HUMAN_REVIEW", ["ml_score"]))
+        f.ml["level"] = "note"
+        self.assertEqual((se.compute_verdict(f).verdict, f.verdict_rules), ("ALLOW", []))
+
     def test_verdicts(self):
         import scan_engine as se
         f = se.ScanFeatures(name="x", version="1")
