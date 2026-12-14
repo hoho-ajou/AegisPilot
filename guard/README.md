@@ -22,12 +22,12 @@ ML model: on its first PyPI check the guard downloads the model file from the `m
 
 Documentation:
 
-- [Install](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.4/docs/install.md)
-- [Usage](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.4/docs/usage.md)
-- [Configuration](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.4/docs/configuration.md)
-- [How it works](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.4/docs/how-it-works.md)
-- [ML model](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.4/docs/ml.md)
-- [Privacy](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.4/docs/privacy.md)
-- [Rule files](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.4/guard/rules/README.md)
+- [Install](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.5/docs/install.md)
+- [Usage](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.5/docs/usage.md)
+- [Configuration](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.5/docs/configuration.md)
+- [How it works](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.5/docs/how-it-works.md)
+- [ML model](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.5/docs/ml.md)
+- [Privacy](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.5/docs/privacy.md)
+- [Rule files](https://github.com/hoho-ajou/AegisPilot/blob/v0.1.5/guard/rules/README.md)
 
 License: Apache-2.0 (`LICENSE`).

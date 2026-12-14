@@ -1,33 +1,33 @@
 {
   "about": "The compiled part of the guard (module aegis_native, built from native/ by scripts/build_native.py), one build per system. A release does not carry it: the first check downloads the build for this machine from release_url, refuses a file whose SHA-256 differs and keeps it in ~/.aegis/native/models (native_load.py; guard_cli.py native-install does the same at once). A build with sha256 null is not released yet: that system gets no module, and installs ask before they run. CI (.github/workflows/native.yml) builds every system and prints the entries for this file.",
-  "version": "0.1.4",
-  "release_url": "https://github.com/hoho-ajou/AegisPilot/releases/download/native-0.1.4/",
+  "version": "0.1.5",
+  "release_url": "https://github.com/hoho-ajou/AegisPilot/releases/download/native-0.1.5/",
   "python": "CPython 3.10 or later (abi3)",
   "files": {
     "linux-x86_64": {
-      "file": "aegis_native-0.1.4-linux-x86_64.abi3.so",
-      "size": 7919744,
-      "sha256": "ea0fac9619a75f3b2a78ff12e87990c3c70c15eee071a7cde8f9b47078d8e95c"
+      "file": "aegis_native-0.1.5-linux-x86_64.abi3.so",
+      "size": null,
+      "sha256": null
     },
     "linux-aarch64": {
-      "file": "aegis_native-0.1.4-linux-aarch64.abi3.so",
-      "size": 7716768,
-      "sha256": "6da20d6b116bdac18a825c5f19d98c30dd7d88e1d977ebffc4d9d70a901b077a"
+      "file": "aegis_native-0.1.5-linux-aarch64.abi3.so",
+      "size": null,
+      "sha256": null
     },
     "darwin-arm64": {
-      "file": "aegis_native-0.1.4-darwin-arm64.abi3.so",
-      "size": 6455072,
-      "sha256": "88bea7f1e7d6fd055392c93ec7e1b8d75b32d0ba8b516b5ed357fe5311a8af10"
+      "file": "aegis_native-0.1.5-darwin-arm64.abi3.so",
+      "size": null,
+      "sha256": null
     },
     "darwin-x86_64": {
-      "file": "aegis_native-0.1.4-darwin-x86_64.abi3.so",
-      "size": 6839344,
-      "sha256": "1ce4362be8fa057eb0c102ce48a415173815e673e0066c25c39a9f74e6142a2b"
+      "file": "aegis_native-0.1.5-darwin-x86_64.abi3.so",
+      "size": null,
+      "sha256": null
     },
     "win32-amd64": {
-      "file": "aegis_native-0.1.4-win32-amd64.pyd",
-      "size": 6669312,
-      "sha256": "2a4a1680e7559d41cd1eaa4e08f35f0189a1a8f210f84d266e6db892a86c36ef"
+      "file": "aegis_native-0.1.5-win32-amd64.pyd",
+      "size": null,
+      "sha256": null
     }
   }
 }
