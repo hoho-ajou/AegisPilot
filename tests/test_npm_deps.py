@@ -10,6 +10,7 @@ from pathlib import Path
 
 os.environ.update({"HOME": tempfile.mkdtemp(), "AEGIS_ML": "0", "AEGIS_MODE": "auto"})
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
+import _offline  # noqa: E402,F401
 import guard_core  # noqa: E402
 import scan_engine as se  # noqa: E402
 from sources import npm  # noqa: E402
@@ -42,6 +43,17 @@ assert npm.install_script_deps([("app", None)], time.monotonic() - 1)[1]        
 npm.TREE_MAX_PACKAGES, keep = 2, npm.TREE_MAX_PACKAGES                                 # the limit counts distinct packages
 assert "only the first 2 " in " ".join(npm.install_script_deps([("app", None)], time.monotonic() + 10)[1])
 npm.TREE_MAX_PACKAGES = keep
+
+# a package named in the command that is also a dependency: the same copy when the version named fits the range, another
+# copy in the tree (its own version, its own scripts) when it does not
+REG["plugin"] = {"1.5.0": {"hasInstallScript": True}, "2.0.0": {}, "2.4.0": {"hasInstallScript": True}}
+REG["host"] = {"1.0.0": {"dependencies": {"plugin": "^1.0.0"}}}
+REG["host2"] = {"1.0.0": {"dependencies": {"plugin": "^2.0.0"}}}
+for roots, want in (([("host", None), ("plugin", "2.0.0")], {"1.5.0", "2.0.0"}), ([("host2", None), ("plugin", "2.0.0")], {"2.0.0"}),
+                    ([("plugin", "2.0.0"), ("host", None)], {"1.5.0", "2.0.0"}), ([("host2", None)], {"2.4.0"})):
+    tree = []
+    npm.install_script_deps(roots, time.monotonic() + 10, resolved=tree)
+    assert {t["version"] for t in tree if t["name"] == "plugin"} == want, (roots, tree)
 
 lock = {"packages": {"": {}, "node_modules/a": {"version": "1.0.0"},
                      "node_modules/a/node_modules/b": {"version": "2.0.0", "hasInstallScript": True},
@@ -125,6 +137,20 @@ with tempfile.TemporaryDirectory() as d:
     lib = [p for p in doc["packages"] if p["package"] == "lib"]
     assert r.action == "refuse" and lib and lib[0]["verdict"] == "BLOCK" and lib[0]["via"] == "app → lib", lib
     assert doc["npm_dependency_scripts"]["tree_malicious"] == 2 and doc["npm_dependency_scripts"]["scanned"] == 2
+
+# a dependency with the name of a named package, at another version: in the OSV batch and scanned for its script
+asked = []
+npm.malicious_releases = lambda pairs: asked.extend(pairs) or {p: ["MAL-2025-2"] for p in pairs if p == ("plugin", "1.5.0")}
+with tempfile.TemporaryDirectory() as d:
+    r = guard_core.check_command("npm install host plugin@2.0.0", d)
+    doc = json.loads(Path(d, ".aegis", "last_review.json").read_text())
+    bad = [(p["version"], p["verdict"], p.get("via")) for p in doc["packages"] if p["package"] == "plugin"]
+    assert asked == [("plugin", "1.5.0")] and ("1.5.0", "BLOCK", "host → plugin") in bad, (asked, bad)
+npm.malicious_releases = lambda pairs: {}
+with tempfile.TemporaryDirectory() as d:
+    guard_core.check_command("npm install host plugin@2.0.0", d)
+    doc = json.loads(Path(d, ".aegis", "last_review.json").read_text())
+    assert doc["npm_dependency_scripts"]["with_install_script"] == 1 and doc["npm_dependency_scripts"]["scanned"] == 1, doc
 
 # OSV down: noted, the rest of the check stands
 post_rules.osv_reachable = lambda *a, **k: False

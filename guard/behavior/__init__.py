@@ -14,7 +14,7 @@ Each fact carries the phase it runs at:
   command            a script run by hand: a shell script, a package's __main__.py, an `if __name__ == "__main__"` block
 rules/behavior.json "findings" maps (finding, phase) to review / null. Evidence is kept for every fact; the feature
 `behavior_review` carries the verdict to the hard rules (rules/scoring.json). A behavior never blocks: BLOCK comes only
-from a release OSV/GHSA lists as malicious or from the deny list.
+from a release OSV lists as malicious (a MAL- record) or from the deny list.
 
 Test and maintenance files (rules/signals.json paths) are held back, not dropped: one that code running at install,
 interpreter start or import reaches (an import, a .pth line, setup.py, the in-tree build backend of pyproject.toml, a

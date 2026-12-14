@@ -188,7 +188,8 @@ def on_timeout(ctx) -> Outcome:
 
 
 def _direct_list(parsed, results) -> list:
-    """The packages the command names with their dependency lists, as the scans read them."""
+    """The packages the command names with their dependency lists, as the scans read them. One without dependencies is
+    listed too: pip installs the version the command names, so the walk must not pick another (`requests idna==3.21`)."""
     import collect
     from install_parse import _norm
     direct = []
@@ -197,8 +198,7 @@ def _direct_list(parsed, results) -> list:
         deps = getattr(r.features, "dependencies", None) or []
         if extras and getattr(r.features, "requires_dist", None):      # `pkg[a,b]`: what those extras add installs too
             deps = collect.parse_requires(r.features.requires_dist, extras, own=n)
-        if deps:
-            direct.append({"name": n, "version": r.features.resolved_version or v, "extras": extras, "dependencies": deps})
+        direct.append({"name": n, "version": r.features.resolved_version or v, "extras": extras, "dependencies": deps})
     return direct
 
 
@@ -221,8 +221,7 @@ def _early_direct(parsed) -> list:
         requires_dist = list((rel or {}).get("info", {}).get("requires_dist") or [])
         if extras and requires_dist:
             deps = collect.parse_requires(requires_dist, extras, own=n)
-        if deps:
-            direct.append({"name": n, "version": version, "extras": extras, "dependencies": deps})
+        direct.append({"name": n, "version": version, "extras": extras, "dependencies": deps})
     return direct
 
 
@@ -252,7 +251,7 @@ def _deps_stage(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None
         import time as _t
         import scan_engine
         import transitive
-        if not direct:
+        if not any(d["dependencies"] for d in direct):
             return None
         cfg = transitive.settings()
         deadline = _t.monotonic() + cfg["budget_seconds"]

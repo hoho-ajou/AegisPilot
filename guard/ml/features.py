@@ -6,7 +6,7 @@ AegisPilot ML - features of one PyPI release, defined as in the training data (P
     r["raw"]                                # values before the log transform (for reasons); forest.vector() makes the input
 
 - Code is read as text, never run (code_features.py).
-- A release file over 20MB or one that cannot be read gives code_ok=False: the metadata model is used.
+- A release file over 20MB or one that cannot be read gives code_ok=False: the release gets no ML verdict.
 - The guard passes the PyPI JSON and the release file it already fetched (compute_from_release), so nothing is
   fetched twice; compute() fetches them itself (command-line use).
 - age_days is the age of the project when it is checked: whole days from the first upload of any of its files to the
@@ -24,6 +24,9 @@ PYPI = "https://pypi.org/pypi"
 FREE_MAIL = {"gmail.com", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com",
              "proton.me", "protonmail.com", "qq.com", "163.com"}
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# Measured for reports, never read by the PyPI model (2026-12-13, the same rule as npm_features.NOT_MODEL_INPUTS): newness
+# is the job of the 24-hour rule and the version diff.
+NOT_MODEL_INPUTS = ["age_days", "n_versions"]
 MAX_ARTIFACT = 20 * 1024 * 1024  # the same limit the benign training code was collected with
 MAX_JSON = 32 * 1024 * 1024      # a PyPI project JSON larger than this is refused
 UA = {"User-Agent": "AegisPilot-ML"}

@@ -46,7 +46,7 @@ An npm dependency that is not on the registry - a tarball URL, or a git reposito
 
 The verdict comes from hard rules (`guard/rules/scoring.json`), read top to bottom. Each of them makes it a REVIEW, none blocks: a known vulnerability of any severity, a decode-then-execute or download-then-execute text pattern, read-and-send code with a collector address, code that publishes npm packages by itself, heavily obfuscated JavaScript, a shell command that contacts a bare IP address. The behavior check's facts are REVIEWs too, also dangerous code that runs by itself (see below) and a decode or download chain in a `.pth` file, which runs at every Python start; the evidence (rule, file, line) is the same as before, only the verdict is REVIEW. The ML model, when installed, can add a REVIEW. There is no overall risk score: each rule that fires is listed as a reason.
 
-So a BLOCK always has one of two reasons: a release OSV/GHSA records as malicious (step 5) or a deny-list entry (step 6). What the code does is never a BLOCK, however dangerous: a static read cannot prove malice, so the person decides with the evidence. Since dangerous code is a REVIEW, an allow-list entry for that exact release can turn it into an ALLOW.
+So a BLOCK always has one of two reasons: a release OSV records as malicious (a MAL- record, step 5) or a deny-list entry (step 6). What the code does is never a BLOCK, however dangerous: a static read cannot prove malice, so the person decides with the evidence. Since dangerous code is a REVIEW, an allow-list entry for that exact release can turn it into an ALLOW.
 
 ### 5. Post rules
 
@@ -63,7 +63,7 @@ Adjustments that need more than the package's own files (`guard/rules/post.json`
 
 "Risky code new in this version" compares each package the command names with its previous release, for PyPI (`version_diff.py`) and npm (`npm_version_diff.py`), up to 20 packages per command. The dependencies that get a full scan (released within 30 days, or with code that runs at install) are compared too, in the same worker as their scan (`vdiff_run.py`): the scan's copy of the release is reused and only the previous release is downloaded (about 0.4 s per dependency at the median, measured on 400 ordinary dependency releases). Only changes that ordinary updates almost never make count. For npm these are a new install script (`preinstall`, `install`, `postinstall`), install-script code that newly runs commands, connects out, evaluates code, decodes data or reads secrets, new `eval`/`Function` over decoded data, and new obfuscator-style names. Each of them was on 0.1% or less of 3,968 ordinary npm updates. A change that was already in the previous release is followed back over the last 30 days, because one attack is often several releases in a row. The card names the last release before the change.
 
-A project's age alone is not a rule: it is shown in the record and used by the ML model.
+A project's age alone is not a rule: it is shown in the record. The ML models do not read it.
 
 ### 6. Lists and verdict
 

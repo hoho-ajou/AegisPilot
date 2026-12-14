@@ -38,7 +38,7 @@ MAX_RATIO = 150                    # inflated / compressed size: real sdists rea
 
 
 class ArchiveLimitError(Exception):
-    """An archive limit was reached: the code is not read, the metadata model is used and code_source says why."""
+    """An archive limit was reached: the code is not read, there is no ML verdict and code_source says why."""
 
 
 ARCHIVE_EXT = (".zip", ".whl", ".tar.gz", ".tgz", ".tar.bz2", ".tar")
@@ -401,7 +401,7 @@ AES_COMPRESS_TYPE = 99
 
 
 class UnreadableArchive(Exception):
-    """An archive the standard library cannot read (AES zip): code_ok=False, the metadata model is used."""
+    """An archive the standard library cannot read (AES zip): code_ok=False, no ML verdict."""
 
 
 def _check_inflation(data, budget):
@@ -469,7 +469,7 @@ def _iter_py_raw(data, depth, budget):
         for info in z.infolist():
             if info.compress_type == AES_COMPRESS_TYPE:
                 # AES-encrypted (WinZip AE-x): the standard library cannot read it, so the code counts as unreadable
-                # and the metadata model is used
+                # and there is no ML verdict
                 raise UnreadableArchive("AES-encrypted zip")
             if not info.is_dir() and info.file_size <= MAX_MEMBER:
                 members.append((info.filename, lambda i=info: z.read(i)))

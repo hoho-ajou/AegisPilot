@@ -53,11 +53,13 @@ def timeout() -> int:
 
 
 def installed() -> bool:
-    """Both model files of models.json are there (not yet checked against their hashes)."""
+    """The model files of models.json are there (not yet checked against their hashes), as downloaded or as the NPZ that
+    ml/forest.load keeps in place of a file it has read once."""
     try:
         import ml_install
         models = ml_install.spec()["models"]
-        return all((models_dir() / m["file"]).is_file() for m in models.values())
+        return all((models_dir() / m["file"]).is_file()
+                   or ml_install._npz_source(models_dir() / m["file"]) == m["sha256"] for m in models.values())
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -212,7 +214,7 @@ def _parse(out: str, err: str) -> dict:
         return {"ok": False, "error": f"could not parse result: {tail[0][:200]}"}
     if not isinstance(r, dict):
         return {"ok": False, "error": "could not parse result: not a JSON object"}
-    if r.get("skipped"):                       # no model for this case (npm without its registry document): silent
+    if r.get("skipped"):                       # no model for this case (npm without its registry document, PyPI without readable code): silent
         return {"ok": False, "skipped": True, "error": r.get("error", "skipped")}
     if "error" in r:
         return {"ok": False, "error": r["error"]}

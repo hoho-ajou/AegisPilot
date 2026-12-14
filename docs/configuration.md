@@ -79,7 +79,7 @@ AegisPilot scans what PyPI and the npm registry serve. It cannot scan packages f
 | Index | Treated as |
 | --- | --- |
 | Found in a config file (`pip.conf`, `uv.toml`, `.npmrc`, ...) or in the session's environment, and not added by the agent | trusted: your own setting. Recorded when first seen. Not flagged. |
-| Added by the agent: `pip config set ...`, an edit of an index config file, or a shell command that writes one | not trusted. The install gets a REVIEW (in auto mode, the agent's decision). |
+| Added by the agent: `pip config set ...`, an edit of an index config file, or a shell command that writes one | not trusted. The install gets a REVIEW (in auto mode it stays refused). |
 | Named in the install command itself (`-i`, `--index-url`, `--registry`, `PIP_INDEX_URL=...` in the command, an `-i` line in a requirements file) | not trusted, unless it is an index you already use |
 
 Default: no index is known until one is seen.
@@ -147,15 +147,15 @@ On by default. When a command is held and the agent runs it again with one line 
 | | |
 | --- | --- |
 | Turn off | `"AEGIS_CACHE": "0"` in `~/.aegis/config.json` or `/etc/aegis/config.json` |
-| File | `~/.aegis/cache/verdicts.json` (per user); auto mode's holds in `<project>/.aegis/cache/verdicts.json` |
+| File | `~/.aegis/cache/verdicts.json` (per user) |
 | Lifetime | 6 hours per entry, at most 4000 entries |
 
 What is cached:
 
 - every verdict of a completed scan (ALLOW, REVIEW, BLOCK), PyPI and npm, named packages and dependencies alike: a held package that comes back is held again at once. Failed or stopped scans are not kept.
 - the exact file the installer gets: for PyPI the file name and its SHA-256 (a wheel and an sdist are separate entries, so a file added to an old release later is a new entry), for npm the version's integrity hash.
-- never a release under a day old.
-- OSV is asked again every time an entry is reused; a version with any OSV record is scanned again.
+- a release under a day old like any other: its age is read again on every reuse, so the 24-hour rule holds it only while it is under a day old.
+- OSV is asked again every time an entry is reused; when its records of the version are not those of the scan, the version is scanned again.
 - a new guard version, new rules, new ML models, or ML switched on or off empties the cache.
 - only within the guard's install decision: `guard_cli.py scan` and the benchmark always scan.
 

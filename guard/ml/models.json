@@ -1,50 +1,30 @@
 {
   "about": "The trained models of AegisPilot ML (JSON forests, read by the Python standard library only: ml/forest.py). They are not in the repository: `guard_cli.py ml-install` downloads them from the GitHub release below and refuses a file whose SHA-256 differs. The guard checks the hashes again before each run.",
-  "version": 2,
-  "release_url": "https://github.com/hoho-ajou/AegisPilot/releases/download/ml-models-v2/",
+  "version": 3,
+  "release_url": "https://github.com/hoho-ajou/AegisPilot/releases/download/ml-models-v3/",
   "models": {
     "full": {
-      "file": "aegis-ml-full-2.json.gz",
-      "size": 801204,
-      "sha256": "6b86d1862234cbe421867600ca9a57147547402970b11c9b3539472603cbf650"
-    },
-    "meta": {
-      "file": "aegis-ml-meta-2.json.gz",
-      "size": 8017009,
-      "sha256": "c6460d4441a1f413032474101930b1e02810b7578db21f3f77bed0f7b8789613"
+      "file": "aegis-ml-full-3.json.gz",
+      "size": 2132651,
+      "sha256": "571a2f6203bb7bdab4c806dd5eb873b0fe08a54937a04d0ef884faf77db18139"
     }
   },
   "thresholds": {
     "full": {
-      "alert": 0.2352,
-      "review": 0.2352,
+      "alert": 0.3677,
+      "review": 0.3677,
       "review_rule": "alert and a code behavior signal (a SEVERE feature present, or another BEHAVIOR feature present with a positive SHAP contribution); an alert without one is a note"
-    },
-    "meta": {
-      "alert": 0.9002,
-      "review": 0.9464,
-      "review_rule": "score >= review; alert <= score < review is a note"
     }
   },
   "trained": {
     "algorithm": "random forest (scikit-learn 1.9.1, 300 trees, min_samples_leaf=2), converted to JSON (ml/convert.py)",
-    "variant": "v2",
-    "full": {
-      "features": 32,
-      "train_malicious": 1351,
-      "train_benign": "1833 + 498 new benign (experiment A)"
-    },
-    "meta": {
-      "features": 12,
-      "train_malicious": 11666,
-      "train_benign": "5996 + 498 new benign (experiment A)"
-    },
-    "age_definition": "age_days = log1p(floor((scan time UTC - first upload of the project) / 1 day)); files_latest is not used",
-    "training_ages": "new benign replicated at 0/1/3/7/14/30 days, malicious at 0..T (T = days to the report), weights 1/6",
-    "threshold_rule": "the lowest thresholds that meet every goal (all <= 5%, top <= 2%, longtail and new <= 8% false alarms) on 494 real-condition benign packages at install ages 0-30 days, rounded up to 4 decimals",
-    "final_check": "independent 650 benign (2026-11-05; new 250, longtail 250, top 150), worst install age (same day), REVIEW: all 2.0%, new 4.0%, longtail 0.8%, top 0.7%",
-    "data_snapshot": "2026-09-25",
-    "trained_at": "2026-11-05"
+    "features": 21,
+    "not_inputs": "age_days, n_versions (newness is not a model input; the rules and vdiff cover it, as for npm); author and e-mail, homepage, license, classifiers, summary, dependencies, wheel",
+    "malicious": "pypi_malregistry and DataDog samples with an upload record, the 0.1.4 benchmark included; compromised_lib and the names set aside for the 0.1.5 benchmark left out; identical rows capped at three (3,853 rows); behavior counts above 5 count as 5",
+    "benign": "popular, long tail and new packages (75% of them, 0.1.4 benchmark included) and their dependencies in scan scope (6,379 rows)",
+    "threshold_rule": "lowest threshold keeping false REVIEWs at or under 3% of distinct ordinary packages, direct and dependencies counted apart, on 5-fold GroupKFold out-of-fold scores",
+    "trained_at": "2026-12-14",
+    "detection": "trained on malware published before 2025-07, it flags 63.0% of the 468 published later at this threshold (name-grouped cross-validation says 94.3%, which overstates it)"
   },
   "npm": {
     "about": "npm model (docs/ml-npm.md): npm_full only; a version whose registry document cannot be read gets no ML verdict. Downloaded on the first npm check, apart from the PyPI models.",

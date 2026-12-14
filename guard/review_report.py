@@ -116,7 +116,7 @@ RULES: dict[str, dict[str, str]] = _Rules({
         "label": "known malicious version",
         "path": "listed in OSV as a release that shipped malicious code → installing it runs that code",
         "risk": "a malicious version uploaded from a hijacked account (supply chain attack) may be installed",
-        "reason": "OSV malicious package record (MAL-) or an advisory for hijacked or malicious code",
+        "reason": "OSV malicious package record (MAL-)",
         "benign_cases": "none (do not use this version)",
     },
     "fresh_release": {

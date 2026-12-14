@@ -87,9 +87,9 @@ class PersonNotice(unittest.TestCase):
         self.assertIn("policy_deny: on the deny list", n)
         self.assertTrue(n.endswith("Report: .aegis/reports/x.md"))
 
-    def test_review_says_the_agent_decides(self):
+    def test_review_says_what_the_agent_may_do(self):
         n = M.person_notice("REVIEW", [self.rec("NEEDS_HUMAN_REVIEW", ["known_vulnerability"], fix_version="2.0")])
-        self.assertIn("the agent decides", n)
+        self.assertIn("it cannot install this one as is", n)
         self.assertIn("suggested: demo>=2.0", n)
         self.assertNotIn("Report:", n)
 
@@ -334,7 +334,7 @@ class AutoReason(unittest.TestCase):
         rec = {**self.REC, "package": "requests", "version": "2.31.0", "verdict": "NEEDS_HUMAN_REVIEW",
                "advice": {"ids": ["GHSA-x"], "severity": "MODERATE", "fix_version": "2.33.0"}}
         out = M.auto_reason(rec)
-        self.assertIn("REVIEW — auto mode", out); self.assertIn("Do not ask a person", out); self.assertIn("install it as is", out)
+        self.assertIn("REVIEW — auto mode", out); self.assertIn("Do not ask a person", out); self.assertIn("the same install is refused again", out)
         self.assertIn("requests|2.31.0|REVIEW|known_vulnerability|suggested=requests>=2.33.0", out)
         self.assertEqual(M.auto_summary_line(rec), "[AegisPilot] requests 2.31.0 held · MODERATE · upgrade to >=2.33.0")
         self.assertNotIn("BLOCK —", out)

@@ -1,4 +1,4 @@
-"""BLOCK comes only from a release OSV/GHSA lists as malicious or from the deny list (2026-12-10). What the code does,
+"""BLOCK comes only from a release OSV lists as malicious (a MAL- record) or from the deny list (2026-12-10). What the code does,
 even code that runs by itself at install, interpreter start or import, is a REVIEW with the same evidence.
 Offline, nothing from a package is run: the two benign npm releases that were BLOCKed before come from recorded facts
 (tests/fixtures/block_scope/recorded_facts.json). run: python3 tests/test_block_scope.py"""
@@ -77,7 +77,8 @@ class RecordedBenign(unittest.TestCase):
         self.assertEqual(fired["rule"], "known_malicious")
         f = features_from(rec)
         f.osv_vulns = [{"id": "GHSA-xxxx", "summary": "", "details": "The vite package was taken over via account compromise"}]
-        self.assertEqual(post_rules.apply(se.compute_verdict(f), rec["version"])[0], "BLOCK")
+        self.assertEqual(post_rules.apply(se.compute_verdict(f), rec["version"], osv_ok=True)[0], "NEEDS_HUMAN_REVIEW")
+        f.osv_vulns = [{"id": "MAL-2026-1", "summary": ""}]
         v = se._osv_malicious_verdict(f)                 # a scan that stopped early on the OSV record
         self.assertEqual(v.verdict, "BLOCK")
 

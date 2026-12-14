@@ -11,7 +11,7 @@ Install commands:
 | Python | `pip`, `pip3`, `python -m pip`, `py -m pip`, `uv pip install`, `uv add`, `uv sync`, `poetry add` / `install`, `pdm`, `pipx`, `pipenv`, `pip-sync`, and `-r requirements.txt` files |
 | npm | `npm install` / `ci` / `update`, `npx`, `npm exec`, `npm init` / `create`, `yarn`, `pnpm`, `pnpx`, `bun`, `bunx`, `corepack pnpm` / `yarn`, `deno install npm:<pkg>` |
 | Git and URL | `git+https://...` installs, `npm install github:owner/repo`, and https URLs of `.whl`, `.tar.gz`, `.tgz` and `.zip` files |
-| Project installs | installs that name no package (`uv sync`, `poetry install`, bare `npm install`) are read from the project files, with the lock file's versions when there is one. A bare `npm install` / `npm ci` / `yarn` / `pnpm install` / `bun install` also runs the project's own install scripts (`preinstall`, `install`, `postinstall`, `prepare` ...): those and the files they run are scanned like a package's (not with `--ignore-scripts`) |
+| Project installs | installs that name no package (`uv sync`, `poetry install`, bare `npm install`) are read from the project files, with the lock file's versions when there is one. A bare `npm install` / `npm ci` / `yarn` / `pnpm install` / `bun install` also runs the project's own install scripts (`preinstall`, `install`, `postinstall`, `prepare` ...): those and the files they run are scanned like a package's (not with `--ignore-scripts`). `npm install <name>` also installs whatever `package.json` lists and `node_modules` does not have yet, so those packages are checked as well |
 | Other ecosystems | package installs of `cargo`, `gem` / `bundle`, `go install` / `go get`, `composer`, `dotnet add package`, `nuget` and `deno` (other than `npm:` packages) are not scanned: they get a REVIEW. Builds and queries (`cargo build`, `go build`, `gem list`) pass |
 
 Dependencies pulled in by the package are also checked: all of them against OSV for known malicious releases. A full scan, judged like a package the command names (the ML model included), covers dependencies released within the last 30 days and those whose code runs at install whatever their age (npm dependencies with install scripts, PyPI dependencies pip builds from source). A dependency released within the last day is held for review like a named package, and so is one whose scan did not finish in time. Older dependencies without install-time code get the OSV check only. The limits are in `guard/rules/post.json` (`transitive`).
@@ -31,7 +31,7 @@ Some sources cannot be read: private indexes the guard does not know, `ssh://` a
 
 | Verdict | Meaning |
 | --- | --- |
-| BLOCK | Only two things: a release OSV/GHSA records as malicious, or a package on your deny list. The command is stopped. |
+| BLOCK | Only two things: a release OSV records as malicious (a MAL- record), or a package on your deny list. The command is stopped. |
 | REVIEW | A rule flagged something that is not a BLOCK: dangerous code, also code that runs by itself (at install, at Python start, at import, or as a hook or MCP server the agent starts) and runs downloaded or hidden code, sends credentials or data out, opens a remote shell, registers itself to run at startup or deletes your files (shown with the rule, file and line), a known vulnerability (any severity, shown with the fixed version), a suspicious install step, a name close to a popular package, risky code new in this release, a version published less than 24 hours ago (shown with the newest version over a day old), an ML score at or above its review threshold. Or part of the install could not be checked. Someone has to decide. Records show it as `NEEDS_HUMAN_REVIEW`. |
 | ALLOW | Neither of the above. The command runs and nothing is shown. ALLOW means no evidence of a problem was found, not that the package is verified safe. |
 
@@ -39,15 +39,15 @@ Each message starts with `[AegisPilot ...]` and ends with its decision id (for e
 
 ## Modes: user and auto
 
-The default is `user` mode: you decide on every REVIEW and BLOCK. `auto` mode is for runs where nobody is watching, and you turn it on yourself.
+The default is `user` mode: you decide on every REVIEW, and a BLOCK is refused. `auto` mode is for runs where nobody is watching, and you turn it on yourself.
 
 | | `user` (default) | `auto` |
 | --- | --- | --- |
-| REVIEW | Claude Code's approval dialog, with the rules that held each package and a suggested version when there is one. You decide. | The command is refused. You see a notice with the rules; the agent gets the same evidence and an ack id, and decides: install as is (after `guard_cli.py ack <id>`), another package or version, or leave it out. |
+| REVIEW | Claude Code's approval dialog, with the rules that held each package and a suggested version when there is one. You decide. | The command is refused. You see a notice with the rules; the agent gets the same evidence and uses another package or version, or leaves it out. |
 | BLOCK | The command is refused. You see a notice with the rules that held each package and the report path; the agent tells you the next step. | The same notice for you. The agent gets no ack: it uses another package or version, or goes on without it. |
 | Actions on the guard itself | Claude Code's approval dialog. You decide. | Claude Code's approval dialog. You decide. |
 
-The notice is shown by Claude Code itself (the hook's `systemMessage`), so you see it whatever the agent does next. In `auto` mode the agent is also told to start its final answer with a one-line summary per package (for example `[AegisPilot] ctx 0.2.2 blocked · known malicious version`). The full record is always in `.aegis/reviews/` (see below).
+The notice is shown by Claude Code itself (the hook's `systemMessage`), so you see it whatever the agent does next. In `auto` mode the agent is also told to start its final answer with a one-line summary per package (for example `[AegisPilot] num2words 0.5.15 blocked · known malicious version`). The full record is always in `.aegis/reviews/` (see below).
 
 To switch, create `.aegis/policy.json` in the project:
 
@@ -92,7 +92,9 @@ Strings in these records come from the scanned package and its metadata. Treat t
 
 ## The ack flow in auto mode
 
-In auto mode a hook can only allow or refuse before the command runs. So for a REVIEW, AegisPilot refuses once and gives the agent the evidence and an ack id. The agent then does one of two things:
+Installs do not use acks. An install held in auto mode stays held when it is sent again: the verdict is the same, from the cache. To let a held release through yourself, switch to user mode or add its exact name and version to the [allow list](configuration.md).
+
+Acks are for the other holds: an MCP server, an extension, an agent setting, or an install the guard could not check because of its own files. A hook can only allow or refuse before the command runs, so AegisPilot refuses once and gives the agent the evidence and an ack id. The agent then does one of two things:
 
 - takes another way (another version, another package, no install). That command is checked again as usual.
 - decides to go on with this exact action:

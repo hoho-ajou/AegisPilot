@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
+import _offline  # noqa: E402,F401
 import collect  # noqa: E402
 import guard_core  # noqa: E402
 import post_rules  # noqa: E402

@@ -62,7 +62,7 @@ def main(event: dict) -> None:
     for file_path, text in agent.patch_writes(event):
         if settle(check_file_write(file_path, text, project_dir, agent)):
             return
-    if notices:                 # allowed, but the person is told (auto mode: the agent went ahead as is)
+    if notices:                 # allowed, but the person is told
         hook_runtime.emit("allow", "", "\n".join(dict.fromkeys(notices)))
 
 

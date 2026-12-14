@@ -11,6 +11,7 @@ os.environ.update({"HOME": HOME, "AEGIS_ML": "0", "AEGIS_MODE": "auto"})
 for k in ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_INDEX_URL", "PIP_CONFIG_FILE", "VIRTUAL_ENV"):
     os.environ.pop(k, None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
+import _offline  # noqa: E402,F401
 import guard_core  # noqa: E402
 import index_trust  # noqa: E402
 import scan_engine as se  # noqa: E402
@@ -60,9 +61,10 @@ with tempfile.TemporaryDirectory() as d:
     # the same mirror named in the command is still the person's own
     assert cmd(f"pip install -i {CORP} requests").action == "allow"
 
-    # 2. an index chosen in the command that the person does not use: the agent decides (card + ack)
+    # 2. an index chosen in the command that the person does not use: refused, also when sent again
     r = cmd(f"pip install -i {EVIL} requests")
-    assert r.action == "refuse" and "run the same install again, unchanged, within 30 minutes" in r.reason, r
+    assert r.action == "refuse" and "the same install is refused again" in r.reason, r
+    assert cmd(f"pip install -i {EVIL} requests").action == "refuse"
     r = cmd(f"PIP_INDEX_URL={EVIL} pip install requests")
     assert r.action == "refuse", r
     # a name not on PyPI from an index the agent chose is not "internal"

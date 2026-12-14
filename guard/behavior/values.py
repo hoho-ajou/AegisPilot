@@ -82,7 +82,7 @@ class Policy:
         self.doc = doc
         self.findings = doc["findings"]
         for name, f in self.findings.items():
-            # a behavior holds for review at most: BLOCK comes only from an OSV/GHSA malicious release or the deny list
+            # a behavior holds for review at most: BLOCK comes only from an OSV malicious release (a MAL- record) or the deny list
             for k in ("auto", "call"):
                 if f.get(k) not in ("review", None):
                     raise ValueError(f"behavior.json: findings.{name}.{k} must be review or null, not {f.get(k)!r}")

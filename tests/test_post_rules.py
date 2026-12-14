@@ -34,7 +34,7 @@ from sources import pypi
 pypi.metadata = lambda n: {{"info": {{"name": n}}, "releases": {{}}}}
 """
     import shutil
-    shutil.rmtree(project / ".aegis" / "cache", ignore_errors=True)   # each call a fresh decision (no reuse, no "as is")
+    shutil.rmtree(project / ".aegis" / "cache", ignore_errors=True)   # each call a fresh decision (no reuse)
     shutil.rmtree(Path.home() / ".aegis" / "cache", ignore_errors=True)
     code = f"import sys, runpy\nsys.path.insert(0, {str(IMPL)!r})\n{patch}\nrunpy.run_path({str(IMPL / 'hooks/pretooluse_check.py')!r}, run_name='__main__')\n"
     ev = {"tool_name": "Bash", "cwd": str(project), "tool_input": {"command": command}}
@@ -68,7 +68,7 @@ try:
     assert PR.apply(ok, "0.5.14") == ("ALLOW", None)
     takeover = se.ScanFeatures(name="ctx", version="0.2.6", fetch_ok=True)
     takeover.osv_vulns = [{"id": "PYSEC-2022-199", "summary": "", "details": "The ctx hosted project on PyPI was taken over via user account compromise"}]
-    assert PR.apply(se.Verdict("NEEDS_HUMAN_REVIEW", 0.4, [], takeover))[0] == "BLOCK"
+    assert PR.apply(se.Verdict("NEEDS_HUMAN_REVIEW", 0.4, [], takeover)) == ("NEEDS_HUMAN_REVIEW", None)   # no MAL- record
     plain = se.ScanFeatures(name="pyyaml", version="5.3.1", fetch_ok=True)
     plain.osv_vulns = [{"id": "GHSA-8q59-q68h-6hv4", "summary": "Improper Input Validation in PyYAML"}]
     assert PR.apply(se.Verdict("BLOCK", 0.6, [], plain)) == ("BLOCK", None)            # an ordinary CVE is not "malicious"
@@ -151,9 +151,12 @@ try:
 finally:
     _u.urlopen = _orig
 print("post_rules: all cases passed")
-# OSV wording for a malicious release that is not a "MAL-" record (event-stream 3.3.6), without catching ordinary CVE text
-assert PR._MALICIOUS.search("The NPM package `flatmap-stream` is considered malicious.")
-assert not PR._MALICIOUS.search("A malicious actor could send a crafted request that crashes the parser.")
+# only a MAL- record is "malicious": electron < 15.5.0 was blocked for the text of an ordinary advisory
+assert PR.malicious_ids([
+    {"id": "GHSA-77xc-hjv8-ww97", "summary": "AutoUpdater module fails to validate certain nested components of the bundle",
+     "details": "update packages that pass the code signing validation check but contain malicious code in some components"},
+    {"id": "GHSA-pjwm-rvh2-c87w", "summary": "Embedded malware in ua-parser-js", "database_specific": {"cwe_ids": ["CWE-506"]}},
+    {"id": "MAL-2025-6794"}]) == ["MAL-2025-6794"]
 # a version published within the last day: REVIEW whatever the scan found (direct packages and dependencies)
 from datetime import datetime, timedelta, timezone  # noqa: E402
 from checks import base as _base  # noqa: E402

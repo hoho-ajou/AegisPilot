@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
+import _offline  # noqa: E402,F401
 os.environ["AEGIS_ML"] = "0"
 os.environ["AEGIS_MODE"] = "user"      # the approval-window path; auto mode is tests/test_auto_events.py
 import guard_core  # noqa: E402
@@ -15,6 +16,7 @@ import tempfile as _tf  # noqa: E402
 mcp_guard.SNAPSHOT_PATH = Path(_tf.mkdtemp()) / "mcp_snapshot.json"   # not the real ~/.aegis one
 import mcp_scan  # noqa: E402
 import scan_engine as se  # noqa: E402
+from sources import npm  # noqa: E402
 
 # ---- launch commands
 assert mcp_scan.launch_command({"command": "npx", "args": ["-y", "@a/b", "/tmp/x y"]}) == "npx -y @a/b '/tmp/x y'"
@@ -46,6 +48,7 @@ def fake(verdict, rule=None, eco="npm"):
 
 orig = (se.ECOSYSTEM_SCANNERS["npm"], guard_core.check_integrity, guard_core.scan_packages)
 guard_core.check_integrity = lambda: []
+npm.install_script_deps = lambda *a, **k: ([], [])      # no registry walk: the result must not depend on today's releases
 guard_core.scan_packages = lambda items: [fake("ALLOW", eco="pypi")(n, v) for n, v in items]
 try:
     with tempfile.TemporaryDirectory() as d:

@@ -14,7 +14,8 @@ AegisPilot sends package names, versions and source URLs taken from the command.
 | `api.osv.dev` | every package check; `guard_cli.py paths --judge` | package names, versions and ecosystem; advisory ids |
 | `codeload.github.com` | a `git+https://github.com/...` install, a plugin from GitHub; `repair` of a plugin | the repository and ref to download |
 | `github.com` | once per version, on the first check (or `guard_cli.py native-install`) | the [compiled module](install.md#the-compiled-module) for your system from this repository's `native-<version>` release |
-| `github.com` | once, on the first PyPI check (or `guard_cli.py ml-install`); never with `AEGIS_ML=0` or after `ml-uninstall` | the two [ML model](ml.md) files from this repository's release |
+| `github.com` | once, on the first PyPI check (or `guard_cli.py ml-install`); never with `AEGIS_ML=0` or after `ml-uninstall` | the [ML model](ml.md) file from this repository's `ml-models-v3` release |
+| `github.com` | once, on the first npm check (or `guard_cli.py ml-install`); never with `AEGIS_ML=0` or after `ml-uninstall` | the [npm ML model](ml-npm.md) file from this repository's `ml-models-npm-7` release |
 | the git host or URL in your command | a `git+https://` install from another host, or an https archive URL | an https request, or a shallow `git fetch`, for that source |
 
 Notes:
@@ -39,7 +40,6 @@ Downloaded files are unpacked into a temporary folder, read as text and deleted.
 | `.aegis/attack_paths.json`, `.aegis/attack_paths/<decision id>.json` | install decisions; `guard_cli.py paths` | attack paths for the decision |
 | `.aegis/osv/` | `guard_cli.py paths --judge` | OSV advisory texts for the agent to quote |
 | `.aegis/reports/*.md` | every BLOCK; `guard_cli.py report --format md` | a Markdown report of the decision |
-| `.aegis/cache/verdicts.json` | auto mode, when an install is held | the held packages the agent was shown in the last 30 minutes (so the same install sent again goes ahead once) |
 | `.aegis/policy.json` | only when you create it | mode, allow and deny lists |
 
 `.aegis-ai/cve_judgments.json` is written by the agent during `paths --judge`, not by the guard.

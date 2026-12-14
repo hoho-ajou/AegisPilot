@@ -5,7 +5,7 @@
     "known_malicious": [
       {"expect": "hit", "verdict": "BLOCK", "why": "MAL- record in OSV", "scan_verdict": "NEEDS_HUMAN_REVIEW",
        "features": {"osv_vulns": [{"id": "MAL-2025-6794", "summary": "Malicious code in num2words (PyPI)"}]}},
-      {"expect": "hit", "verdict": "BLOCK", "why": "Description says the release was changed through an account takeover (ctx 0.2.6)",
+      {"expect": "miss", "why": "An advisory without a MAL- record is a known vulnerability, also when it describes a takeover (ctx 0.2.6)",
        "features": {"osv_vulns": [{"id": "PYSEC-2022-199", "summary": "", "details": "The ctx hosted project on PyPI was taken over via user account compromise"}]}},
       {"expect": "miss", "why": "Text describing what a vulnerability enables is not malware (requests)",
        "features": {"osv_vulns": [{"id": "GHSA-x", "summary": "Requests may follow redirects to malicious URLs"}]}},

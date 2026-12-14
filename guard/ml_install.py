@@ -2,7 +2,7 @@
 AegisPilot - installs the ML model (guard/ml) for this user: on the first PyPI check (auto_install), or ahead of time
 with `guard_cli.py ml-install`.
 
-  ~/.aegis/ml/models: the two model files of ml/models.json (JSON, read by the standard library only), downloaded from
+  ~/.aegis/ml/models: the model files of ml/models.json (JSON, read by the standard library only), downloaded from
   the GitHub release named there, or copied from a folder (--from DIR, e.g. offline). A file whose SHA-256 differs from
   models.json is refused. Nothing else is installed: no environment, no pip.
 
@@ -259,7 +259,7 @@ def status(folder: Path) -> str:
     if problem and none_there and failed:
         return f"not installed: the last automatic download failed ({failed[1]}). To retry now: guard_cli.py ml-install" + tail
     if problem and none_there:
-        return "not installed yet: downloaded automatically on the first PyPI check (about 9MB; AEGIS_ML=0 turns ML off)" + tail
+        return "not installed yet: downloaded automatically on the first PyPI check (about 2MB; AEGIS_ML=0 turns ML off)" + tail
     if problem:
         return f"not used: {problem} (run guard_cli.py ml-install)" + tail
     return f"installed in {folder}" + tail

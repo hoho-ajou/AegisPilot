@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
+import _offline  # noqa: E402,F401
 os.environ.update({"AEGIS_ML": "0", "AEGIS_MCP_SCAN": "0"})        # the event itself, not the package scans
 _HOME = tempfile.mkdtemp()
 os.environ["HOME"] = _HOME                                           # ~/.aegis/acks.json of this test only
