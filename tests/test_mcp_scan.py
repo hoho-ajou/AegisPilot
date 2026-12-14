@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
+import _offline  # noqa: E402,F401
 os.environ["AEGIS_ML"] = "0"
 os.environ["AEGIS_MODE"] = "user"      # the approval-window path; auto mode is tests/test_auto_events.py
 import guard_core  # noqa: E402

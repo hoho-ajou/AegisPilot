@@ -11,6 +11,7 @@ os.environ["HOME"] = HOME                  # verdicts are kept per user (~/.aegi
 UF = Path(HOME) / ".aegis/cache/verdicts.json"
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
+import _offline  # noqa: E402,F401
 import scan_engine as se  # noqa: E402
 import verdict_cache as VC  # noqa: E402
 from sources import pypi  # noqa: E402

@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
+import _offline  # noqa: E402,F401
 os.environ["AEGIS_ML"] = "0"
 from install_parse import parse_install_command  # noqa: E402
 from sources import npm  # noqa: E402
