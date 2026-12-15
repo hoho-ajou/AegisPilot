@@ -92,7 +92,7 @@ Hard rule conditions in `scoring.json` are written as `{"field": name}` (value i
 | Target | Languages read as code | Skipped folders |
 |---|---|---|
 | `pypi` | python | tests, top-level maintenance folders (`paths.dev_toplevel`); the behavior check still reads one that install, import or a `.pth` line reaches |
-| `npm` | js, shell (package.json install scripts are read as `package.json#<event>.sh`, `node -e` code as `.js`) | tests, `dev_names` (`scripts/` is not skipped for npm, because it runs at install time) |
+| `npm` | js, shell (package.json install scripts are read as `package.json#<event>.sh`, `node -e` code as `.js`) | tests, `dev_names` (`scripts/` is not skipped for npm, because it runs at install time); the behavior check still reads one that the package's entry files load or start (`spawn('node', [path.join(__dirname, 'tests', 'x.js')])`), and reads as JavaScript an entry file (`main`, `exports`, `bin`) or a loaded file without a JavaScript suffix that is not a binary or an asset (`"main": "system.img"`) |
 | `bundle` | python, js, shell (skills, plugins, hooks) | none |
 
 PyPI package scans read `.py` files as code; files installed outside the package and files that install code runs are read in their own language (below).

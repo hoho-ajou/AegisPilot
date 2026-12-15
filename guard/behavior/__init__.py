@@ -536,7 +536,9 @@ def _plan(files: list[Path], features, ctx: Context | None = None) -> tuple[list
     install_setups = rule_engine.install_time_setups(rs, files)
     install_files = [str(f).replace("\\", "/") for f in (getattr(features, "install_time_files", None) or [])]
     out, held = [], []
-    js_loaded = _js_loaded(files, rule_engine) if getattr(features, "ecosystem", None) == "npm" else None
+    npm = getattr(features, "ecosystem", None) == "npm"
+    js_loaded, js_other = _js_loaded(files, rule_engine) if npm else (None, {})
+    reached = (js_loaded[0] | js_loaded[1]) if js_loaded is not None else set(js_other)
     for path in files:
         try:
             if not path.is_file():
@@ -544,9 +546,11 @@ def _plan(files: list[Path], features, ctx: Context | None = None) -> tuple[list
         except OSError:
             continue
         lang = _lang(rs, rule_engine, path)
+        rel = rule_engine.package_relative(path).replace("\\", "/")
+        if lang is None and rel in reached and not path.name.startswith("package.json#"):
+            lang = "js"                                  # Node runs it as JavaScript: `"main": "system.img"`
         if lang is None:
             continue
-        rel = rule_engine.package_relative(path).replace("\\", "/")
         lifecycle = path.name.startswith("package.json#")
         run_by_install = lifecycle or any(rel == f or rel.endswith("/" + f) for f in install_files)
         if lang not in code_langs and not run_by_install:
@@ -575,7 +579,11 @@ def _plan(files: list[Path], features, ctx: Context | None = None) -> tuple[list
             phase = "import" if lang == "js" else "command"
             if lang == "js" and js_loaded is not None and rel not in js_loaded[0]:
                 phase = "command" if rel in js_loaded[1] else "call"   # runs only when asked for by path or as a command
-        if phase in ("import", "command") and (rule_engine.is_test_path(rs, path)
+            elif lang == "js" and js_loaded is None and rel in js_other:
+                phase = js_other[rel]
+        # a test or maintenance file is held back unless the package's own code loads or starts it (an entry file
+        # that spawns tests/special-event.min.js): then it runs like the rest
+        if phase in ("import", "command") and rel not in reached and (rule_engine.is_test_path(rs, path)
                                                or rule_engine.is_dev_path(rs, path, set(dev_names) if dev_names else None)):
             held.append((path, rel, lang, phase))
             continue
@@ -598,8 +606,9 @@ def _plan(files: list[Path], features, ctx: Context | None = None) -> tuple[list
     return out, held
 
 
-def _js_loaded(files: list[Path], rule_engine) -> tuple[set[str], set[str]] | None:
-    """npm: (files that run when the package is loaded, bin files) - see js_entry; None when that cannot be told."""
+def _js_loaded(files: list[Path], rule_engine) -> tuple[tuple[set[str], set[str]] | None, dict[str, str]]:
+    """npm: ((files that run when the package is loaded, bin files) - see js_entry - or None when that cannot be told,
+    {entry file without a JavaScript suffix: phase})."""
     from . import js_entry
     by_rel = {}
     for path in files:
@@ -607,9 +616,14 @@ def _js_loaded(files: list[Path], rule_engine) -> tuple[set[str], set[str]] | No
             continue
         by_rel.setdefault(rule_engine.package_relative(path).replace("\\", "/"), path)
     try:
-        return js_entry.loaded_files(by_rel)
+        loaded = js_entry.loaded_files(by_rel)
     except Exception:
-        return None
+        loaded = None
+    try:
+        other = js_entry.other_entries(by_rel)
+    except Exception:
+        other = {}
+    return loaded, other
 
 
 def import_root(rel: str) -> bool:

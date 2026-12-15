@@ -16,6 +16,12 @@ import re
 from pathlib import Path
 
 _EXTS = (".js", ".cjs", ".mjs", ".jsx")
+# Node runs any other file it is asked to load as JavaScript (`"main": "system.img"`, `require("./data.db")`), except
+# these: JSON, native addons, and the assets bundlers turn into modules (a style sheet, a picture, a template)
+_NOT_CODE = (".json", ".json5", ".node", ".wasm", ".css", ".scss", ".sass", ".less", ".styl", ".html", ".htm", ".svg",
+             ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".md", ".txt", ".graphql", ".gql", ".vue", ".svelte",
+             ".yaml", ".yml", ".ts", ".tsx", ".mts", ".cts", ".map", ".woff", ".woff2", ".ttf", ".eot", ".exe", ".dll",
+             ".so", ".dylib", ".jsc")
 _SPEC = r"""(?:'([^'\n]*)'|"([^"\n]*)"|`([^`$\n]*)`)"""
 _STATIC = re.compile(r"""(?:\brequire\s*\(\s*|\bimport\s*\(\s*|\bfrom\s*|\bimport\s+|\bexport\s*\*\s*from\s*)""" + _SPEC)
 _CALL = re.compile(r"""(?<![\w$.])(?:require|import)\s*\(\s*([^\s)])""")
@@ -94,6 +100,46 @@ def _resolve(spec: str, base_dir: str, files: dict[str, Path], depth: int = 0) -
     return None
 
 
+_BINARY_MAGIC = (b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce",
+                 b"\xca\xfe\xba\xbe", b"PK\x03\x04", b"\x1f\x8b", b"\x00asm", b"\x89PNG", b"\xff\xd8\xff", b"GIF8")
+
+
+def _text_code(rel: str, files: dict[str, Path]) -> bool:
+    """A file of another suffix that Node would run as JavaScript when asked to load it: not an asset and not a file of
+    a binary format (an executable, an archive, a picture). Bytes past the start do not matter: a comment can hold
+    any (`/** !<arch>...` in front of the code)."""
+    if rel.lower().endswith(_NOT_CODE):
+        return False
+    try:
+        with open(files[rel], "rb") as fh:
+            head = fh.read(8)
+    except OSError:
+        return False
+    return bool(head.strip()) and not head.startswith(_BINARY_MAGIC)
+
+
+def other_entries(files: dict[str, Path]) -> dict[str, str]:
+    """{file: "import" | "command"} for the entry files package.json names (main, exports, bin) that have no JavaScript
+    suffix but that Node runs as JavaScript (`"main": "system.img"`): known even when loaded_files cannot tell the rest."""
+    pj = files.get("package.json")
+    if pj is None:
+        return {}
+    try:
+        pkg = json.loads(pj.read_text(encoding="utf-8-sig", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(pkg, dict):
+        return {}
+    load, bins = _entry_specs(pkg)
+    out: dict[str, str] = {}
+    for specs, phase in ((bins, "command"), (load, "import")):
+        for s in specs:
+            r = _resolve(s, "", files)
+            if r and not r.endswith(_EXTS) and _text_code(r, files):
+                out[r] = phase
+    return out
+
+
 def _requests(text: str) -> tuple[list[str], bool]:
     """(literal module names the text loads, whether it also loads one by a computed name)."""
     specs = [a or b or c for a, b, c in _STATIC.findall(text)]
@@ -132,7 +178,7 @@ def _walk(todo: list[str], files: dict[str, Path], name: str | None, strict: boo
     seen: set[str] = set()
     while todo:
         rel = todo.pop()
-        if rel in seen or not rel.endswith(_EXTS):
+        if rel in seen or not (rel.endswith(_EXTS) or _text_code(rel, files)):
             continue
         seen.add(rel)
         try:

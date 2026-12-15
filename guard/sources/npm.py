@@ -722,6 +722,11 @@ def script_named_files(files: list[Path]) -> list[str]:
         main = doc.get("main")
         if isinstance(main, str) and _inside(Path("."), main) is not None:
             out.append(re.sub(r"^\./", "", main))
+        # bin files run as commands whatever their suffix (`"bin": {"x": "bin/cli"}`, a #! script without one)
+        b = doc.get("bin")
+        for v in ([b] if isinstance(b, str) else list(b.values()) if isinstance(b, dict) else []):
+            if isinstance(v, str) and v.strip() and _inside(Path("."), v) is not None:
+                out.append(re.sub(r"^\./", "", v))
     return list(dict.fromkeys(out))
 
 
