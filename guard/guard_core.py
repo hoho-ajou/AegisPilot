@@ -357,7 +357,7 @@ def _open_scope(scope: list, scan_engine, project_dir: str) -> None:
     scope.append(scan_engine.command_end)
     try:
         import verdict_cache
-        verdict_cache.begin(project_dir)               # ALLOW verdicts of the same files within 6 hours (verdict_cache.py)
+        verdict_cache.begin(project_dir)               # verdicts of the same files scanned before (verdict_cache.py)
         scope.append(verdict_cache.end)
     except Exception:
         pass

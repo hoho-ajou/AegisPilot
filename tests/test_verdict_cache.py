@@ -8,7 +8,16 @@ from pathlib import Path
 
 HOME = tempfile.mkdtemp(prefix="vc-home-")
 os.environ["HOME"] = HOME                  # verdicts are kept per user (~/.aegis/cache), holds per project
-UF = Path(HOME) / ".aegis/cache/verdicts.json"
+UF = Path(HOME) / ".aegis/cache/verdicts.sqlite"
+
+
+def db():
+    import sqlite3
+    return sqlite3.connect(str(UF), isolation_level=None)
+
+
+def keys():
+    return [k for (k,) in db().execute("SELECT k FROM entries WHERE k NOT LIKE '%|%'")]
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
 import _offline  # noqa: E402,F401
@@ -48,8 +57,7 @@ try:
         VC.begin(d); v1 = se.scan_package("good", "2.0"); VC.end()
         VC.begin(d); v2 = se.scan_package("good", "2.0"); VC.end()
         assert len(scans) == 3 and v2.verdict == "ALLOW" and v2.features.from_cache, scans
-        doc = json.loads(UF.read_text())
-        (k,) = doc["entries"]
+        (k,) = keys()
         assert k == "pypi:good==2.0#good-2.0-py3-none-any.whl:" + "a" * 64, k      # the wheel pip installs, by hash
 
         # a file added to the release that pip now prefers (another wheel name): a new key, scanned again
@@ -66,18 +74,19 @@ try:
         osv.clear()
 
         # other rules / models / guard: the cache starts empty
-        doc = json.loads(UF.read_text())
-        doc["fp"] = "other-guard"
-        UF.write_text(json.dumps(doc))
+        db().execute("UPDATE meta SET v = 'other-guard' WHERE k = 'fp'")
         VC.begin(d); se.scan_package("good", "2.0"); VC.end()
         assert len(scans) == 6
-        assert json.loads(UF.read_text())["fp"] == VC.fingerprint()
+        assert db().execute("SELECT v FROM meta WHERE k = 'fp'").fetchone()[0] == VC.fingerprint()
 
-        # expired entries are scanned again
-        doc = json.loads(UF.read_text())
-        for e in doc["entries"].values():
-            e["t"] = time.time() - VC.TTL_SECONDS - 1
-        UF.write_text(json.dumps(doc))
+        # no fixed lifetime: an entry stored long ago is still reused, and reusing it marks it used now
+        db().execute("UPDATE entries SET t = ?, used = ?", (time.time() - 10 * 86400, time.time() - 10 * 86400))
+        VC.begin(d); v = se.scan_package("good", "2.0"); VC.end()
+        assert len(scans) == 6 and v.features.from_cache
+        assert time.time() - db().execute("SELECT min(used) FROM entries").fetchone()[0] < 60
+        # an entry not used for UNUSED_DAYS is removed (pruned at most once a day) and scanned again
+        db().execute("UPDATE entries SET used = ?", (time.time() - VC.UNUSED_SECONDS - 1,))
+        db().execute("UPDATE meta SET v = '0' WHERE k = 'pruned'")
         VC.begin(d); se.scan_package("good", "2.0"); VC.end()
         assert len(scans) == 7
 
@@ -92,11 +101,10 @@ try:
         import post_rules
         assert post_rules.apply(v, "3.0", True, None, None)[1]["rule"] == "fresh_release"
         # a day later by the registry's date, the same entry: the rule and the older version it named are gone
-        doc = json.loads(UF.read_text())
-        for k, e in doc["entries"].items():
-            if "==3.0#" in k:
-                e["v"]["features"]["safe_version"] = "2.0"
-        UF.write_text(json.dumps(doc))
+        for k, v in list(db().execute("SELECT k, v FROM entries WHERE k LIKE '%==3.0#%'")):
+            e = json.loads(v)
+            e["features"]["safe_version"] = "2.0"
+            db().execute("UPDATE entries SET v = ? WHERE k = ?", (json.dumps(e), k))
         fresh["upload_time_iso_8601"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 25 * 3600))
         VC.begin(d); v = se.scan_package("good", "3.0"); VC.end()
         assert v.features.from_cache and v.features.safe_version is None
@@ -116,9 +124,19 @@ try:
 
         VC.end()
 
-        # a damaged file is a miss, never a crash; AEGIS_CACHE=0 turns it off
-        UF.write_text("{broken")
+        # a damaged file is replaced, never a crash; AEGIS_CACHE=0 turns it off
+        for suffix in ("-wal", "-shm"):
+            Path(str(UF) + suffix).unlink(missing_ok=True)
+        UF.write_bytes(b"{broken" * 200)
+        n = len(scans)
         VC.begin(d); se.scan_package("good", "2.0"); VC.end()
+        VC.begin(d); se.scan_package("good", "2.0"); VC.end()
+        assert len(scans) == n + 1
+        # the JSON file of older guards is removed
+        old = UF.parent / "verdicts.json"
+        old.write_text("{}")
+        VC.begin(d); VC.end()
+        assert not old.exists()
         os.environ["AEGIS_CACHE"] = "0"
         assert not VC.enabled()
         os.environ.pop("AEGIS_CACHE")
@@ -176,20 +194,14 @@ finally:
     guard_core.scan_packages = keep
 print("verdict_cache decisions: all cases passed")
 
-# two hooks at the same time (parallel tool calls): both sets of entries survive, each with its own expiry
+# two hooks at the same time (parallel tool calls): both sets of entries survive
 with tempfile.TemporaryDirectory() as d:
-    VC.begin(d)                                                     # hook B reads the file
-    snapshot_b = json.loads(json.dumps(VC._state["doc"]))
-    VC.end()
-    VC.begin(d)                                                     # hook A adds an entry
-    VC.put(VC.key("pypi", "x", "1.0", "x.whl:1"), se.Verdict("ALLOW", 0.0, [], se.ScanFeatures(name="x", version="1.0", fetch_ok=True)))
-    VC.end()
-    VC.begin(d)                                                     # hook B ends later with its older view + its entry
-    VC._state["doc"] = snapshot_b
+    VC.begin(d)                                                     # hook B starts
     VC.put(VC.key("pypi", "y", "1.0", "y.whl:1"), se.Verdict("ALLOW", 0.0, [], se.ScanFeatures(name="y", version="1.0", fetch_ok=True)))
-    VC.end()
-    doc = json.loads(UF.read_text())
-    assert {"pypi:x==1.0#x.whl:1", "pypi:y==1.0#y.whl:1"} <= set(doc["entries"]), doc["entries"].keys()
+    db().execute("INSERT OR REPLACE INTO entries (k, v, t, used) VALUES (?, ?, ?, ?)",     # hook A writes meanwhile
+                 ("pypi:x==1.0#x.whl:1", "{}", time.time(), time.time()))
+    VC.end()                                                        # hook B ends later
+    assert {"pypi:x==1.0#x.whl:1", "pypi:y==1.0#y.whl:1"} <= set(keys()), keys()
 
 # auto mode, a hold with no name and version (an index the guard cannot scan): stays refused
 keep = guard_core.scan_packages
@@ -220,7 +232,7 @@ print("verdict_cache merge and holds: all cases passed")
 
 # per user: a verdict found in one project is reused in another
 scans.clear()
-UF.unlink(missing_ok=True)                 # earlier cases left good==2.0 in the user cache
+db().execute("DELETE FROM entries")        # earlier cases left good==2.0 in the user cache
 saved2 = (pypi.metadata, se._scan_release, se.query_osv)
 try:
     pypi.metadata = lambda n: META
@@ -234,3 +246,31 @@ try:
 finally:
     pypi.metadata, se._scan_release, se.query_osv = saved2
 print("verdict_cache per user: all cases passed")
+
+# a dependency tree's OSV batch answer stands in for the per-package question on a cached verdict
+scans.clear()
+saved3 = (pypi.metadata, se._scan_release, se.query_osv)
+asked = []
+try:
+    pypi.metadata = lambda n: META
+    se._scan_release = fake_release
+    se.query_osv = lambda name, version, *a: asked.append((name, version)) or []
+    with tempfile.TemporaryDirectory() as p1:
+        db().execute("DELETE FROM entries")
+        VC.begin(p1); se.scan_package("good", "2.0"); VC.end()
+        assert scans == [("good", "2.0")]
+        se.command_begin()
+        try:
+            se.note_osv_batch("pypi", [("Good", "2.0")], [{}])          # the batch found nothing: no question of its own
+            asked.clear()
+            VC.begin(p1); v = se.scan_package("good", "2.0"); VC.end()
+            assert v.features.from_cache and asked == [] and scans == [("good", "2.0")], (asked, scans)
+            se.note_osv_batch("pypi", [("good", "2.0")], [{"vulns": [{"id": "MAL-2026-1"}]}])   # OSV knows more now
+            VC.begin(p1); v = se.scan_package("good", "2.0"); VC.end()
+            assert not v.features.from_cache and len(scans) == 2, scans
+        finally:
+            se.command_end()
+        assert se.osv_batch_ids("good", "2.0") is None                   # kept for one command only
+finally:
+    pypi.metadata, se._scan_release, se.query_osv = saved3
+print("verdict_cache with the OSV batch: all cases passed")

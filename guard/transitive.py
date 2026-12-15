@@ -244,6 +244,11 @@ def osv_malicious(found: list[dict], timeout: float = 15) -> dict[tuple[str, str
         return {}
     results = osv_batch.query([{"package": {"name": r["name"], "ecosystem": "PyPI"}, "version": r["version"]}
                                for r in items], timeout)
+    try:
+        import scan_engine
+        scan_engine.note_osv_batch("pypi", [(r["name"], r["version"]) for r in items], results)
+    except Exception:
+        pass
     out = {}
     for r, res in zip(items, results):
         ids = [v.get("id", "") for v in (res or {}).get("vulns") or [] if str(v.get("id", "")).startswith(

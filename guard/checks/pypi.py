@@ -46,7 +46,7 @@ def _look_back(packages) -> tuple[dict, dict, dict, list]:
                 import verdict_cache
                 ck = scan_engine._cache_key_pypi(name, meta, version)
                 ck = "vdiff|" + ck if ck else None
-                found, kept = verdict_cache.aux_get(ck)          # the same release file compared before (6 h)
+                found, kept = verdict_cache.aux_get(ck)          # the same release file compared before
                 if found and isinstance(kept, dict):
                     vdiff_box[(name, version)] = kept.get("diff")
                     if kept.get("feats"):
