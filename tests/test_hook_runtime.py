@@ -87,6 +87,16 @@ assert code == 0 and out is None, (code, out)                     # still only f
 r = subprocess.run([sys.executable, str(IMPL / "hooks" / "pretooluse_check.py")], input="not json", capture_output=True, text=True)
 assert r.returncode == 0 and not r.stdout.strip()
 
+# 5b) the answer goes out as UTF-8 even where the pipes use a narrow code page (Windows: cp949, cp1252); a reason
+# with a character it cannot hold raised UnicodeEncodeError, and every install got "internal error" instead of a check
+import os  # noqa: E402
+code = (f"import sys; sys.path.insert(0, {str(IMPL)!r}); import hook_runtime; "
+        "hook_runtime.run(lambda e: hook_runtime.emit('confirm', 'held \\u2014 \\ud55c\\uae00 \\u2192 2.0'), lambda e: True, 'test')")
+r = subprocess.run([sys.executable, "-c", code], input=json.dumps(INSTALL).encode(), capture_output=True, timeout=60,
+                   env={**os.environ, "PYTHONIOENCODING": "ascii"})
+assert r.returncode == 0 and b"UnicodeEncodeError" not in r.stderr, r.stderr[-500:]
+assert json.loads(r.stdout.decode("utf-8"))["hookSpecificOutput"]["permissionDecisionReason"].startswith("held — 한글 → 2.0"), r.stdout
+
 # 6) the three time limits must nest: scan budget < the guard's own deadline < the hook timeout in settings
 import hook_runtime, scan_engine, guard_cli  # noqa: E402
 assert scan_engine.SCAN_BUDGET_SECONDS < hook_runtime.HOOK_DEADLINE_SECONDS < guard_cli.HOOK_TIMEOUT_SECONDS, \
