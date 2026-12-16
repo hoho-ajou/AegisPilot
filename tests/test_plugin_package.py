@@ -61,7 +61,9 @@ class Sources(unittest.TestCase):
             script = re.search(r'"\$\{CLAUDE_PLUGIN_ROOT\}/([^"\s]+)"', cmd).group(1)
             self.assertTrue((GUARD / script).is_file(), script)
         for script in ("pretooluse_check.py", "pretooluse_editwrite_check.py"):
-            self.assertIn(f'python3 -I "${{CLAUDE_PLUGIN_ROOT}}/hooks/{script}"', commands)
+            # python3, then the Windows Python launcher when python3 is the Microsoft Store alias (it runs no Python)
+            path = f'"${{CLAUDE_PLUGIN_ROOT}}/hooks/{script}"'
+            self.assertIn(f'python3 -I {path} || py -3 -I {path}', commands)
         self.assertTrue(all(h.get("timeout", 0) >= 600 for m in hooks["PreToolUse"] for h in m["hooks"]))
         self.assertTrue((GUARD / "hooks" / "python_check.sh").stat().st_mode & 0o111)
 

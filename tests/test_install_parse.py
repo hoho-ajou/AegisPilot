@@ -413,3 +413,20 @@ with tempfile.TemporaryDirectory() as d:
     (Path(d) / "more.txt").write_text("nestedpkg\n")
     check("pip install -r r.txt", [("nestedpkg", None), ("foo", None)], ["custom_index"], cwd=d)
 print("review 2026-12-07 shapes: ok")
+
+# Windows shells, as Claude Code's PowerShell tool sends them (2026-12-16)
+import base64  # noqa: E402
+check('cmd /c "pip install six==1.16.0"', [("six", "1.16.0")])
+check('cmd.exe /C pip install six', [("six", None)])
+check('pwsh -Command "pip install six"', [("six", None)])
+check('powershell.exe -c "pip install six"', [("six", None)])
+check("pwsh -EncodedCommand " + base64.b64encode("pip install six".encode("utf-16-le")).decode(), [("six", None)])
+check('iex "pip install six"', [("six", None)])
+check('Invoke-Expression "pip install six"', [("six", None)])
+check('Start-Process pip -ArgumentList "install six"', [("six", None)])
+check('Start-Process -FilePath pip.exe -ArgumentList "install six" -Wait', [("six", None)])
+check("Get-ChildItem; Write-Output done", [])
+for c in ("npm.cmd install evil", 'cmd /c "npm install evil"', 'Start-Process npm -ArgumentList "install evil"', "pnpm.ps1 add evil"):
+    p = parse_install_command(c)
+    assert p.ecosystem_packages == [("npm", "evil", None)], (c, p.ecosystem_packages)
+print("windows shells: ok")

@@ -1,5 +1,5 @@
 {
-  "description": "AegisPilot: checks install and settings-change commands before they run. The 600s timeout is longer than the guard's own deadline (570s) and scan budget (540s), because a hook that times out lets the command through unchecked.",
+  "description": "AegisPilot: checks install and settings-change commands before they run. The 600s timeout is longer than the guard's own deadline (570s) and scan budget (540s), because a hook that times out lets the command through unchecked. `|| py -3`: on Windows `python3` can be the Microsoft Store alias, which runs no Python and exits with an error, and a hook that fails lets the command through; the Python launcher runs it instead.",
   "hooks": {
     "SessionStart": [
       {
@@ -14,11 +14,11 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|PowerShell",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/pretooluse_check.py\"",
+            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/pretooluse_check.py\" || py -3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/pretooluse_check.py\"",
             "timeout": 600
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/pretooluse_editwrite_check.py\"",
+            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/pretooluse_editwrite_check.py\" || py -3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/pretooluse_editwrite_check.py\"",
             "timeout": 600
           }
         ]

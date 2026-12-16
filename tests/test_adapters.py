@@ -197,4 +197,14 @@ with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
     r = user["hookSpecificOutput"]["permissionDecisionReason"]
     assert ".aegis/last_review.json" in r and "/aegis " not in r and "cannot ask a person" in r, r
 
+# 5) Claude Code's PowerShell tool (Windows) goes through the same install check; a backtick ends a continued line
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guard"))
+from adapters import claude_code  # noqa: E402
+assert claude_code.shell_command({"tool_name": "PowerShell", "cwd": "/w", "tool_input": {"command": "pip install six `\n  requests"}}) \
+    == ("pip install six    requests", "/w")
+assert claude_code.shell_command({"tool_name": "Bash", "cwd": "/w", "tool_input": {"command": "echo `id`"}}) == ("echo `id`", "/w")
+assert claude_code.shell_command({"tool_name": "Read", "cwd": "/w", "tool_input": {"command": "x"}}) is None
+hooks = json.loads((Path(__file__).resolve().parents[1] / "guard/hooks/hooks.json").read_text())["hooks"]["PreToolUse"]
+assert hooks[0]["matcher"] == "Bash|PowerShell" and "|| py -3 -I" in hooks[0]["hooks"][0]["command"], hooks[0]
+
 print("adapters: all cases passed")

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 NAME = "claude-code"
@@ -37,7 +38,7 @@ CONFIG_FRAGMENTS = [".claude/settings.json", ".claude/settings.local.json", ".cl
 CONFIG_ENV_VARS = ("CLAUDE_CONFIG_DIR",)          # moves the settings folder: `CLAUDE_CONFIG_DIR=/tmp/x claude` runs without the guard
 MCP_CONFIG_NAMES = (".mcp.json", ".claude.json")
 PLUGIN_FRAGMENTS = (".claude/plugins/",)          # installed plugins, the guard among them (guard_paths.guard_own_fragments)
-SHELL_TOOLS = ("Bash",)
+SHELL_TOOLS = ("Bash", "PowerShell")              # PowerShell: Claude Code's shell tool on Windows
 FILE_TOOLS = ("Edit", "MultiEdit", "Write")
 _DECISION = {"confirm": "ask", "refuse": "deny", "ask": "ask", "deny": "deny"}
 
@@ -70,7 +71,11 @@ def shell_command(event: dict):
     if event.get("tool_name") not in SHELL_TOOLS:
         return None
     command = (event.get("tool_input") or {}).get("command", "")
-    return (command, event.get("cwd") or os.getcwd()) if isinstance(command, str) else None
+    if not isinstance(command, str):
+        return None
+    if event.get("tool_name") == "PowerShell":
+        command = re.sub(r"`\r?\n", " ", command)     # a backtick at the end of a line continues it in PowerShell
+    return (command, event.get("cwd") or os.getcwd())
 
 
 def _proposed_text(tool: str, tool_input: dict, file_path: str) -> str | None:

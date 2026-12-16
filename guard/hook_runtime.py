@@ -26,7 +26,6 @@ import os
 import re
 import sys
 import threading
-import traceback
 import warnings
 from typing import Callable
 # package code is parsed, never run: its own SyntaxWarnings ("invalid escape sequence") are not ours to print
@@ -241,6 +240,7 @@ def run(main: Callable[[dict], None], relevant: Callable[[dict], bool], label: s
     try:
         main(event)
     except Exception as e:      # last resort: report it, never crash silently into a pass
+        import traceback                # loaded on the error path only
         traceback.print_exc(file=sys.stderr)
         surface(f"[AegisPilot] Internal guard error ({type(e).__name__}): this command was not checked ({label}). "
                 "Check it yourself before allowing. Details: /aegis")

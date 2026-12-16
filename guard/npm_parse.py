@@ -366,6 +366,7 @@ def handle(toks: list[str], parsed, cwd: Path | None, home: Path | None = None, 
     if not toks:
         return False
     head, rest = Path(toks[0]).name, toks[1:]
+    head = re.sub(r"\.(cmd|exe|ps1|bat)$", "", head, flags=re.I)   # Windows: npm.cmd, pnpm.ps1, bun.exe
     tool = {"npx": "npm", "pnpx": "pnpm", "bunx": "bun"}.get(head, head)
     if tool not in _INSTALL:
         return False

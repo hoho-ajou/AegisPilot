@@ -353,6 +353,7 @@ def claude_reason(detail: str, offers: list | None = None, rules: list | None = 
 def _change_text(held: list, records: list | None) -> str:
     """User mode: one question to the person, built from the changes for every held package (BLOCK and REVIEW alike);
     yes -> make those changes and install again (checked again), no -> stop."""
+    held = ordered_held(list(held))
     return ("ask the user in one sentence: \"" + user_question(held) + "\" and wait for the answer. If the user agrees, make "
             "exactly those changes and run the install again. If the user does not agree or does "
             "not answer, change nothing and stop.\n" + next_step(held, records or []) + "\n")
@@ -573,7 +574,9 @@ def passed_text(records: list) -> str:
 def next_step(held: list, records: list) -> str:
     """The changes that let the install go on, one line per held package, and the packages that passed. The rest of the
     install stays as it is; the changed install is checked again."""
-    changes = [_change(r)[1] for r in held[:9]]
+    changes = [_change(r)[1] for r in held[:SHOWN_HELD]]
+    if len(held) > SHOWN_HELD:
+        changes.append(f"the other {len(held) - SHOWN_HELD} held package(s) named above: another version, or leave them out")
     passed = passed_text(records)
     return ("Next step: change only these, wherever the install lists them, and run the install again:\n" + "\n".join(f"- {c}" for c in changes)
             + (f"\n{passed} (keep them as they are)" if passed else ""))
@@ -603,13 +606,57 @@ def user_question(held: list) -> str:
             parts.append(f"leave out {name}")
         else:
             parts.append(f"keep {name} as it is or leave it out")
+    if len(held) > 6:
+        parts.append(f"the same for the other {len(held) - 6} held package(s)")
     return "Run the install again and " + "; ".join(parts) + "?"
+
+
+# Rules that say the guard could not check something, or that rest on a score or an advisory rather than on what the code
+# does. A package held for something else (a behavior finding, a name, an install script) is listed before these.
+_WEAK_RULES = {"osv_unavailable", "fresh_release", "known_vulnerability", "ml_score", "scan_failed", "unscanned",
+               "not_analyzed", "not_checked"}
+SHOWN_HELD = 9      # packages listed with their rules; the rest are named in one line and listed in the data block
+
+
+def _hold_rank(rec: dict) -> int:
+    """0 BLOCK, 1 held for what the code or the release does, 2 the ML score, 3 a known vulnerability, 4 could not check."""
+    from review_report import verdict_rule_names
+    if str(rec.get("verdict")) == "BLOCK":
+        return 0
+    base = {re.split(r"[@.]", n, 1)[0] for n in verdict_rule_names(rec)}
+    if not base or base - _WEAK_RULES:
+        return 1
+    return 2 if "ml_score" in base else 3 if "known_vulnerability" in base else 4
+
+
+def ordered_held(records: list) -> list:
+    """Held records with the strongest reasons first, so that a cap on what is listed never hides a behavior finding
+    behind packages that are held only because a check could not run (dive-mri 2.0.0: 26 held, 9 listed, all of them
+    "OSV could not be reached", and the one with a wipe finding left out)."""
+    try:
+        return sorted(records, key=_hold_rank)
+    except Exception:
+        return list(records)
+
+
+def _more_line(rest: list) -> str:
+    """'- and N more held: a 1.0, b 2.0, ...' for the held packages past the listed ones."""
+    if not rest:
+        return ""
+    names = []
+    for r in rest[:20]:
+        names.append(f"{display_name(r.get('package'))} {_plain(r.get('version') or '', 30)}".rstrip())
+    more = f" and {len(rest) - 20} others" if len(rest) > 20 else ""
+    return (f"- and {len(rest)} more held package(s), for the same kinds of reasons or weaker ones: "
+            + ", ".join(names) + more + " (each with its rules in the data below)")
 
 
 def held_text(records: list) -> str:
     """'Held by:' and the per-package rule lines, for the person (permission prompt, notice)."""
-    held = _held(list(records)[:9])[0]
-    return "Held by:\n" + "\n".join(held) if held else ""
+    recs = ordered_held(list(records))
+    held = _held(recs[:SHOWN_HELD])[0]
+    more = _more_line(recs[SHOWN_HELD:])
+    return "Held by:\n" + "\n".join(held + ([more] if more else [])) if held else ""
 
 
 def person_notice(verdict: str, records: list, report_path=None, all_records: list | None = None) -> str:
@@ -641,11 +688,16 @@ def auto_reason(rec: dict, others: list | None = None, records: list | None = No
             if blocked else
             "REVIEW — auto mode.\nDo not install the held version(s): the same install is refused again. Install another package or "
             "another version that fits the purpose of the task, or go on with the rest of the task without it. Do not ask a person.")
-    held, data, lines = _held([rec] + list(others or [])[:8])
+    recs = ordered_held([rec] + list(others or []))
+    shown, rest = recs[:SHOWN_HELD], recs[SHOWN_HELD:]
+    held, data, lines = _held(shown)
+    if rest:
+        data += _held(rest[:60])[1]
+        held.append(_more_line(rest))
     return (
         f"[AegisPilot] {head}\n"
         "Held by:\n" + "\n".join(held) + "\n"
-        + next_step([rec] + list(others or [])[:8], records or []) + "\n"
+        + next_step(recs, records or []) + "\n"
         "When the work is done, write the line(s) below, character for character, at the very start of your final answer, then report "
         "the user's task as usual; if you installed something else instead or left it out, say so in one sentence:\n"
         + "\n".join(lines) + "\n"
