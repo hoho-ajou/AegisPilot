@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
 from pathlib import Path
 
 import index_config
@@ -24,7 +23,6 @@ import switches
 from guard_paths import (command_changes_guard_install, command_touches_protected_path, file_path_is_mcp_config,
                          file_path_is_protected, path_is_guard_own, settings_change_disables_guard)
 from install_parse import parse_install_command
-from integrity import check_integrity
 from review_report import (
     PREFIX, cap_line, clean, deny_block, one_liner, write_report,
 )
@@ -34,13 +32,27 @@ from scan_parallel import scan_packages     # threads, or processes for 3+ packa
 ALLOW, CONFIRM, REFUSE = "allow", "confirm", "refuse"
 
 
-@dataclass
 class Decision:
-    action: str = ALLOW
-    reason: str = ""
-    detail: str = ""        # the person-facing report for a side channel (user-mode BLOCK); the adapter decides where
-    final: bool = False     # a held install (REVIEW or BLOCK): no ack, in any mode
-    notice: str = ""        # what the person sees on screen whatever the agent does with the reason (Claude Code: systemMessage)
+    """action, reason; detail: the person-facing report for a side channel (user-mode BLOCK), the adapter decides where;
+    final: a held install (REVIEW or BLOCK), no ack in any mode; notice: what the person sees on screen whatever the
+    agent does with the reason (Claude Code: systemMessage). A plain class, not a dataclass: every shell command the
+    agent runs loads this module, and `dataclasses` (with `inspect`) is a large part of that cost."""
+    _FIELDS = ("action", "reason", "detail", "final", "notice")
+
+    def __init__(self, action: str = ALLOW, reason: str = "", detail: str = "", final: bool = False, notice: str = ""):
+        self.action, self.reason, self.detail, self.final, self.notice = action, reason, detail, final, notice
+
+    def __eq__(self, other):
+        return isinstance(other, Decision) and all(getattr(self, k) == getattr(other, k) for k in self._FIELDS)
+
+    def __repr__(self):
+        return "Decision(" + ", ".join(f"{k}={getattr(self, k)!r}" for k in self._FIELDS) + ")"
+
+
+def check_integrity() -> list:
+    """integrity.check_integrity, loaded when an install is checked (not for every other shell command)."""
+    from integrity import check_integrity as _check
+    return _check()
 
 
 def _text_or(fn_name: str, fallback: str, *args) -> str:
@@ -363,6 +375,17 @@ def _open_scope(scope: list, scan_engine, project_dir: str) -> None:
         pass
 
 
+# The fields of install_parse.Parsed that a check in checks.REGISTRY looks at (its `wants`). With all of them empty no
+# check wants the command, so the checks package (and `dataclasses` with it) is not loaded for it.
+# tests/test_fast_path.py keeps this list in step with the registry.
+CHECK_INPUT_FIELDS = ("packages", "local_files", "local_dirs", "direct_sources", "ecosystem_packages", "bundles",
+                      "npm_lock", "unscanned")
+
+
+def _has_check_input(parsed) -> bool:
+    return any(getattr(parsed, f, None) for f in CHECK_INPUT_FIELDS) or getattr(parsed, "npm_lock_scripts", None) is not None
+
+
 def _check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dict | None = None,
                   scope: list | None = None) -> Decision:
     """The install decision for what a command (or anything that fetches and runs code - an MCP server's launch
@@ -374,6 +397,8 @@ def _check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dic
         # installs that later use that index are the ones checked (index_config.findings). In the same command as an
         # install it stays: that install would come from the new index while the scan read PyPI.
         parsed.unscanned = [u for u in parsed.unscanned if u.get("kind") != "index_setting"]
+    if not _has_check_input(parsed):
+        return Decision(ALLOW)   # nothing for any check, known without loading them (every other shell command lands here)
     import checks
     if not checks.wanted(parsed):
         return Decision(ALLOW)   # nothing for any check: not an install command (or only local project folders)
