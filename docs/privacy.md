@@ -51,7 +51,7 @@ AegisPilot writes `.aegis/.gitignore` (ignore everything) the first time it crea
 | Path | Written when | Contents |
 | --- | --- | --- |
 | `~/.aegis/cache/facts.sqlite` | when the analysis cache is on (default) | what the behavior check found per file (finding, line, a short detail), keyed by a hash of the file's content |
-| `~/.aegis/cache/verdicts.json` | when the verdict cache is on (default) | verdicts per release file (name, version, file hash), kept 6 hours, and npm publish times |
+| `~/.aegis/cache/verdicts.sqlite` | when the verdict cache is on (default) | verdicts per release file (name, version, file hash), npm publish times and version comparisons; an entry not used for 30 days is removed |
 | `~/.aegis/acks.json` | auto mode, when an ack id is issued | ack ids, a fingerprint of the refused action, a one-line summary. Entries are dropped after 24 hours. |
 | `~/.aegis/indexes.json` | when an install uses a package index other than the defaults | the indexes seen, and whether the agent added them |
 | `~/.aegis/mcp_snapshot.json` | when an MCP config file is edited | the MCP servers already seen per config file, so only new ones are flagged |

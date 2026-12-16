@@ -147,15 +147,15 @@ On by default. When a command is held and the agent runs it again with one line 
 | | |
 | --- | --- |
 | Turn off | `"AEGIS_CACHE": "0"` in `~/.aegis/config.json` or `/etc/aegis/config.json` |
-| File | `~/.aegis/cache/verdicts.json` (per user) |
-| Lifetime | 6 hours per entry, at most 4000 entries |
+| File | `~/.aegis/cache/verdicts.sqlite` (per user) |
+| Lifetime | no fixed lifetime; an entry not used for 30 days is removed |
 
 What is cached:
 
 - every verdict of a completed scan (ALLOW, REVIEW, BLOCK), PyPI and npm, named packages and dependencies alike: a held package that comes back is held again at once. Failed or stopped scans are not kept.
 - the exact file the installer gets: for PyPI the file name and its SHA-256 (a wheel and an sdist are separate entries, so a file added to an old release later is a new entry), for npm the version's integrity hash.
 - a release under a day old like any other: its age is read again on every reuse, so the 24-hour rule holds it only while it is under a day old.
-- OSV is asked again every time an entry is reused; when its records of the version are not those of the scan, the version is scanned again.
+- OSV is asked again every time an entry is reused (for dependencies, from the command's one batch query of the whole tree); when its records of the version are not those of the scan, the version is scanned again.
 - a new guard version, new rules, new ML models, or ML switched on or off empties the cache.
 - only within the guard's install decision: `guard_cli.py scan` and the benchmark always scan.
 

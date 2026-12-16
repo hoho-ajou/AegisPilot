@@ -32,7 +32,7 @@ import time
 
 PROCESS_MIN_PACKAGES = 3
 MIN_WORKERS = 2
-MAX_WORKERS = 8
+MAX_WORKERS = 4                 # owner's decision 2026-12-15: 8 workers, each with its ML helper, used 50-125 CPU-seconds per npm install
 WORKER_NICE = 5
 
 
@@ -47,10 +47,11 @@ def default_workers() -> int:
     return max(MIN_WORKERS, min(MAX_WORKERS, usable_cpus() - 1))
 
 
-def _scan_one(item, project_dir=None, diff=False):
+def _scan_one(item, project_dir=None, diff=False, osv=None):
     """One package in a worker process. With the command's project folder it reads and adds to the same verdict cache
-    as the parent (verdict_cache merges what parallel writers add)."""
+    as the parent (verdict_cache merges what parallel writers add); osv: the parent's batch answer for it."""
     import scan_engine
+    scan_engine.load_osv_batch(osv)
     name, version, *eco = item
     try:
         os.nice(WORKER_NICE)
@@ -118,7 +119,8 @@ def scan_packages(items, budget: float | None = None, workers: int | None = None
                 project_dir = verdict_cache.current_dir()
             except Exception:
                 pass
-            futures = [ex.submit(_scan_one, item, project_dir, bool(diff) and tuple(item[:2]) in diff) for item in items]
+            futures = [ex.submit(_scan_one, item, project_dir, bool(diff) and tuple(item[:2]) in diff,
+                                 scan_engine.osv_batch_for([item])) for item in items]
         finally:
             if main_file is not None:
                 main.__file__ = main_file

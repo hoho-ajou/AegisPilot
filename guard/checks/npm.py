@@ -17,7 +17,7 @@ from checks.base import Check, Outcome, post_rules_into
 from review_report import clean, package_record, unscanned_record
 
 NPM_TREE_SECONDS = 20            # resolving an npm dependency tree from the registry
-NPM_SCRIPT_DEPS_MAX = 15         # without all_ages: dependencies with install scripts scanned per command
+NPM_SCRIPT_DEPS_MAX = 5000       # dependencies with install scripts scanned per command: only a bomb limit (2026-12-15)
 NPM_RECENT_SECONDS = 30          # reading the publish times of recently changed dependencies
 NPM_OSV_SECONDS = 35             # the OSV batch of the tree, with its retry in pieces (osv_batch)
 

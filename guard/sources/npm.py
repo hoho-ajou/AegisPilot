@@ -722,6 +722,11 @@ def script_named_files(files: list[Path]) -> list[str]:
         main = doc.get("main")
         if isinstance(main, str) and _inside(Path("."), main) is not None:
             out.append(re.sub(r"^\./", "", main))
+        # bin files run as commands whatever their suffix (`"bin": {"x": "bin/cli"}`, a #! script without one)
+        b = doc.get("bin")
+        for v in ([b] if isinstance(b, str) else list(b.values()) if isinstance(b, dict) else []):
+            if isinstance(v, str) and v.strip() and _inside(Path("."), v) is not None:
+                out.append(re.sub(r"^\./", "", v))
     return list(dict.fromkeys(out))
 
 
@@ -802,6 +807,11 @@ def malicious_releases(pairs: list[tuple[str, str]]) -> dict[tuple[str, str], li
     prefixes = rule_engine.current().malicious_id_prefixes
     pairs = list(dict.fromkeys(pairs))
     results = osv_batch.query([{"package": {"name": n, "ecosystem": "npm"}, "version": v} for n, v in pairs], TIMEOUT)
+    try:
+        import scan_engine
+        scan_engine.note_osv_batch("npm", pairs, results)    # the scans and cached verdicts of these use it
+    except Exception:
+        pass
     out: dict = {}
     for (n, v), r in zip(pairs, results):
         ids = [x.get("id", "") for x in (r or {}).get("vulns", []) if str(x.get("id", "")).startswith(prefixes)]
@@ -816,7 +826,7 @@ def malicious_releases(pairs: list[tuple[str, str]]) -> dict[tuple[str, str], li
 # code would take minutes; scanning the ones that have an install script is what matters for "code runs at install".
 # The registry's abbreviated document and package-lock.json both say which versions have one (hasInstallScript).
 
-TREE_MAX_PACKAGES = 1000          # distinct packages per command: 198 popular packages measured at most 537 (nuxt, 4 s)
+TREE_MAX_PACKAGES = 5000          # distinct packages per command, only a bomb limit: 198 popular packages measured at most 537 (nuxt, 4 s)
 TREE_WORKERS = 8
 
 
@@ -1009,8 +1019,8 @@ def fits_platform(info: dict) -> bool:
 
 
 RECENT_CHECK_WORKERS = 8
-RECENT_CHECK_MAX = 200            # full registry documents fetched per command to date candidate versions (20 left
-                                  # most of a large tree undated: nuxt 159 candidates, 2026-12-09)
+RECENT_CHECK_MAX = 5000           # full registry documents fetched per command to date candidate versions: only a bomb
+                                  # limit (20 left most of a large tree undated: nuxt 159 candidates, 2026-12-09)
 RECENT_DOC_MAX_BYTES = 16 * 1024 * 1024   # larger ones (thousands of versions: old, popular packages) are not dated
                                           # here - noted; OSV still checks them
 
@@ -1046,7 +1056,7 @@ def recent_releases(tree: list[dict], days: int, deadline: float, skip: set | No
     out = []
     if not cands:
         return out, notes
-    try:                                          # dated within the last 6 hours (verdict_cache): not fetched again
+    try:                                          # dated before (verdict_cache): a publish time does not change
         import verdict_cache
     except Exception:
         verdict_cache = None

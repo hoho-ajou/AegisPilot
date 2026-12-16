@@ -3,24 +3,32 @@ AegisPilot - cache of scan verdicts for the exact file an install would get (on 
 
 Why: a command is one decision. When one package of `pip install -r requirements.txt` is held, the agent changes that
 line and runs the install again - and every package was scanned again (20 packages: about 20 s, twice that with ML).
+The same holds for dependencies: an npm install with fresh dependencies scans each of them (measured 2026-12-15:
+@nuxt/nitro-server 4.7.1, 71 packages, 86 CPU-seconds the first time, 10 the second).
 
 What is reused, and only inside one command's decision (guard_core.check_parsed opens the scope; a lone scan such as
 guard_cli scan or the benchmark never reads or writes it):
-  - a finished scan verdict, for 6 hours: an ALLOW is not scanned again, a held package (REVIEW, BLOCK) that comes back
-    is held again at once - the same verdict a scan of the same file would give;
+  - a finished scan verdict: an ALLOW is not scanned again, a held package (REVIEW, BLOCK) that comes back is held
+    again at once - the same verdict a scan of the same file would give;
   - keyed by the file the installer would get: PyPI name, version, file name and its SHA-256 (a wheel and an sdist are
     separate entries, so a file added to an old release later - pyyaml 6.0.1 got musllinux wheels 184 days on - is a
-    new entry), npm name, version and the registry's integrity hash;
+    new entry), npm name, version and the registry's integrity hash (npm never lets a version be published twice);
   - a release under a day old like any other (its age is read again on every reuse); never a scan that did not finish.
-On every reuse OSV is asked again: when its records of the version differ from those at the scan, the version is
-scanned again (a release reported as malicious after the scan is the usual case, not a changed file). The rules that
-run after the scan (vulnerabilities, a fresh release, the allow / deny lists) run again on every reuse. A new guard version, new rules or ML models, or
-ML switched on or off empties the cache.
+On every reuse OSV is asked again (from the command's batch query of the dependency tree when there is one): when its
+records of the version differ from those at the scan, the version is scanned again (a release reported as malicious
+after the scan is the usual case, not a changed file). The rules that run after the scan (vulnerabilities, a fresh
+release, the allow / deny lists) run again on every reuse. A new guard version, new rules or ML models, or ML switched
+on or off empties the cache.
 
-Verdicts and npm publish times are kept per user, in ~/.aegis/cache/verdicts.json: the same file installed in another
-project is not scanned again. It is a protected path (writing it through the agent's tools asks
-the person). An agent able to plant an entry by other means can already run code that installs around the guard; the
-entries are plain JSON (never pickle), and the OSV check still runs on a planted one.
+How long: an entry stays while it is used. The same file, the same guard, rules and models give the same verdict, and
+OSV is asked again anyway, so there is no fixed lifetime (it was 6 hours with at most 4000 entries until 2026-12-15,
+owner's decision). An entry not used for UNUSED_DAYS is removed, which keeps the file to what this user installs.
+
+Verdicts, npm publish times and kept version comparisons are per user, in ~/.aegis/cache/verdicts.sqlite (JSON text
+in SQLite, never pickle; a few kB per entry; one row read per lookup, so its size does not slow a command down): the
+same file installed in another project is not scanned again. It is a protected path (writing it through the agent's
+tools asks the person). An agent able to plant an entry by other means can already run code that installs around the
+guard; the OSV check still runs on a planted one.
 """
 from __future__ import annotations
 
@@ -28,15 +36,17 @@ import dataclasses
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 from pathlib import Path
 
-TTL_SECONDS = 6 * 3600
-MAX_ENTRIES = 4000
+UNUSED_DAYS = 30
+UNUSED_SECONDS = UNUSED_DAYS * 86400
+DB_NAME = "verdicts.sqlite"
 
 _lock = threading.Lock()
-_state: dict = {"dir": None, "doc": None, "dirty": False, "fp": None}
+_state: dict = {"dir": None, "fp": None, "conn": None, "pending": {}, "used": set()}
 
 
 def _native_files(guard) -> list:
@@ -103,93 +113,134 @@ def user_base() -> Path:
     return Path.home() / ".aegis"
 
 
-def _path(base) -> Path:
-    """base: the user folder (~/.aegis) or a project's .aegis folder."""
-    return Path(base) / "cache" / "verdicts.json"
+def _path(base=None) -> Path:
+    return Path(base or user_base()) / "cache" / DB_NAME
 
 
-def _read(base) -> dict | None:
+def _connect(base: Path):
+    """The user's cache database, created when missing; a damaged one is replaced (it is only a cache)."""
+    import safe_write                                   # .aegis is agent-writable: never follow a planted link
+    folder = safe_write.real_dir(base, Path("cache"))
+    path = folder / DB_NAME
+    for attempt in (0, 1):
+        try:
+            if path.is_symlink():
+                raise OSError(f"{path} is a link")
+            conn = sqlite3.connect(str(path), timeout=5, isolation_level=None, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")   # a cache: a crash may lose the last writes, never corrupt
+            conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS entries (k TEXT PRIMARY KEY, v TEXT NOT NULL, t REAL NOT NULL, "
+                         "used REAL NOT NULL)")
+            conn.execute("CREATE INDEX IF NOT EXISTS entries_used ON entries (used)")
+            return conn
+        except sqlite3.DatabaseError:
+            if attempt:
+                raise
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.unlink(str(path) + suffix)
+                except OSError:
+                    pass
+    raise OSError("cache database not opened")
+
+
+def _open(fp: str):
+    """Connect, empty it for another guard / rules / models, and drop what was not used for UNUSED_DAYS."""
+    base = user_base()
+    conn = _connect(base)
+    row = conn.execute("SELECT v FROM meta WHERE k = 'fp'").fetchone()
+    now = time.time()
+    if not row or row[0] != fp:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM entries")
+        conn.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('fp', ?)", (fp,))
+        conn.execute("COMMIT")
+    row = conn.execute("SELECT v FROM meta WHERE k = 'pruned'").fetchone()
+    if not row or now - float(row[0]) > 86400:          # once a day is enough
+        conn.execute("DELETE FROM entries WHERE used < ?", (now - UNUSED_SECONDS,))
+        conn.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('pruned', ?)", (str(now),))
     try:
-        doc = json.loads(_path(base).read_text())
-        return doc if isinstance(doc, dict) else None
-    except (OSError, ValueError):
-        return None
+        old = base / "cache" / "verdicts.json"          # the file of guard 0.1.5 and older
+        if old.is_file() and not old.is_symlink():
+            old.unlink()
+    except OSError:
+        pass
+    return conn
 
 
 def begin(project_dir) -> None:
     """Open the cache of one command's decision (guard_core.check_parsed)."""
     with _lock:
-        _state.update(dir=None, doc=None, dirty=False, fp=None)
+        _close_locked()
         if not project_dir or not enabled():
             return
-        fp = fingerprint()                              # once per command
-        user = _read(user_base()) or {}
-        if user.get("fp") != fp:
-            user = {}                                   # another guard, rules or models: start empty
-        doc = {"fp": fp, "entries": dict(user.get("entries") or {}), "times": dict(user.get("times") or {}),
-               "aux": dict(user.get("aux") or {})}
-        _state.update(dir=str(project_dir), doc=doc, fp=fp)
-
-
-def _merge(mine: dict, theirs: dict | None, now: float) -> dict:
-    """The file as it is now (other hooks may have written it since this one read it) and this command's view, merged:
-    every entry keeps its own time and expires on its own; the newer of two wins."""
-    if not theirs or theirs.get("fp") != mine.get("fp"):
-        theirs = {"entries": {}}
-    entries = dict(theirs.get("entries") or {})
-    for k, e in (mine.get("entries") or {}).items():
-        if k not in entries or float(e.get("t", 0)) >= float(entries[k].get("t", 0)):
-            entries[k] = e
-    times = dict(theirs.get("times") or {})
-    for k, e in (mine.get("times") or {}).items():
-        if k not in times or float(e.get("t", 0)) >= float(times[k].get("t", 0)):
-            times[k] = e
-    aux = dict(theirs.get("aux") or {})
-    for k, e in (mine.get("aux") or {}).items():
-        if k not in aux or float(e.get("t", 0)) >= float(aux[k].get("t", 0)):
-            aux[k] = e
-    aux = {k: e for k, e in aux.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
-    entries = {k: e for k, e in entries.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
-    times = {k: e for k, e in times.items() if now - float(e.get("t", 0)) < TTL_SECONDS}
-    return {"fp": mine.get("fp"), "entries": dict(sorted(entries.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES]),
-            "times": dict(sorted(times.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES]),
-            "aux": dict(sorted(aux.items(), key=lambda kv: -kv[1].get("t", 0))[:MAX_ENTRIES])}
-
-
-def _write(base: Path, part: dict) -> None:
-    """Merge `part` into base/cache/verdicts.json under a lock (hooks of parallel tool calls run at the same time)."""
-    lock_fd = None
-    try:
-        import safe_write                               # .aegis is agent-writable: never follow a planted link
-        folder = safe_write.real_dir(base, Path("cache"))
         try:
-            import fcntl
-            lock_fd = os.open(str(folder / "verdicts.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        except (ImportError, OSError):
-            lock_fd = None                              # no lock (Windows): the merge still keeps most of both
-        merged = _merge(part, _read(base), time.time())
-        safe_write.write_text(base, "cache/verdicts.json", json.dumps(
-            {k: v for k, v in merged.items() if k == "fp" or part.get(k) is not None}, ensure_ascii=False))
-    except Exception:
-        pass
-    finally:
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
+            fp = fingerprint()                          # once per command
+            conn = _open(fp)
+        except Exception:
+            return                                      # no cache this time: every package is scanned
+        _state.update(dir=str(project_dir), fp=fp, conn=conn, pending={}, used=set())
+
+
+def _close_locked() -> None:
+    conn = _state.get("conn")
+    _state.update(dir=None, fp=None, conn=None, pending={}, used=set())
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def end() -> None:
-    """Merge what this command added into the user's file and close."""
+    """Write what this command added, mark what it reused as used, and close."""
     with _lock:
-        d, doc, dirty = _state["dir"], _state["doc"], _state["dirty"]
-        _state.update(dir=None, doc=None, dirty=False, fp=None)
-    if not (d and doc and dirty):
+        conn, pending, used = _state["conn"], dict(_state["pending"]), set(_state["used"])
+        try:
+            if conn is not None and (pending or used):
+                now = time.time()
+                conn.execute("BEGIN IMMEDIATE")
+                conn.executemany("INSERT OR REPLACE INTO entries (k, v, t, used) VALUES (?, ?, ?, ?)",
+                                 [(k, v, t, now) for k, (t, v) in pending.items()])
+                conn.executemany("UPDATE entries SET used = ? WHERE k = ?", [(now, k) for k in used - set(pending)])
+                conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+        finally:
+            _close_locked()
+
+
+def _load(k: str):
+    """(time stored, the stored value) for key k, or None. Caller holds _lock."""
+    if k in _state["pending"]:
+        t, v = _state["pending"][k]
+    else:
+        conn = _state["conn"]
+        if conn is None:
+            return None
+        try:
+            row = conn.execute("SELECT t, v FROM entries WHERE k = ?", (k,)).fetchone()
+        except Exception:
+            return None
+        if not row:
+            return None
+        t, v = row
+        _state["used"].add(k)
+    try:
+        return float(t), json.loads(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _store(k: str, value) -> None:
+    """Caller holds _lock."""
+    if _state["conn"] is None:
         return
-    _write(user_base(), {"fp": doc.get("fp"), "entries": doc.get("entries") or {}, "times": doc.get("times") or {},
-                         "aux": doc.get("aux") or {}})
+    _state["pending"][k] = (time.time(), json.dumps(value, ensure_ascii=False))
 
 
 def key(ecosystem: str, name: str, version: str | None, file_id: str | None) -> str | None:
@@ -204,15 +255,12 @@ def get(k: str | None):
     if not k:
         return None
     with _lock:
-        doc = _state["doc"]
-        e = (doc or {}).get("entries", {}).get(k)
+        e = _load(k)
     if not e:
         return None
     try:
-        if time.time() - float(e["t"]) >= TTL_SECONDS:
-            return None
         import scan_engine
-        d = e["v"]
+        d = e[1]
         return scan_engine.Verdict(d["verdict"], d["score"], d["reasons"], scan_engine.ScanFeatures(**d["features"]))
     except Exception:
         return None                                    # a damaged entry is just a miss
@@ -235,15 +283,12 @@ def put(k: str | None, verdict) -> None:
     except Exception:
         return
     with _lock:
-        if _state["doc"] is None:
-            return
-        _state["doc"]["entries"][k] = {"t": time.time(), "v": v}
-        _state["dirty"] = True
+        _store(k, v)
 
 
 def active() -> bool:
     with _lock:
-        return _state["doc"] is not None
+        return _state["conn"] is not None
 
 
 def current_dir() -> str | None:
@@ -253,29 +298,22 @@ def current_dir() -> str | None:
 
 
 def _tkey(name: str, version: str) -> str:
-    return f"npm:{name}@{version}"
+    return f"time|npm:{name}@{version}"
 
 
 def published(name: str, version: str) -> str | None:
-    """An npm version's publish time read within TTL_SECONDS ("" = known to have none), None when not known."""
+    """An npm version's publish time read before ("" = known to have none), None when not known. A version's publish
+    time does not change."""
     with _lock:
-        doc = _state["doc"]
-        e = ((doc or {}).get("times") or {}).get(_tkey(name, version))
-    try:
-        if e and time.time() - float(e["t"]) < TTL_SECONDS:
-            return str(e.get("p") or "")
-    except (TypeError, ValueError):
-        pass
+        e = _load(_tkey(name, version))
+    if e and isinstance(e[1], str):
+        return e[1]
     return None
 
 
 def note_published(name: str, version: str, when: str) -> None:
     with _lock:
-        doc = _state["doc"]
-        if doc is None:
-            return
-        doc.setdefault("times", {})[_tkey(name, version)] = {"t": time.time(), "p": when}
-        _state["dirty"] = True
+        _store(_tkey(name, version), str(when or ""))
 
 
 def aux_get(k: str | None):
@@ -283,13 +321,8 @@ def aux_get(k: str | None):
     if not k:
         return False, None
     with _lock:
-        e = ((_state["doc"] or {}).get("aux") or {}).get(k)
-    try:
-        if e and time.time() - float(e["t"]) < TTL_SECONDS:
-            return True, e.get("v")
-    except (TypeError, ValueError, KeyError):
-        pass
-    return False, None
+        e = _load("aux|" + k)
+    return (True, e[1]) if e else (False, None)
 
 
 def aux_put(k: str | None, value) -> None:
@@ -300,8 +333,4 @@ def aux_put(k: str | None, value) -> None:
     except (TypeError, ValueError):
         return
     with _lock:
-        doc = _state["doc"]
-        if doc is None:
-            return
-        doc.setdefault("aux", {})[k] = {"t": time.time(), "v": value}
-        _state["dirty"] = True
+        _store("aux|" + k, value)

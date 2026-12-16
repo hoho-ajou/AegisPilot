@@ -92,7 +92,7 @@ Hard rule conditions in `scoring.json` are written as `{"field": name}` (value i
 | Target | Languages read as code | Skipped folders |
 |---|---|---|
 | `pypi` | python | tests, top-level maintenance folders (`paths.dev_toplevel`); the behavior check still reads one that install, import or a `.pth` line reaches |
-| `npm` | js, shell (package.json install scripts are read as `package.json#<event>.sh`, `node -e` code as `.js`) | tests, `dev_names` (`scripts/` is not skipped for npm, because it runs at install time) |
+| `npm` | js, shell (package.json install scripts are read as `package.json#<event>.sh`, `node -e` code as `.js`) | tests, `dev_names` (`scripts/` is not skipped for npm, because it runs at install time); the behavior check still reads one that the package's entry files load or start (`spawn('node', [path.join(__dirname, 'tests', 'x.js')])`), and reads as JavaScript an entry file (`main`, `exports`, `bin`) or a loaded file without a JavaScript suffix that is not a binary or an asset (`"main": "system.img"`) |
 | `bundle` | python, js, shell (skills, plugins, hooks) | none |
 
 PyPI package scans read `.py` files as code; files installed outside the package and files that install code runs are read in their own language (below).
@@ -114,7 +114,7 @@ Lines starting with the `comment_prefixes` in `languages` (js: `//`, `/*`, `*`; 
 | `typosquat` | The name is close to a popular package name (distance threshold in `scoring.json`) | `typosquat` |
 | `new_package` | The package was first registered recently | `new_package` |
 
-`transitive` in `post.json` sets the scope of the transitive dependency check (dependencies pulled in by the package being installed directly): how many levels to follow (`max_depth`), how many packages (`max_packages`), how many days old a version can be and still get a full scan (`recent_days`; dependencies whose code runs at install - npm install scripts, PyPI builds from source - get one whatever their age), how many full scans at most (`max_scans`, `max_npm_recent_scans`, `max_build_scans`), and the time budget of those scans (`budget_seconds`). `all_ages` 1 gives every dependency a full scan whatever its age (off by default). All dependencies found are sent to OSV in one query to find known malicious versions (`guard/transitive.py`, `guard/checks/npm.py`). A dependency not scanned within the budget is a REVIEW; one past a count limit is named in the decision's notes.
+`transitive` in `post.json` sets the scope of the transitive dependency check (dependencies pulled in by the package being installed directly): how many levels to follow (`max_depth`), how many packages (`max_packages`), how many days old a version can be and still get a full scan (`recent_days`; dependencies whose code runs at install - npm install scripts, PyPI builds from source - get one whatever their age), how many full scans at most (`max_scans`, `max_npm_recent_scans`, `max_build_scans`; 5000 each, only against a dependency bomb), and the time budget of those scans (`budget_seconds`, which is what ends a large tree). `all_ages` 1 gives every dependency a full scan whatever its age (off by default). All dependencies found are sent to OSV in one query to find known malicious versions (`guard/transitive.py`, `guard/checks/npm.py`). A dependency not scanned within the budget is a REVIEW; one past a count limit is named in the decision's notes.
 
 ## Examples and the rule list
 

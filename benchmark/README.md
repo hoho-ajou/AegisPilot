@@ -104,7 +104,7 @@ Hook time for 250 benign PyPI and 250 benign npm packages, run alone, with every
 | npm | over 100 MB | 33 | 10.1 | +3.5 |
 | **npm** | **all** | **250** | **1.8** | **+2.0** |
 
-90th percentile: PyPI 22.9 s, npm 8.4 s. A package checked again within 6 hours is answered from the verdict cache.
+90th percentile: PyPI 22.9 s, npm 8.4 s. A package file already checked is answered from the verdict cache (OSV asked again); an entry not used for 30 days is removed.
 
 The runners for these results are not in this folder yet; the scripts below are those of the earlier results.
 

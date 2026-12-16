@@ -1,4 +1,4 @@
-"""The version comparison (look-back) of a release file is reused within 6 hours (checks/pypi._look_back, per-user
+"""The version comparison (look-back) of a release file is reused (checks/pypi._look_back, per-user
 cache; run: python3 tests/test_lookback_cache.py). Offline: PyPI and the comparison are fakes."""
 import os
 import sys
@@ -14,7 +14,7 @@ WHEEL = {"filename": "good-2.0-py3-none-any.whl", "packagetype": "bdist_wheel", 
          "size": 10, "upload_time_iso_8601": OLD, "yanked": False, "digests": {"sha256": "a" * 64}}
 META = {"info": {"name": "good", "version": "2.0"}, "releases": {"2.0": [WHEEL]}}
 
-# the version comparison (look-back) of the same release file is reused within 6 hours, when both releases were read
+# the version comparison (look-back) of the same release file is reused, when both releases were read
 import version_diff  # noqa: E402
 import verdict_cache as VC  # noqa: E402
 from checks import pypi as cp  # noqa: E402

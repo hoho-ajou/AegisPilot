@@ -142,7 +142,7 @@ class ScanFeatures:
     osv_vulns: list = field(default_factory=list)
     analysis_skipped: str | None = None          # why the code was not analyzed (OSV already lists the release as malicious)
     command_stopped: bool = False                # not finished: another package of the same command is a BLOCK
-    from_cache: bool = False                     # an ALLOW reused for the same file within 6 hours (verdict_cache.py)
+    from_cache: bool = False                     # a verdict reused for the same file (verdict_cache.py)
     osv_failed: bool = False                     # OSV could not be asked about this release (post rule osv_unavailable)
     osv_max_severity: str | None = None
 
@@ -229,6 +229,56 @@ class OsvFailed(list):
 
 def osv_failed(vulns) -> bool:
     return isinstance(vulns, OsvFailed)
+
+
+# OSV's answer for the releases of this command's dependency tree, from its one batch query (checks/npm, checks/pypi):
+# {(ecosystem, name, version): sorted record ids}. A release the batch found nothing on needs no query of its own, and
+# a cached verdict is compared with these ids instead of asking again (verdict_cache). Kept for one command.
+_OSV_BATCH: dict = {}
+_OSV_BATCH_LOCK = threading.Lock()
+
+
+def _osv_key(name: str, version, ecosystem: str) -> tuple:
+    eco = (ecosystem or "pypi").lower()
+    return eco, (re.sub(r"[-_.]+", "-", name).lower() if eco == "pypi" else name), str(version)
+
+
+def note_osv_batch(ecosystem: str, pairs, results) -> None:
+    """The ids of a successful batch query, one result per (name, version) pair."""
+    with _OSV_BATCH_LOCK:
+        for (name, version), r in zip(pairs, results):
+            ids = sorted(str(x.get("id", "")) for x in (r or {}).get("vulns") or [] if isinstance(x, dict))
+            _OSV_BATCH[_osv_key(name, version, ecosystem)] = tuple(ids)
+
+
+def osv_batch_ids(name: str, version, ecosystem: str = "pypi"):
+    """The ids the batch found for this release (a tuple, maybe empty), None when the batch did not cover it."""
+    if not version:
+        return None
+    with _OSV_BATCH_LOCK:
+        return _OSV_BATCH.get(_osv_key(name, version, ecosystem))
+
+
+def osv_batch_for(items) -> dict:
+    """The batch answers of these scan items, for a worker process (scan_parallel)."""
+    out = {}
+    with _OSV_BATCH_LOCK:
+        for name, version, *eco in items:
+            k = _osv_key(name, version, (eco or ["pypi"])[0])
+            if k in _OSV_BATCH:
+                out[k] = _OSV_BATCH[k]
+    return out
+
+
+def load_osv_batch(known: dict | None) -> None:
+    if known:
+        with _OSV_BATCH_LOCK:
+            _OSV_BATCH.update(known)
+
+
+def clear_osv_batch() -> None:
+    with _OSV_BATCH_LOCK:
+        _OSV_BATCH.clear()
 
 
 OSV_TRIES = 2                 # net.urlopen retries errors but not a timeout: one more try covers that too
@@ -597,6 +647,7 @@ def command_begin() -> None:
         if _COMMAND_DEPTH[0] == 0:
             COMMAND_STOP.clear()
             _COMMAND_ACTIVE.set()
+            clear_osv_batch()
         _COMMAND_DEPTH[0] += 1
 
 
@@ -608,6 +659,7 @@ def command_end() -> None:
             COMMAND_STOP.clear()
             with _EXEMPT_LOCK:
                 _EXEMPT.clear()
+            clear_osv_batch()
 
 
 def command_blocked() -> None:
@@ -703,11 +755,17 @@ def _from_cache(ck: str | None, features: ScanFeatures, ecosystem: str, version:
         return None
     if cached is None:
         return None
-    vulns = query_osv(features.name, version, ecosystem)
-    failed = osv_failed(vulns)
     ids = lambda vs: sorted(str(v.get("id")) for v in vs or [] if isinstance(v, dict))   # noqa: E731
-    if not failed and ids(vulns) != ids(cached.features.osv_vulns):
-        return None                                   # OSV knows something new: scanned again (a BLOCK when malicious)
+    known = osv_batch_ids(features.name, version, ecosystem)
+    if known is not None:                             # this command's batch query already asked OSV about it
+        if list(known) != ids(cached.features.osv_vulns):
+            return None                               # OSV knows something new: scanned again (a BLOCK when malicious)
+        vulns, failed = list(cached.features.osv_vulns or []), False
+    else:
+        vulns = query_osv(features.name, version, ecosystem)
+        failed = osv_failed(vulns)
+        if not failed and ids(vulns) != ids(cached.features.osv_vulns):
+            return None                               # OSV knows something new: scanned again (a BLOCK when malicious)
     f = cached.features
     # OSV could not be asked now: the cached scan stands, held for review (post rule osv_unavailable) as a new scan
     # would be; its old records are not shown as today's
@@ -792,7 +850,8 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
     art["stop"] = stop                               # the download checks it every 1 MB (net.read_capped)
 
     def osv_task():
-        vulns = query_osv(features.name, version, ecosystem)
+        # nothing in this command's batch answer: no records to fetch (records found are fetched whole, for severity)
+        vulns = [] if osv_batch_ids(features.name, version, ecosystem) == () else query_osv(features.name, version, ecosystem)
         if osv_failed(vulns):
             features.osv_failed = True                # held for review by the post rule osv_unavailable
             vulns = []
