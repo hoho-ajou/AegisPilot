@@ -195,6 +195,13 @@ def run(main: Callable[[dict], None], relevant: Callable[[dict], bool], label: s
     """
     if adapter is not None:
         set_adapter(adapter)
+    # The agent reads the answer as UTF-8. On Windows the pipes use the system code page (cp949, cp1252), which cannot
+    # hold every character of a reason, and `python3 -I` ignores PYTHONIOENCODING / PYTHONUTF8.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
     try:
         event = json.loads(sys.stdin.read())
         if not isinstance(event, dict):

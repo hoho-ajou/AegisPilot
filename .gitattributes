@@ -1,0 +1,4 @@
+# Check out text files with LF on every system. The release checksums (guard/RELEASE_MANIFEST.json) are taken
+# over the files as built, and sh reads the hook scripts: a Windows checkout that turned LF into CRLF
+# (core.autocrlf) failed the guard's own file check on every install command.
+* text=auto eol=lf

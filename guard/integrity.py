@@ -105,7 +105,7 @@ PROTECTED_FILES = [
 
 
 # the bundled third-party code is imported by the guard like its own modules
-PROTECTED_FILES += sorted(str(p.relative_to(GUARD_DIR)) for p in (GUARD_DIR / "_vendor").rglob("*.py"))
+PROTECTED_FILES += sorted(p.relative_to(GUARD_DIR).as_posix() for p in (GUARD_DIR / "_vendor").rglob("*.py"))
 
 
 def _sha256(path: Path) -> str | None:
@@ -148,12 +148,12 @@ def check_release(root: Path = GUARD_DIR) -> list[str]:
             findings.append(f"{rel} checksum differs from install time (possible tampering)")
     for f in sorted(root.rglob("*")):
         rel = f.relative_to(root)
-        if not f.is_file() or str(rel) in files or str(rel) in ("RELEASE_MANIFEST.json", MANIFEST_PATH.name):
+        if not f.is_file() or rel.as_posix() in files or rel.as_posix() in ("RELEASE_MANIFEST.json", MANIFEST_PATH.name):
             continue
         if "__pycache__" in rel.parts and f.suffix == ".pyc":
             continue        # Python's own cache (see the README on how hooks run: python3 -I)
         if f.suffix.lower() in _EXTRA_KINDS:
-            findings.append(f"{rel} was added after install (possible tampering)")
+            findings.append(f"{rel.as_posix()} was added after install (possible tampering)")
     return findings
 
 
