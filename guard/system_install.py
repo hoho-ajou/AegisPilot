@@ -74,7 +74,7 @@ def managed_hooks(prefix: Path) -> dict:
     import guard_cli
     hook = lambda script: {"type": "command", "command": f"python3 {guard_cli.PY_FLAGS} {prefix / 'hooks' / script}",  # noqa: E731
                            "timeout": guard_cli.HOOK_TIMEOUT_SECONDS}
-    return {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook("pretooluse_check.py")]},
+    return {"hooks": {"PreToolUse": [{"matcher": "Bash|PowerShell", "hooks": [hook("pretooluse_check.py")]},
                                      {"matcher": "Edit|MultiEdit|Write", "hooks": [hook("pretooluse_editwrite_check.py")]}]}}
 
 

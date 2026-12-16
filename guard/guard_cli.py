@@ -63,7 +63,7 @@ def snippet() -> dict:
     def hook(script: str) -> dict:
         return {"type": "command", "command": f"python3 {PY_FLAGS} {HERE / 'hooks' / script}", "timeout": HOOK_TIMEOUT_SECONDS}
     return {"hooks": {"PreToolUse": [
-        {"matcher": "Bash", "hooks": [hook("pretooluse_check.py")]},
+        {"matcher": "Bash|PowerShell", "hooks": [hook("pretooluse_check.py")]},
         {"matcher": "Edit|MultiEdit|Write", "hooks": [hook("pretooluse_editwrite_check.py")]},
     ]}}
 

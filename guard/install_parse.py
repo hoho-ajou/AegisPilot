@@ -1158,6 +1158,53 @@ def _inner_command(seg: list[str]) -> str | None:
         for i, t in enumerate(toks[1:], 1):
             if t.startswith("-") and not t.startswith("--") and "c" in t[1:] and i + 1 < len(toks):
                 return toks[i + 1]
+        return None
+    return _windows_inner(head, toks)
+
+
+def _windows_inner(head: str, toks: list[str]) -> str | None:
+    """Windows shells, for commands sent through Claude Code's PowerShell tool: `cmd /c "pip install x"`,
+    `pwsh -Command "..."` (also `-EncodedCommand` in base64 UTF-16LE), `iex "..."` / `Invoke-Expression`,
+    `Start-Process npm -ArgumentList "install x"`. PowerShell names are case-insensitive."""
+    h = re.sub(r"\.exe$", "", head.lower())
+    args = toks[1:]
+    if h == "cmd":
+        for i, t in enumerate(args):
+            if t.lower() in ("/c", "/k", "/r"):
+                return " ".join(args[i + 1:]) or None
+        return None
+    if h in ("pwsh", "powershell"):
+        for i, t in enumerate(args):
+            low = t.lower()
+            if low.startswith("-e") and "-encodedcommand".startswith(low) and len(low) > 1 and i + 1 < len(args):
+                try:
+                    import base64
+                    return base64.b64decode(args[i + 1]).decode("utf-16-le")
+                except ValueError:
+                    return None
+            if low.startswith("-c") and "-command".startswith(low) and i + 1 < len(args):
+                return " ".join(args[i + 1:])
+        return None
+    if h in ("iex", "invoke-expression"):
+        rest = [a for a in args if a.lower() != "-command"]
+        return " ".join(rest) or None
+    if h in ("start-process", "start", "saps"):
+        file, arglist, i = None, "", 0
+        while i < len(args):
+            low = args[i].lower()
+            if low in ("-filepath", "-file") and i + 1 < len(args):
+                file, i = args[i + 1], i + 2
+            elif low in ("-argumentlist", "-args") and i + 1 < len(args):
+                arglist, i = args[i + 1], i + 2
+            elif low.startswith("-"):
+                i += 1
+            elif file is None:
+                file, i = args[i], i + 1
+            elif not arglist:
+                arglist, i = args[i], i + 1
+            else:
+                i += 1
+        return f"{file} {arglist}".strip() if file else None
     return None
 
 
