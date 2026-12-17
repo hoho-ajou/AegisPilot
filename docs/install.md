@@ -14,10 +14,10 @@ In the commands below, `<guard>` is the AegisPilot folder: for the plugin, `~/.c
 
 | | Plugin | Manual | System |
 | --- | --- | --- | --- |
-| Python | 3.11 or later as `python3` | 3.11 or later as `python3` | 3.11 or later as `python3` |
+| Python | 3.11 or later as `python3` (on Windows, `py -3` also works) | 3.11 or later as `python3` | 3.11 or later as `python3` |
 | Python packages | none (the one library it needs, packaging, is bundled) | none | none |
 | Agent | Claude Code with plugin support | Claude Code, or Codex CLI | Claude Code |
-| Operating system | Linux, macOS, WSL (`python3` and `sh` on the PATH; native Windows is not tested) | same | Linux or macOS |
+| Operating system | Linux, macOS, Windows, WSL (`sh` on the PATH; on Windows it comes with Git for Windows, which Claude Code uses there) | Linux, macOS, WSL | Linux or macOS |
 | Privileges | none | none | root (`sudo`) |
 | Network | PyPI, npm registry, OSV, and github.com for the compiled module and the ML models (see [privacy.md](privacy.md)) | same | same |
 
@@ -30,7 +30,7 @@ claude plugin install aegis-pilot@hoho-ajou
 
 Start a new Claude Code session afterwards. The plugin registers:
 
-- a `PreToolUse` hook on `Bash` (`hooks/pretooluse_check.py`), which checks install and settings-change commands;
+- a `PreToolUse` hook on `Bash` and `PowerShell` (`hooks/pretooluse_check.py`), which checks install and settings-change commands. On Windows Claude Code may run commands with its PowerShell tool; those are read the same way, including `cmd /c`, `powershell -Command` and `-EncodedCommand`, `Invoke-Expression` and `Start-Process`. If `python3` is the Microsoft Store alias, which runs no Python, the hooks run with the Python launcher (`py -3`);
 - a `PreToolUse` hook on `Edit`, `MultiEdit` and `Write` (`hooks/pretooluse_editwrite_check.py`), which checks edits of agent settings, package-index settings and the guard's own files;
 - a `SessionStart` hook, which prints a notice when Python 3.11 or later is missing, and a warning when the guard is also registered in a settings file;
 - the `aegis` skill. Type `/aegis` (shown as `/aegis-pilot:aegis`) to get the last decision explained.
