@@ -1,6 +1,54 @@
 # Benchmark
 
-Measurements of AegisPilot against public malicious-package datasets and recent benign releases, compared with other open-source tools. The latest results (0.1.5) come first, then 0.1.3 (2026-11-19, with other tools and install times), then the earlier file-scan results (2026-10-23/24, 0.1.1 rules) and their scripts.
+Measurements of AegisPilot against public malicious-package datasets and recent benign releases, compared with other open-source tools. The latest results (the 1.0.0 candidate) come first, then 0.1.5, then 0.1.3 (2026-11-19, with other tools and install times), then the earlier file-scan results (2026-10-23/24, 0.1.1 rules) and their scripts.
+
+## 1.0.0 candidate results (2026-12-17 and 2026-12-18)
+
+### What was measured
+
+- **The real hook,** as in 0.1.5: `pip install <name>==<version>` or `npm install <name>@<version>` in a fresh empty project, in user mode and in auto mode, with the code of `main` at e3dc6ed (0.1.5 and the changes merged after it) and the released models (PyPI model 3, npm model 7). "Held" is every install that is not let through: a REVIEW or a BLOCK.
+- **Malicious samples are served to the hook from local files** by a proxy that answers like the registry, with the release shown as published 0 to 30 days before the check. No package code is run. Each sample was downloaded, checked and deleted before the next one.
+- **Every default is on, the 24-hour rule included.** The tables also show the share held without the installs held by the 24-hour rule alone, which matches the "24-hour rule off" numbers of 0.1.5.
+- **OSV:** each malicious sample is checked twice, once with its OSV records hidden (what the code analysis, the version comparison and the ML model find by themselves) and once with OSV as it was on the day of the run.
+
+| Set | Count | Source |
+|---|---|---|
+| Malicious npm | 768 | Datadog dataset, found 2026-03 to 2026-10: 548 written as malware, 220 hijacked releases of real packages. One version per name, at random; names in the npm model's training data or in an earlier benchmark set left out |
+| Malicious PyPI | 1,630 | the PyPI set of 0.1.5 (pypi_malregistry and the Datadog dataset). No newer PyPI samples were published after the PyPI model was trained |
+| Ordinary npm | 1,072 | latest versions: 400 popular, 400 long tail, 272 created within the last 30 days; names of the training data and of earlier sets left out |
+| Ordinary PyPI | 1,022 | latest versions uploaded after the PyPI model's training data was collected (2026-12-13): 45 popular, 554 long tail, 423 newly created projects |
+
+### Malicious packages held
+
+| Situation | npm | PyPI |
+|---|---|---|
+| **No OSV record, without holds of the 24-hour rule alone** | **92.1%** (707) | **97.7%** (1,591) |
+| No OSV record, default rules | 93.1% (715) | 98.0% (1,597) |
+| OSV as it is today, without holds of the 24-hour rule alone | 95.1% (730) | 99.3% (1,619) |
+| OSV as it is today, default rules | 95.8% (736) | 99.5% (1,622) |
+
+npm by kind (no OSV record, without the 24-hour rule alone): written as malware 94.7% (519 of 548), hijacked releases 85.5% (188 of 220). On the same PyPI set 0.1.5 held 97.8%.
+
+### Ordinary packages held
+
+| Situation | npm | PyPI |
+|---|---|---|
+| **Without holds of the 24-hour rule alone** | **13.2%** (142) | **9.7%** (99) |
+| Default rules (24-hour rule on) | 41.2% (442) | 43.2% (441) |
+
+By group, without the 24-hour rule alone: npm popular 6.2%, long tail 21.5%, new 11.4%; PyPI popular 4.4%, long tail 13.0%, new 5.9%.
+
+By reason (one per package, in this order): npm: behavior rule 55 (28 of them in a dependency only, 11 because OSV could not be reached), ML score 41, known vulnerability in a dependency 38, part not checked 5, a dependency that OSV records as malicious 2, version comparison 1. PyPI: behavior rule 68 (26 in a dependency only), ML score 20, version comparison 10, part not checked 1. Every one of these holds names its evidence; none is a BLOCK except the two malicious dependencies.
+
+### How to read these numbers
+
+- **The 24-hour rule holds a large share of ordinary releases on the day of the run:** the sets are made of the latest versions, and one new release of a common dependency holds every install that pulls it in. Almost every npm package created in the last 30 days was held by it (86.8%).
+- **The PyPI malicious set is not new.** It is the set of 0.1.5, not in the PyPI model's training data, but already measured once. 1,198 of its samples were uploaded in 2023.
+- **The ordinary PyPI names could not be checked against the training data,** which had been deleted; they were chosen by upload time instead (after the training data was collected). The popular PyPI group is small (45), as few popular projects released in those days.
+- 48 of the PyPI samples are zip files named `.tar.gz`; they are held because they cannot be read.
+- 162 ordinary installs hit a network timeout of the benchmark proxy (the machine was shared); they were run again and their second results are used.
+- One PyPI sample could not be downloaded for the run without OSV records; that run counts 1,629 PyPI samples.
+- What an agent does after a refusal was not measured. The time a check adds was not measured in this run.
 
 ## 0.1.5 results (2026-12-13 and 2026-12-14)
 
