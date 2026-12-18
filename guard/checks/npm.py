@@ -127,6 +127,15 @@ def _git_spec(spec: str) -> bool:
 
 
 def script_deps(ctx, out: Outcome) -> dict | None:
+    import time
+    t = time.perf_counter()
+    try:
+        return _script_deps(ctx, out)
+    finally:
+        out.report.setdefault("dependency_seconds", []).append({"check": "npm", "seconds": round(time.perf_counter() - t, 3)})
+
+
+def _script_deps(ctx, out: Outcome) -> dict | None:
     """The dependencies npm installs, scanned like the packages the command names (the ML included); their records carry
     `via`: those with install scripts (package-lock.json's hasInstallScript, or the registry's; up to
     NPM_SCRIPT_DEPS_MAX), then those published within recent_days (newest first, up to max_npm_recent_scans), in

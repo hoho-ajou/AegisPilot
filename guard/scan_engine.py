@@ -19,9 +19,11 @@ import re
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.request
 import warnings
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -162,6 +164,19 @@ class ScanFeatures:
     # [ML] anomaly detection result from the ML model (ml_bridge.ml_predict). None: no ML verdict
     ml: dict | None = None
     package_capabilities: dict | None = None   # what the code can do (package_caps.py), only for flagged packages
+    # wall seconds of each stage of this scan (metadata, download, rules, behavior, release, osv, ml_download, ml);
+    # download, release, osv and ml run at the same time, so they do not add up to the scan's time
+    stage_seconds: dict = field(default_factory=dict)
+
+
+@contextmanager
+def _stage(features: "ScanFeatures", name: str):
+    """Adds the wall seconds of the block to features.stage_seconds[name]."""
+    t = time.perf_counter()
+    try:
+        yield
+    finally:
+        features.stage_seconds[name] = features.stage_seconds.get(name, 0.0) + time.perf_counter() - t
 
 
 @dataclass
@@ -195,12 +210,14 @@ def static_analysis(files: list[Path], features: ScanFeatures, stop=None) -> Non
     if stop is not None and stop.is_set():
         features.analysis_skipped = OSV_MALICIOUS_SKIP
         return
-    rule_engine.run_static(RULESET, files, features, stop=stop)
+    with _stage(features, "rules"):
+        rule_engine.run_static(RULESET, files, features, stop=stop)
     if stop is not None and stop.is_set():
         features.analysis_skipped = OSV_MALICIOUS_SKIP
         return
     import behavior
-    behavior.analyze(files, features, stop)
+    with _stage(features, "behavior"):
+        behavior.analyze(files, features, stop)
     if stop is not None and stop.is_set():
         features.analysis_skipped = OSV_MALICIOUS_SKIP
 
@@ -512,7 +529,8 @@ def _scan_package(name: str, version: str | None = None) -> Verdict:
     if _command_stops(name, version):
         return _command_stopped(features)
     try:
-        meta = pypi.metadata(name)
+        with _stage(features, "metadata"):
+            meta = pypi.metadata(name)
     except Exception as e:
         features.fetch_error = str(e)
         return _removed_release(features, "pypi", version) or \
@@ -581,7 +599,8 @@ def _scan_package(name: str, version: str | None = None) -> Verdict:
             if handoff["artifact"] is None and f is not None:
                 try:
                     own = tempfile.TemporaryDirectory()
-                    p = ml_files.download(f, Path(own.name), stop)
+                    with _stage(features, "ml_download"):
+                        p = ml_files.download(f, Path(own.name), stop)
                     handoff["artifact"] = {"path": str(p), "filename": f.get("filename"), "kind": f.get("packagetype")}
                 except Exception:                     # noqa: BLE001 - the model downloads it itself
                     pass
@@ -592,7 +611,8 @@ def _scan_package(name: str, version: str | None = None) -> Verdict:
             if known:
                 handoff["ml_file_features"] = known
         try:
-            return _ml_predict(name, resolved or version, handoff, stop=stop)
+            with _stage(features, "ml"):
+                return _ml_predict(name, resolved or version, handoff, stop=stop)
         finally:
             if own is not None:
                 own.cleanup()
@@ -777,6 +797,7 @@ def _from_cache(ck: str | None, features: ScanFeatures, ecosystem: str, version:
     if not f.osv_vulns and f.release_age_hours is not None and f.release_age_hours >= _fresh_hours():
         f.safe_version = None                           # named because the release was under a day old; it no longer is
     f.from_cache = True
+    f.stage_seconds = dict(features.stage_seconds)      # this run's stages (metadata), not those of the cached scan
     if cached.verdict == "BLOCK":
         command_blocked()
     return cached
@@ -851,7 +872,8 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
 
     def osv_task():
         # nothing in this command's batch answer: no records to fetch (records found are fetched whole, for severity)
-        vulns = [] if osv_batch_ids(features.name, version, ecosystem) == () else query_osv(features.name, version, ecosystem)
+        with _stage(features, "osv"):
+            vulns = [] if osv_batch_ids(features.name, version, ecosystem) == () else query_osv(features.name, version, ecosystem)
         if osv_failed(vulns):
             features.osv_failed = True                # held for review by the post rule osv_unavailable
             vulns = []
@@ -875,7 +897,8 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
     def artifact_task():
         try:
             try:
-                files = fetch(Path(tmp.name), art)
+                with _stage(features, "download"):
+                    files = fetch(Path(tmp.name), art)
                 art["files"] = files
                 features.skipped_members = list(art.get("skipped", []))
             finally:
@@ -887,7 +910,8 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
     def release_task():
         try:
             if release is not None:
-                release(art, stop)
+                with _stage(features, "release"):
+                    release(art, stop)
         finally:
             art["release_done"].set()
 
@@ -1090,8 +1114,9 @@ def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
     if _command_stops(name, spec):
         return _command_stopped(features)
     try:
-        meta = npm.metadata(name)
-        version = npm.pick_version(meta, spec)
+        with _stage(features, "metadata"):
+            meta = npm.metadata(name)
+            version = npm.pick_version(meta, spec)
         if version is None:
             raise ValueError(f"no version on npm matches '{name}@{spec or 'latest'}'")
     except Exception as e:
@@ -1129,9 +1154,10 @@ def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
         art["fetched"].wait(120)
         if stop.is_set() or not art.get("root"):
             return None                           # OSV already decided, or nothing unpacked: no model run
-        if doc is None:
-            return _ml_predict_npm(name, version, art["root"], stop=stop)
-        return _ml_predict_npm(name, version, art["root"], stop=stop, packument=doc)
+        with _stage(features, "ml"):
+            if doc is None:
+                return _ml_predict_npm(name, version, art["root"], stop=stop)
+            return _ml_predict_npm(name, version, art["root"], stop=stop, packument=doc)
 
     def finish(vulns, ml_result) -> Verdict:
         features.osv_vulns = vulns

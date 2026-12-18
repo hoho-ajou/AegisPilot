@@ -247,6 +247,14 @@ def transitive(parsed, results, osv_ok: bool, out: Outcome) -> dict | None:
 
 
 def _deps_stage(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None:
+    t = time.perf_counter()
+    try:
+        return _deps_stage_run(direct, parsed, osv_ok, out)
+    finally:
+        out.report.setdefault("dependency_seconds", []).append({"check": "pypi", "seconds": round(time.perf_counter() - t, 3)})
+
+
+def _deps_stage_run(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | None:
     try:
         import time as _t
         import scan_engine
@@ -340,6 +348,8 @@ def _finish_dependencies(early: dict, parsed, results, osv_ok: bool, out: Outcom
     import transitive as _tr
     th = early["thread"]
     th.join(_tr.settings()["budget_seconds"] + EARLY_DEPS_EXTRA_WAIT)
+    for x in early["out"].report.get("dependency_seconds", []):   # the early stage's time, used or not
+        out.report.setdefault("dependency_seconds", []).append({**x, "early": True})
     try:
         direct = _direct_list(parsed, results)
     except Exception as e:

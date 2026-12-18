@@ -447,6 +447,7 @@ def _check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dic
     # Every kind of source is checked by its own module (guard/checks/), side by side under one budget; this function
     # only decides on the records they return.
     import time as _time
+    started = _time.perf_counter()
     ctx = checks.Context(parsed, project_dir, lambda items: scan_packages(items), _time.monotonic() + CHECKS_BUDGET_SECONDS)
     blocked, review, records, extra_report = [], [], [], {}
     outcomes = checks.run_all(ctx)
@@ -500,6 +501,7 @@ def _check_parsed(parsed, command: str, project_dir: str, agent=None, actor: dic
         report_data["project_install"] = {"dirs": [clean(d, 200) for d in parsed.project_installs[:5]],
                                           "scope": "direct dependencies from project files checked (lock versions applied). Transitive dependencies: known malware, recent releases and releases built from source"}
     report_data.update(extra_report)          # what checks add of their own: transitive, npm_dependency_scripts, ...
+    report_data["checks_seconds"] = round(_time.perf_counter() - started, 3)   # all checks of this command, side by side
 
     write_report(project_dir, report_data)
     if blocked or review:
