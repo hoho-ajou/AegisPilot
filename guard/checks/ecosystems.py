@@ -103,7 +103,9 @@ def run(ctx) -> Outcome:
     started = time.monotonic()
     results = _scan(ctx.parsed)
     osv_ok = ctx.osv_ok()
+    t = time.perf_counter()
     vdiff_box = _look_back(results)                     # each npm release against the one before it
+    out.report["version_diff_seconds"] = round(time.perf_counter() - t, 3)
     for eco, name, version, result in results:
         rec = package_record(name, result.features.version or version, result)
         rec["ecosystem"] = eco
@@ -118,6 +120,8 @@ def run(ctx) -> Outcome:
             out.dependencies.extend(deps_out.dependencies)
             if deps_box.get("info"):
                 out.report["npm_dependency_scripts"] = deps_box["info"]
+        if deps_out.report.get("dependency_seconds"):
+            out.report["dependency_seconds"] = list(deps_out.report["dependency_seconds"])
     check_replacements(ctx, out, osv_ok)                # the version named instead of each held one, scanned now
     return out
 
