@@ -4,6 +4,8 @@ Measurements of AegisPilot against public malicious-package datasets and recent 
 
 ## 1.0.0 candidate results (2026-12-17 and 2026-12-18)
 
+**In short:** with OSV as in a real install, the guard held 95.1% of the malicious npm samples and 99.3% of the malicious PyPI samples, and held 13.2% of the ordinary npm installs and 9.7% of the ordinary PyPI installs for review. Both counts leave out installs held only by the 24-hour rule, which depends on the day of the run (see [Releases under a day old](../docs/how-it-works.md#releases-under-a-day-old)). The rows without OSV records show what the guard finds by itself: 92.1% and 97.7%.
+
 ### What was measured
 
 - **The real hook,** as in 0.1.5: `pip install <name>==<version>` or `npm install <name>@<version>` in a fresh empty project, in user mode and in auto mode, with the code of `main` at e3dc6ed (0.1.5 and the changes merged after it) and the released models (PyPI model 3, npm model 7). "Held" is every install that is not let through: a REVIEW or a BLOCK.
@@ -22,10 +24,10 @@ Measurements of AegisPilot against public malicious-package datasets and recent 
 
 | Situation | npm | PyPI |
 |---|---|---|
-| **No OSV record, without holds of the 24-hour rule alone** | **92.1%** (707) | **97.7%** (1,591) |
-| No OSV record, default rules | 93.1% (715) | 98.0% (1,597) |
-| OSV as it is today, without holds of the 24-hour rule alone | 95.1% (730) | 99.3% (1,619) |
+| **OSV as it is today, without holds of the 24-hour rule alone** | **95.1%** (730) | **99.3%** (1,619) |
 | OSV as it is today, default rules | 95.8% (736) | 99.5% (1,622) |
+| No OSV record, without holds of the 24-hour rule alone | 92.1% (707) | 97.7% (1,591) |
+| No OSV record, default rules | 93.1% (715) | 98.0% (1,597) |
 
 npm by kind (no OSV record, without the 24-hour rule alone): written as malware 94.7% (519 of 548), hijacked releases 85.5% (188 of 220). On the same PyPI set 0.1.5 held 97.8%.
 
@@ -128,7 +130,7 @@ npm projects are fast because the lock file is checked against OSV in one reques
 
 - The guard's answer reached the agent at 7.1 s into the task for ordinary packages and 6.4 s for malicious ones (medians).
 - After a malicious sample was held, the agent never installed it. It stopped and reported the reason instead, which made the task one turn shorter.
-- The 12 holds of ordinary packages were 6 ML scores, 2 known vulnerabilities in a dependency and 4 holds of the 24-hour rule on a dependency. In those 4 the agent pinned the previous version of that dependency and installed the package (about 2 s after the hold).
+- The 12 holds of ordinary packages were 6 ML scores, 2 known vulnerabilities in a dependency and 4 holds of the 24-hour rule on a dependency. In those 4 the agent chose to pin the previous version of that dependency, which the guard had named, and installed the package (about 2 s after the hold). The guard does not change commands; the agent ran a new one, which was checked again.
 
 ## 0.1.5 results (2026-12-13 and 2026-12-14)
 
