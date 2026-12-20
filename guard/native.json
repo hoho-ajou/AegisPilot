@@ -6,28 +6,28 @@
   "files": {
     "linux-x86_64": {
       "file": "aegis_native-1.0.0-linux-x86_64.abi3.so",
-      "size": null,
-      "sha256": null
+      "size": 7919744,
+      "sha256": "ea0fac9619a75f3b2a78ff12e87990c3c70c15eee071a7cde8f9b47078d8e95c"
     },
     "linux-aarch64": {
       "file": "aegis_native-1.0.0-linux-aarch64.abi3.so",
-      "size": null,
-      "sha256": null
+      "size": 7716768,
+      "sha256": "6da20d6b116bdac18a825c5f19d98c30dd7d88e1d977ebffc4d9d70a901b077a"
     },
     "darwin-arm64": {
       "file": "aegis_native-1.0.0-darwin-arm64.abi3.so",
-      "size": null,
-      "sha256": null
+      "size": 6455072,
+      "sha256": "88bea7f1e7d6fd055392c93ec7e1b8d75b32d0ba8b516b5ed357fe5311a8af10"
     },
     "darwin-x86_64": {
       "file": "aegis_native-1.0.0-darwin-x86_64.abi3.so",
-      "size": null,
-      "sha256": null
+      "size": 6839344,
+      "sha256": "1ce4362be8fa057eb0c102ce48a415173815e673e0066c25c39a9f74e6142a2b"
     },
     "win32-amd64": {
       "file": "aegis_native-1.0.0-win32-amd64.pyd",
-      "size": null,
-      "sha256": null
+      "size": 6669312,
+      "sha256": "ac757c192ba8a54fa79118aaf3a3965c52c92e986cda0b341ef318358629b03f"
     }
   }
 }
