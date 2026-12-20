@@ -6,6 +6,8 @@ Measurements of AegisPilot against public malicious-package datasets and recent 
 
 **In short:** with OSV as in a real install, the guard held 95.1% of the malicious npm samples and 99.3% of the malicious PyPI samples, and held 13.2% of the ordinary npm installs and 9.7% of the ordinary PyPI installs for review. Both counts leave out installs held only by the 24-hour rule, which depends on the day of the run (see [Releases under a day old](../docs/how-it-works.md#releases-under-a-day-old)). The rows without OSV records show what the guard finds by itself: 92.1% and 97.7%.
 
+Speed (see [1.0.0 candidate speed](#100-candidate-speed-2026-12-19-to-2026-12-21)): an agent's install task took 3% longer with the guard at the median (+0.3 s). One install on Linux took +0.67 s, about twice the time of the same install without the guard (under a second); on Windows the difference was within the variation of pip and npm.
+
 ### What was measured
 
 - **The real hook,** as in 0.1.5: `pip install <name>==<version>` or `npm install <name>@<version>` in a fresh empty project, in user mode and in auto mode, with the code of `main` at e3dc6ed (0.1.5 and the changes merged after it) and the released models (PyPI model 3, npm model 7). "Held" is every install that is not let through: a REVIEW or a BLOCK.
@@ -84,15 +86,18 @@ The Windows figure is for a machine with a real `python3` on PATH. Where `python
 | First install with the guard, user mode | 1.81 s | | |
 | **Time added by the guard, per package** (542 pairs) | **+0.67 s** (95% interval 0.61 to 0.77) | +5.0 s | +9.0 s |
 | npm / PyPI | +0.64 s / +0.74 s | | |
+| **Same, as a share of the install without the guard** (median per package, 539 pairs) | **+98%** (95% interval +87% to +105%) | +285% | |
+| npm / PyPI | +113% / +64% | | |
 | Same install again (results kept) | 1.44 s | | |
 | Malicious sample, full check | 0.85 s | 5.4 s | 7.6 s |
 
+- The share is large because an install without the guard takes under a second here: the guard roughly doubles a one-second install, while the seconds added stay small. Seen from an agent's task, the guard adds about 3% (see [With an agent](#with-an-agent)).
 - User mode and auto mode, and the check with or without kept results, differ by less than 0.03 s.
 - Longest stages per package (medians): ML score 0.26 s, model download 0.15 s, metadata 0.11 s, package download 0.08 s, behavior check 0.04 s.
 - The long tail comes from packages with many dependencies, each of which is downloaded and checked.
 - 55 PyPI packages publish only source archives; the fetch without the guard was run with `--only-binary` and failed for them, so they are left out of the pairs.
 
-**Windows,** 100 packages (50 npm, 50 PyPI): the guard adds no measurable time at the median (−0.10 s, 95% interval −0.64 to +0.45; auto mode +0.33 s), as pip and npm themselves take 5.5 s at the median there and vary by more than the guard costs. The tail is longer than on Linux: 90th percentile +18 s, 95th percentile +41 s, from PyPI packages with large dependencies (checks take 6.1 s at the median for PyPI, 2.6 s for npm). 6 PyPI packages without wheels are left out of the pairs, as above.
+**Windows,** 100 packages (50 npm, 50 PyPI): the guard adds no measurable time at the median (−0.10 s or −2%, 95% interval −14% to +18%; auto mode +0.33 s or +5%), as pip and npm themselves take 5.5 s at the median there and vary by more than the guard costs. The tail is longer than on Linux: 90th percentile +18 s, 95th percentile +41 s, from PyPI packages with large dependencies (checks take 6.1 s at the median for PyPI, 2.6 s for npm). 6 PyPI packages without wheels are left out of the pairs, as above.
 
 ### Installs at the same time
 
@@ -123,7 +128,8 @@ npm projects are fast because the lock file is checked against OSV in one reques
 |---|---|---|
 | Time per task, without / with the guard (median) | 10.4 s / 11.2 s | 12.1 s / 12.1 s |
 | Time added, median | +0.28 s (95% interval −0.41 to +1.41) | +0.18 s (−0.70 to +1.22) |
-| Time added when the install was not held | +0.13 s | |
+| **Time added as a share of the task, median per pair** | **+3%** (95% interval −4% to +15%) | **+2%** (−5% to +13%) |
+| Time added when the install was not held | +0.13 s (+1%) | |
 | Turns, median | 3 / 3 | 3 / 2 |
 | Held by the guard | 12 | 38 |
 | Exact version installed with the guard | 72 | 2 (both one npm sample the guard lets through) |
