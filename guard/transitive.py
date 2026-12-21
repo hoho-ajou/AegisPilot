@@ -88,6 +88,9 @@ def pick_version(meta: dict, spec: str) -> str | None:
     return best[1] if best else None
 
 
+TIME_NOTE = "transitive dependencies not fully checked within the time limit"     # checks/pypi.py: a REVIEW
+
+
 def walk(direct: list[dict], fetch_meta, lock_pins: dict | None = None, now: datetime | None = None,
          deadline: float | None = None) -> tuple[list[dict], list[str]]:
     """direct: [{"name", "version", "extras", "dependencies": [{"name", "spec", "extras"}]}] for the packages the command
@@ -169,7 +172,7 @@ def walk(direct: list[dict], fetch_meta, lock_pins: dict | None = None, now: dat
                 notes.append(f"more than {cfg['max_packages']} transitive dependencies: {len(todo) - room} were not checked")
                 todo = todo[:room]
             if deadline is not None and time.monotonic() > deadline:
-                notes.append("transitive dependencies not fully checked within the time limit")
+                notes.append(TIME_NOTE)
                 break
             if _command_blocked():
                 notes.append("dependency walk stopped: another package of the command is blocked")
@@ -179,7 +182,7 @@ def walk(direct: list[dict], fetch_meta, lock_pins: dict | None = None, now: dat
                 opened[collect.normalize_name(name)] = (r.get("version"), extras)
             found += results
             if again and deadline is not None and time.monotonic() > deadline:
-                notes.append("transitive dependencies not fully checked within the time limit")
+                notes.append(TIME_NOTE)
                 again = []
             results += list(pool.map(more, again))
             level = [(dep["name"], dep.get("spec", ""), set(dep.get("extras") or ()), r["via"] + [r["name"]])

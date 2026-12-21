@@ -59,6 +59,24 @@ class Outcome:
         rec["evidence"][0]["label"] = label
         self.add(rec, "NEEDS_HUMAN_REVIEW", dependency=True)
 
+    def dependencies_unfinished(self, ecosystem: str) -> None:
+        """The command's dependencies were not all looked at within the time limit: one REVIEW per ecosystem that says
+        so, never a silent pass (one not looked at may be a known malicious release)."""
+        if any((r.get("source") or {}).get("kind") == "dependency_time" and (r.get("ecosystem") or "pypi") == ecosystem
+               for r, _ in self.dependencies):
+            return
+        rec = unscanned_record({"kind": "dependency_time", "text": "dependencies", "ecosystem": ecosystem,
+                                "reason": "the dependencies were not all checked within the time limit"})
+        label = "dependencies not fully checked"
+        rec.update({"path": "some packages this command pulls in were not checked before the time limit",
+                    "risk": "a malicious dependency may be installed",
+                    "reason": "the dependency check reached its time limit",
+                    "benign_cases": "a slow network or a very large dependency tree: running the command again is often "
+                                    "faster, as finished scans are kept",
+                    "headline": label})
+        rec["evidence"][0]["label"] = label
+        self.add(rec, "NEEDS_HUMAN_REVIEW", dependency=True)
+
     def url_dependencies(self, name: str, version, features, via: str | None = None) -> None:
         """A PyPI package's own dependencies given as `dep @ <url>` outside PyPI (features.url_dependencies): pip
         installs what that address serves, so each is a REVIEW naming it - the same record as `pip install <url>`."""

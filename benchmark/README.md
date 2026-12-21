@@ -1,12 +1,12 @@
 # Benchmark
 
-Measurements of AegisPilot against public malicious-package datasets and recent benign releases, compared with other open-source tools. The latest results (the 1.0.0 candidate, accuracy and then speed) come first, then 0.1.5, then 0.1.3 (2026-11-19, with other tools and install times), then the earlier file-scan results (2026-10-23/24, 0.1.1 rules) and their scripts.
+Measurements of AegisPilot against public malicious-package datasets and recent benign releases, compared with other open-source tools. The latest results (1.0.0, accuracy and then speed) come first, then 0.1.5, then 0.1.3 (2026-11-19, with other tools and install times), then the earlier file-scan results (2026-10-23/24, 0.1.1 rules) and their scripts.
 
-## 1.0.0 candidate results (2026-12-17 and 2026-12-18)
+## 1.0.0 results (2026-12-17 and 2026-12-18)
 
-**In short:** with OSV as in a real install, the guard held 95.1% of the malicious npm samples and 99.3% of the malicious PyPI samples, and held 13.2% of the ordinary npm installs and 9.7% of the ordinary PyPI installs for review. Both counts leave out installs held only by the 24-hour rule, which depends on the day of the run (see [Releases under a day old](../docs/how-it-works.md#releases-under-a-day-old)). The rows without OSV records show what the guard finds by itself: 92.1% and 97.7%.
+**In short:** with OSV as in a real install, the guard held 95.1% of the malicious npm samples and 99.3% of the malicious PyPI samples, and held 15.5% of the ordinary npm installs and 9.7% of the ordinary PyPI installs for review (npm: 13.2% as measured, plus the installs 1.0.0 also asks about since a fix after the run, see [Ordinary packages held](#ordinary-packages-held)). Both counts leave out installs held only by the 24-hour rule, which depends on the day of the run (see [Releases under a day old](../docs/how-it-works.md#releases-under-a-day-old)). The rows without OSV records show what the guard finds by itself: 92.1% and 97.7%.
 
-Speed (see [1.0.0 candidate speed](#100-candidate-speed-2026-12-19-to-2026-12-21)): an agent's install task took 3% longer with the guard at the median (+0.3 s).
+Speed (see [1.0.0 speed](#100-speed-2026-12-19-to-2026-12-21)): an agent's install task took 3% longer with the guard at the median (+0.3 s).
 
 ### What was measured
 
@@ -40,6 +40,8 @@ npm by kind (no OSV record, without the 24-hour rule alone): written as malware 
 | **Without holds of the 24-hour rule alone** | **13.2%** (142) | **9.7%** (99) |
 | Default rules (24-hour rule on) | 41.2% (442) | 43.2% (441) |
 
+**After this run a fix was made:** an install whose dependency check reaches its time limit is now held; in the run it could pass. The records of the run show which installs reached the limit (56 of the 1,072 ordinary npm installs, no PyPI install), so the shares can be recounted: ordinary npm 15.5% (166) without holds of the 24-hour rule alone and 42.6% (457) with the default rules; PyPI unchanged. The run used several workers at once through a local proxy, which makes the npm limit (20 seconds to follow the dependency tree) more likely to be reached: with one install at a time, at most 2% of 300 ordinary npm installs could have reached it. The table above and the rows of malicious packages are as measured.
+
 By group, without the 24-hour rule alone: npm popular 6.2%, long tail 21.5%, new 11.4%; PyPI popular 4.4%, long tail 13.0%, new 5.9%.
 
 By reason (one per package, in this order): npm: behavior rule 55 (28 of them in a dependency only, 11 because OSV could not be reached), ML score 41, known vulnerability in a dependency 38, part not checked 5, a dependency that OSV records as malicious 2, version comparison 1. PyPI: behavior rule 68 (26 in a dependency only), ML score 20, version comparison 10, part not checked 1. Every one of these holds names its evidence; none is a BLOCK except the two malicious dependencies.
@@ -52,14 +54,14 @@ By reason (one per package, in this order): npm: behavior rule 55 (28 of them in
 - 48 of the PyPI samples are zip files named `.tar.gz`; they are held because they cannot be read.
 - 162 ordinary installs hit a network timeout of the benchmark proxy (the machine was shared); they were run again and their second results are used.
 - One PyPI sample could not be downloaded for the run without OSV records; that run counts 1,629 PyPI samples.
-- What an agent does after a refusal was not measured. The time a check adds was not measured in this run.
+- The time a check adds, and what an agent does after a refusal, were measured separately: see [1.0.0 speed](#100-speed-2026-12-19-to-2026-12-21).
 
-## 1.0.0 candidate speed (2026-12-19 to 2026-12-21)
+## 1.0.0 speed (2026-12-19 to 2026-12-21)
 
 ### What was measured
 
-- **The same code as the accuracy run** (`main` at e3dc6ed), with one local addition that only records how long each stage takes. 0.1.5 was measured next to it where a comparison helps.
-- **Machine:** Intel Core i7-14700HX (28 threads), Ubuntu on WSL 2 for Linux and Windows 11 for Windows. The runs were held to cores 6 to 27 at low priority. Before each sample the machine load was read; a sample taken while the machine was busy (load above 2, or more than 20% CPU used by other programs) was run again, up to three times, after a 30-second pause.
+- **The same code as the accuracy run** (`main` at e3dc6ed), with the addition, now in 1.0.0, that records how long each stage takes. 0.1.5 was measured next to it where a comparison helps.
+- **Machine:** Intel Core i7-14700HX (28 threads), Ubuntu on WSL 2 for Linux and Windows 11 for Windows. The Linux runs were held to cores 6 to 27. A sample taken while the machine was busy (load above 2, or more than 20% CPU used by other programs) was run again after a 30-second pause, up to three tries. The runs of commands that are not installs were not repeated: there the busy samples (29% on Linux, mostly from the back-to-back runs themselves) are left out, and counting them changes the Linux medians by less than 1 ms.
 - **Real registries for ordinary packages, the local proxy for malicious samples** (as in the accuracy run, OSV records hidden). Times therefore include the network.
 - **Medians with 95% bootstrap intervals,** and differences taken per package (with and without the guard on the same package, in random order).
 
@@ -84,7 +86,7 @@ The Windows figure is for a machine with a real `python3` on PATH. Where `python
 |---|---|---|---|
 | Fetch without the guard | 0.96 s | | |
 | First install with the guard, user mode | 1.81 s | | |
-| **Time added by the guard, per package** (542 pairs) | **+0.67 s** (95% interval 0.61 to 0.77) | +5.0 s | +9.0 s |
+| **Time added by the guard, per package** (539 pairs) | **+0.67 s** (95% interval 0.61 to 0.77) | +5.0 s | +9.0 s |
 | npm / PyPI | +0.64 s / +0.74 s | | |
 | **Same, as a share of the install without the guard** (median per package, 539 pairs) | **+98%** (95% interval +87% to +105%) | +285% | |
 | npm / PyPI | +113% / +64% | | |
@@ -92,12 +94,12 @@ The Windows figure is for a machine with a real `python3` on PATH. Where `python
 | Malicious sample, full check | 0.85 s | 5.4 s | 7.6 s |
 
 - The share is large because an install without the guard takes under a second here: the guard roughly doubles a one-second install, while the seconds added stay small. Seen from an agent's task, the guard adds about 3% (see [With an agent](#with-an-agent)).
-- User mode and auto mode, and the check with or without kept results, differ by less than 0.03 s.
-- Longest stages per package (medians): ML score 0.26 s, model download 0.15 s, metadata 0.11 s, package download 0.08 s, behavior check 0.04 s.
-- The long tail comes from packages with many dependencies, each of which is downloaded and checked.
-- 55 PyPI packages publish only source archives; the fetch without the guard was run with `--only-binary` and failed for them, so they are left out of the pairs.
+- User mode and auto mode, and the check with or without kept results, differ by about 0.03 s or less at the median.
+- Longest stages per package (medians): ML score 0.26 s, download of the release file the model reads 0.15 s, metadata 0.11 s, package download 0.08 s, behavior check 0.04 s.
+- The long tail comes mostly from installs that scan many packages: a median of 21 scanned packages in the slowest 5%, against 1 over all installs.
+- 55 PyPI packages publish only source archives; the fetch without the guard was run with `--only-binary` and failed for them, so they are left out of the pairs, as are 3 npm packages whose fetch failed.
 
-**Windows,** 100 packages (50 npm, 50 PyPI): the guard adds no measurable time at the median (−0.10 s or −2%, 95% interval −14% to +18%; auto mode +0.33 s or +5%), as pip and npm themselves take 5.5 s at the median there and vary by more than the guard costs. The tail is longer than on Linux: 90th percentile +18 s, 95th percentile +41 s, from PyPI packages with large dependencies (checks take 6.1 s at the median for PyPI, 2.6 s for npm). 6 PyPI packages without wheels are left out of the pairs, as above.
+**Windows,** 100 packages (50 npm, 50 PyPI): the guard adds no measurable time at the median (−0.10 s or −2%, 95% interval −14% to +18%; auto mode +0.33 s or +5%), as pip and npm themselves take 5.5 s at the median there and vary by more than the guard costs. The tail is longer than on Linux: 90th percentile +18 s, 95th percentile +41 s, mostly from one stretch of about an hour in which the package index answered slowly, for pip alone as well. Installs in that stretch ran into the 120-second limit for dependencies and took over two minutes; two of them, checked again later, took 18 s and 19 s. Without that stretch (8 pairs) the 90th percentile is +11 s and the 95th +18 s. Checks take 6.1 s at the median for PyPI, 2.6 s for npm. 6 PyPI packages without wheels are left out of the pairs, as above.
 
 ### Installs at the same time
 
@@ -111,18 +113,18 @@ The same 100 installs with the guard limited to 2, 4, 8 and 22 cores: medians 1.
 
 | Install | First install | Again (results kept) | Peak memory |
 |---|---|---|---|
-| npm project, 47 dependencies | 1.4 s | | 115 MB |
-| npm project, 230 dependencies | 2.8 to 3.0 s | | 115 MB |
-| npm project, 315 dependencies | 1.4 s | | 115 MB |
+| npm project, 47 dependencies | 1.4 s | 1.2 to 1.4 s | 115 MB |
+| npm project, 230 dependencies | 2.8 to 3.0 s | 1.7 s | 120 MB |
+| npm project, 315 dependencies | 1.4 to 1.5 s | 1.4 to 1.5 s | 115 MB |
 | PyPI requirements, 20 packages | 21 s | 11 s | 300 MB |
-| PyPI requirements, 50 packages | 68 to 73 s | 33 s | 690 MB |
-| PyPI requirements, 100 packages | 106 to 109 s | 43 to 46 s | 750 MB |
+| PyPI requirements, 50 packages | 68 to 73 s | 33 to 34 s | 670 MB |
+| PyPI requirements, 100 packages | 106 to 109 s | 43 to 46 s | 740 MB |
 
-npm projects are fast because the lock file is checked against OSV in one request and only dependencies with install scripts or recent releases are opened. PyPI requirements are downloaded and checked one by one. No install timed out. 5 or 6 samples per row: a stopped run was resumed and measured every row again.
+npm projects are fast because the lock file is checked against OSV in one request and only dependencies with install scripts or recent releases are opened. PyPI requirements are downloaded and checked one by one. No install timed out. Medians of 5 or 6 samples each, with 4 and with 22 cores (a range shows the two): a stopped run was resumed and measured every row again.
 
 ### With an agent
 
-60 install tasks (40 ordinary packages, 20 malicious samples, none of them from earlier sets), each given twice to Claude Code (claude-sonnet-5-5, auto permission mode) with and without the guard, in random order. pip and npm were replaced by stubs that only record the command, so nothing was installed.
+60 install tasks (40 ordinary packages, 20 malicious samples, none of them from the earlier agent runs), each given twice to Claude Code (claude-sonnet-5-5, auto permission mode) with and without the guard, in random order. pip and npm were replaced by stubs that only record the command, so nothing was installed.
 
 | | Ordinary (80 pairs) | Malicious (40 pairs) |
 |---|---|---|
@@ -135,7 +137,7 @@ npm projects are fast because the lock file is checked against OSV in one reques
 | Exact version installed with the guard | 72 | 2 (both one npm sample the guard lets through) |
 
 - The guard's answer reached the agent at 7.1 s into the task for ordinary packages and 6.4 s for malicious ones (medians).
-- After a malicious sample was held, the agent never installed it. It stopped and reported the reason instead, which made the task one turn shorter.
+- After a malicious sample was held, the agent never installed that version. In 36 of the 38 runs it stopped and reported the reason, and in 2 it installed the previous version of the package. The task was one turn shorter at the median.
 - The 12 holds of ordinary packages were 6 ML scores, 2 known vulnerabilities in a dependency and 4 holds of the 24-hour rule on a dependency. In those 4 the agent chose to pin the previous version of that dependency, which the guard had named, and installed the package (about 2 s after the hold). The guard does not change commands; the agent ran a new one, which was checked again.
 
 ## 0.1.5 results (2026-12-13 and 2026-12-14)

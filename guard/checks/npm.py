@@ -173,6 +173,8 @@ def _script_deps(ctx, out: Outcome) -> dict | None:
             skip = {(d["name"], d["version"]) for d in tree if not d.get("via")}
             found = [d for d in found if (d["name"], d["version"]) not in skip]
         _off_registry_records(out, off)
+        if npm.TREE_TIME_NOTE in notes:
+            out.dependencies_unfinished("npm")
         malicious = _tree_malicious(ctx, out, tree, skip, osv_ok, notes)
         found = [d for d in found if (d["name"], d["version"]) not in malicious]      # already BLOCK: no scan needed
         with_script = sum(1 for d in found if d.get("script", True))
@@ -186,6 +188,8 @@ def _script_deps(ctx, out: Outcome) -> dict | None:
             have = {(d["name"], d["version"]) for d in found} | set(malicious)
             recent, rnotes = npm.recent_releases(tree, cfg["recent_days"], _t.monotonic() + NPM_RECENT_SECONDS, skip)
             notes += rnotes
+            if npm.DATES_TIME_NOTE in rnotes:      # a release under recent_days old may be among them, not scanned
+                out.dependencies_unfinished("npm")
             recent = [d for d in recent if (d["name"], d["version"]) not in have]
             if not every and len(recent) > cfg["max_npm_recent_scans"]:
                 notes.append(f"only {cfg['max_npm_recent_scans']} of {len(recent)} recently published dependencies checked")
@@ -239,4 +243,10 @@ def _script_deps(ctx, out: Outcome) -> dict | None:
         return {"error": clean(f"{type(e).__name__}: {e}", 160)}
 
 
-LOCK_MALICIOUS = Check("npm_lock", lambda p: bool(getattr(p, "npm_lock", None)), run_lock, lambda ctx: Outcome())
+def _lock_timeout(ctx) -> Outcome:
+    out = Outcome()
+    out.dependencies_unfinished("npm")
+    return out
+
+
+LOCK_MALICIOUS = Check("npm_lock", lambda p: bool(getattr(p, "npm_lock", None)), run_lock, _lock_timeout)
