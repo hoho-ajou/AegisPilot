@@ -32,7 +32,7 @@ Anything the parser recognizes but cannot scan (an unknown index, an `ssh://` UR
 
 Archives are unpacked into a temporary folder that is deleted afterwards. Only the files the analysis reads are extracted. Links, absolute paths and `..` are never followed, and there are limits on member count, size and compression ratio. A member with an unsafe name is skipped and reported, which itself leads to a REVIEW. Package code is never run.
 
-Dependencies pulled in by the package are resolved from registry metadata alone (PyPI up to 10 levels and 600 packages; npm the whole tree npm would install, or `package-lock.json`). All of them are sent to OSV in one query to find known malicious releases. The same full scan as a package the command names, the ML model included, goes to dependencies whose code runs at install whatever their age (npm install scripts, PyPI releases pip builds from source) and to releases uploaded in the last 30 days, in that order. Older dependencies without install-time code get the OSV check only. A dependency not scanned within the time budget is a REVIEW that says so. These limits are in `guard/rules/post.json` (`transitive`).
+Dependencies pulled in by the package are resolved from registry metadata alone (PyPI up to 10 levels and 5000 packages; npm the whole tree npm would install, or `package-lock.json`). All of them are sent to OSV in one query to find known malicious releases. The same full scan as a package the command names, the ML model included, goes to dependencies whose code runs at install whatever their age (npm install scripts, PyPI releases pip builds from source) and to releases uploaded in the last 30 days, in that order. Older dependencies without install-time code get the OSV check only. A dependency not scanned within the time budget is a REVIEW that says so. These limits are in `guard/rules/post.json` (`transitive`).
 
 An npm dependency that is not on the registry - a tarball URL, or a git repository on any host, github.com, gitlab.com and bitbucket.org included (`github:owner/repo`, `owner/repo#ref`, `git+https://...`) - is installed by npm with its install scripts, but its code cannot be scanned from the registry. Such a dependency gets a REVIEW that names it and the package that pulls it in.
 
@@ -74,7 +74,7 @@ The guard does not change the command. It names the newest version over a day ol
 - **User mode:** Claude Code asks you. Approve, and the new version installs as is. Deny, and the agent can run the install again with the earlier version.
 - **Auto mode:** the install is refused, and the agent may run it again with the earlier version. For a dependency, the earlier version is added to the same command; the package you asked for stays as it is.
 
-The new command is checked again like any other. A first release has no earlier version: then the card says to wait a day. When the release is also held for another reason (a rule, the ML score, a vulnerability), that reason comes first.
+The new command is checked again like any other. A first release has no earlier version, so none is named: it can be approved as is, or installed once it is a day old. When the release is also held for another reason (a rule, the ML score, a vulnerability), that reason comes first.
 
 ### 6. Lists and verdict
 
