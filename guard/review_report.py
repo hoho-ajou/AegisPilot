@@ -906,6 +906,7 @@ _UNSCANNED_WORDS = {
     "other_ecosystem": "a package manager the guard does not check",
     "dependency_osv": "dependencies could not be checked against OSV's malware records",
     "dependency_time": "dependencies were not all checked within the time limit",
+    "dependency_error": "an internal error stopped the dependency check",
 }
 _WHEN_WORDS = {"install": "when it is installed", "interpreter_start": "every time Python starts", "import": "when it is imported",
                "call": "only when code calls that part", "command": "when it is run as a command"}
@@ -991,8 +992,8 @@ def suggested_version(rec: dict) -> tuple[str, str] | None:
     ver = re.compile(r"[0-9][0-9A-Za-z.+!-]{0,40}")
     sep = "@" if (adv.get("pin_ecosystem") or rec.get("ecosystem")) == "npm" else "=="
     if adv.get("nearest_version") and ver.fullmatch(str(adv["nearest_version"])):
-        ok = adv.get("nearest_verdict") == "ALLOW"
-        return (f"{name}{sep}{adv['nearest_version']}", "the nearest version that exists, checked: " + ("passed" if ok else "held too"))
+        nv = adv.get("nearest_verdict")
+        return (f"{name}{sep}{adv['nearest_version']}", "the nearest version that exists, " + ("checked: passed" if nv == "ALLOW" else "checked: held too" if nv else "not checked"))
     if adv.get("safe_version") and ver.fullmatch(str(adv["safe_version"])) and not adv.get("typosquat_of"):
         why = ("the newest version that fixes the known vulnerabilities" if adv.get("fix_version") else
                "the newest earlier version") + ", over a day old, no OSV record" + _checked(adv, adv["safe_version"])

@@ -16,21 +16,7 @@ from __future__ import annotations
 from checks.base import Check, Outcome, post_rules_into
 from review_report import clean, package_record, unscanned_record
 
-NPM_TREE_SECONDS = 20            # resolving an npm dependency tree from the registry
 NPM_SCRIPT_DEPS_MAX = 5000       # dependencies with install scripts scanned per command: only a bomb limit (2026-12-15)
-NPM_RECENT_SECONDS = 30          # reading the publish times of recently changed dependencies
-NPM_OSV_SECONDS = 35             # the OSV batch of the tree, with its retry in pieces (osv_batch)
-
-
-def scan_seconds() -> float:
-    import transitive
-    cfg = transitive.settings()
-    return float(cfg["budget_seconds"])
-
-
-def stage_seconds() -> float:
-    """How long checks/ecosystems.py waits for this stage: tree, OSV batch, publish times and the scans."""
-    return NPM_TREE_SECONDS + NPM_OSV_SECONDS + NPM_RECENT_SECONDS + scan_seconds()
 
 
 def _lock_malicious(parsed) -> list:
@@ -139,9 +125,9 @@ def _script_deps(ctx, out: Outcome) -> dict | None:
     """The dependencies npm installs, scanned like the packages the command names (the ML included); their records carry
     `via`: those with install scripts (package-lock.json's hasInstallScript, or the registry's; up to
     NPM_SCRIPT_DEPS_MAX), then those published within recent_days (newest first, up to max_npm_recent_scans), in
-    budget_seconds. With transitive all_ages every one of the tree or of package-lock.json, the rest after those, up
-    to max_scans. A scan not finished in time is a review that says so. Never raises: what could not be checked is
-    noted in the record."""
+    budget_seconds (the tree and the publish times included). With transitive all_ages every one of the tree or of package-lock.json, the rest after those, up
+    to max_scans. A dependency not downloaded or not scanned in time is a review that says so. Never raises: a failure here
+    is a REVIEW that says so."""
     parsed, osv_ok = ctx.parsed, ctx.osv_ok()
     names = [(n, s) for eco, n, s in getattr(parsed, "ecosystem_packages", []) if eco == "npm"]
     from_lock = getattr(parsed, "npm_lock_scripts", None)
@@ -155,6 +141,7 @@ def _script_deps(ctx, out: Outcome) -> dict | None:
         from sources import npm
         cfg = transitive.settings()
         every = bool(cfg["all_ages"])
+        deadline = _t.monotonic() + cfg["budget_seconds"]      # one for the tree, the publish times and the scans, as PyPI's
         skip: set = set()                  # (name, version) the command itself installs, scanned as named packages: the
         #                                    same name at another version is another copy in node_modules
         if scan_engine.COMMAND_STOP.is_set():
@@ -168,7 +155,7 @@ def _script_deps(ctx, out: Outcome) -> dict | None:
                             and (d.get("via") or d["name"] not in named)], []        # a top-level entry is the named one
             found.sort(key=lambda d: not d.get("script", True))           # install scripts first (a stable sort)
         else:
-            found, notes = npm.install_script_deps(names, _t.monotonic() + NPM_TREE_SECONDS, skip, resolved=tree,
+            found, notes = npm.install_script_deps(names, deadline, skip, resolved=tree,
                                                    off_registry=off)
             skip = {(d["name"], d["version"]) for d in tree if not d.get("via")}
             found = [d for d in found if (d["name"], d["version"]) not in skip]
@@ -186,7 +173,7 @@ def _script_deps(ctx, out: Outcome) -> dict | None:
         recent: list = []
         if tree and (every or cfg["max_npm_recent_scans"]):
             have = {(d["name"], d["version"]) for d in found} | set(malicious)
-            recent, rnotes = npm.recent_releases(tree, cfg["recent_days"], _t.monotonic() + NPM_RECENT_SECONDS, skip)
+            recent, rnotes = npm.recent_releases(tree, cfg["recent_days"], deadline, skip)
             notes += rnotes
             if npm.DATES_TIME_NOTE in rnotes:      # a release under recent_days old may be among them, not scanned
                 out.dependencies_unfinished("npm")
@@ -210,15 +197,12 @@ def _script_deps(ctx, out: Outcome) -> dict | None:
         scanned = 0
         if found:                          # processes, like PyPI's dependencies (scan_parallel)
             # each also compared with its previous release in the same worker (vdiff_run, npm_version_diff)
-            results = scan_parallel.scan_packages([(d["name"], d["version"], "npm") for d in found], budget=scan_seconds(),
+            results = scan_parallel.scan_packages([(d["name"], d["version"], "npm") for d in found],
+                                                  budget=max(5.0, deadline - _t.monotonic()),
                                                   diff={(d["name"], d["version"]) for d in found})
             for d, result in zip(found, results):
-                timed_out = str(result.features.fetch_error or "").startswith("scan timed out")
-                if not every and not result.features.fetch_ok and result.verdict != "BLOCK" and not timed_out:
-                    notes.append(f"{d['name']}@{d['version']} not checked")
-                    continue                       # a BLOCK without the files (OSV lists it as malicious) is kept
-                scanned += result.features.fetch_ok  # judged as a package the command names, the ML included; one
-                rec = package_record(d["name"], d["version"], result)     # not scanned in time is a review
+                scanned += result.features.fetch_ok  # judged as a package the command names, the ML included; one not
+                rec = package_record(d["name"], d["version"], result)     # downloaded or not scanned in time is a review
                 rec["ecosystem"] = "npm"
                 rec["via"] = clean(" → ".join(x for x in (d.get("via"), d["name"]) if x), 160)
                 if d.get("script", True) and not d.get("recent"):
@@ -240,6 +224,7 @@ def _script_deps(ctx, out: Outcome) -> dict | None:
             info["tree_malicious"] = len(malicious)
         return info
     except Exception as e:
+        out.dependencies_unfinished("npm", error=True)
         return {"error": clean(f"{type(e).__name__}: {e}", 160)}
 
 

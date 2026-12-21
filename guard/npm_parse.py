@@ -24,7 +24,6 @@ import json
 import re
 from pathlib import Path
 
-MAX_PROJECT_PACKAGES = 60
 _INSTALL = {"npm": {"install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall", "add",
                     "ci", "clean-install", "install-clean", "install-test", "it", "update", "up", "upgrade"},
             "yarn": {"add", "install", "upgrade", "up"},
@@ -247,9 +246,10 @@ def _project(cwd: Path | None, parsed, registries: dict[str, str], shown: str, s
     for key in ("dependencies", "devDependencies", "optionalDependencies"):
         if isinstance(doc.get(key), dict):
             deps.update(doc[key])
+    from install_parse import MAX_PACKAGES_PER_COMMAND     # install_parse imports this module
     for i, (name, spec) in enumerate(deps.items()):
-        if i >= MAX_PROJECT_PACKAGES:
-            parsed.add_unscanned("too_many_packages", f"only {MAX_PROJECT_PACKAGES} of {len(deps)} package.json dependencies checked",
+        if i >= MAX_PACKAGES_PER_COMMAND:
+            parsed.add_unscanned("too_many_packages", f"only {MAX_PACKAGES_PER_COMMAND} of {len(deps)} package.json dependencies checked",
                                  "too many dependencies: some were not checked")
             break
         spec = str(spec)

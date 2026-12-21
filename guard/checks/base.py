@@ -59,10 +59,11 @@ class Outcome:
         rec["evidence"][0]["label"] = label
         self.add(rec, "NEEDS_HUMAN_REVIEW", dependency=True)
 
-    def dependencies_unfinished(self, ecosystem: str) -> None:
+    def dependencies_unfinished(self, ecosystem: str, error: bool = False) -> None:
         """The command's dependencies were not all looked at within the time limit: one REVIEW per ecosystem that says
-        so, never a silent pass (one not looked at may be a known malicious release)."""
-        if any((r.get("source") or {}).get("kind") == "dependency_time" and (r.get("ecosystem") or "pypi") == ecosystem
+        so, never a silent pass (one not looked at may be a known malicious release). error: the check stopped on an
+        internal error instead."""
+        if any((r.get("source") or {}).get("kind") in ("dependency_time", "dependency_error") and (r.get("ecosystem") or "pypi") == ecosystem
                for r, _ in self.dependencies):
             return
         rec = unscanned_record({"kind": "dependency_time", "text": "dependencies", "ecosystem": ecosystem,
@@ -74,6 +75,11 @@ class Outcome:
                     "benign_cases": "a slow network or a very large dependency tree: running the command again is often "
                                     "faster, as finished scans are kept",
                     "headline": label})
+        if error:
+            rec["source"]["kind"] = "dependency_error"
+            rec.update({"path": "the check of the packages this command pulls in stopped on an error",
+                        "reason": "an internal error stopped the dependency check",
+                        "benign_cases": "a passing failure, or a bug in the guard: run the command again"})
         rec["evidence"][0]["label"] = label
         self.add(rec, "NEEDS_HUMAN_REVIEW", dependency=True)
 
@@ -311,7 +317,7 @@ def check_replacements(ctx, out: Outcome, osv_ok: bool) -> None:
         todo = todo[:REPLACEMENTS_MAX]
         if not todo:
             return
-        scanned = scan_engine.scan_replacements([(eco, name, v) for _r, eco, name, v in todo])
+        scanned = scan_engine.scan_replacements([(eco, name, v) for _r, eco, name, v in todo], seconds=ctx.left() - FINISH_SECONDS)
         for (rec, eco, name, v), res in zip(todo, scanned):
             if res.verdict != "BLOCK" and getattr(res.features, "fetch_error", None):
                 continue                                  # could not be checked: offered as before, unchecked
@@ -324,4 +330,33 @@ def check_replacements(ctx, out: Outcome, osv_ok: bool) -> None:
         pass
 
 
+def check_nearest(ctx, out, scanned: list, osv_ok: bool) -> None:
+    """A version that is not on the registry: the nearest one that is (scan_engine.pypi_nearest_version, sources/npm
+    nearest_version) is scanned now, so the card offers a version already checked - with its own verdict and rules when
+    that one is held too. scanned: (ecosystem, name, result) of the packages the command names, in the order of out.records."""
+    todo = [(rec, eco, name, result.features.nearest_version) for (rec, _v), (eco, name, result)
+            in zip(out.records, scanned) if getattr(result.features, "nearest_version", None)]
+    if not todo:
+        return
+    try:
+        from review_report import verdict_rule_names
+        import scan_engine                           # a version only named: not stopped by the command's BLOCK
+        checked = scan_engine.scan_replacements([(eco, name, near) for _r, eco, name, near in todo], seconds=ctx.left() - FINISH_SECONDS)
+    except Exception:
+        return
+    for (rec, eco, name, near), res in zip(todo, checked):
+        if res.verdict != "BLOCK" and getattr(res.features, "fetch_error", None):
+            rec.setdefault("advice", {})["nearest_version"] = clean(str(near), 40)      # offered, but not as checked
+            continue
+        check = package_record(name, near, res)
+        if eco != "pypi":
+            check["ecosystem"] = eco
+        post_rules_into(check, res, near, osv_ok, None, None)
+        adv = rec.setdefault("advice", {})
+        adv["nearest_version"] = clean(str(near), 40)
+        adv["nearest_verdict"] = check.get("verdict") or res.verdict
+        adv["nearest_rules"] = verdict_rule_names(check)
+
+
+FINISH_SECONDS = 5          # kept from the command's budget to report what was found: a check past it reports nothing
 REPLACEMENTS_MAX = 10           # replacement versions scanned per command (each held package has at most one)

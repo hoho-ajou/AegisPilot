@@ -36,7 +36,7 @@ class ScanItemDiff(unittest.TestCase):
     def test_finding_rides_on_the_verdict(self):
         se.scan_item = lambda item: allow(*item)
         vdiff_run.compare_pypi = lambda n, v, slot=None, feats=None: FOUND
-        vdiff_run.compare_npm = lambda n, v: dict(FOUND, previous="0.9")
+        vdiff_run.compare_npm = lambda n, v, slot=None: dict(FOUND, previous="0.9")
         self.assertEqual(se.scan_item_diff(("dep", "2.0")).vdiff, FOUND)
         self.assertEqual(se.scan_item_diff(("dep", "2.0", "npm")).vdiff["previous"], "0.9")
 
@@ -61,8 +61,7 @@ class ScanItemDiff(unittest.TestCase):
             f.write_text("import os\n")
 
             def scan(item):
-                H.offer(item[0], item[1], [f])
-                H.join(item[0], item[1])
+                H.offer(item[0], item[1], [f]).join()
                 return allow(*item)
             se.scan_item = scan
 

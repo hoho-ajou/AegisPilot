@@ -109,6 +109,55 @@ def _publish_times(name: str, max_bytes: int = FULL_DOC_MAX_BYTES) -> dict | Non
     return times
 
 
+def nearest_version(name: str, spec: str | None, meta: dict, hours: float, now=None) -> str | None:
+    """A version that is on npm, nearest to a `spec` nothing matches: the highest release below it, else the lowest
+    above it; over `hours` old, a pre-release only when `spec` is one (scan_engine.pypi_nearest_version, for npm).
+    A range counts from the highest version it names; a tag that does not exist gives the newest release."""
+    from datetime import datetime, timezone
+    now = now or datetime.now(timezone.utc)
+    want = None
+    if re.match(r"[\s\d^~<>=vV]", spec or ""):
+        for op, major, minor, patch, pre in re.findall(r"(>(?!=))?\s*v?(\d{1,9})(?:\.(\d{1,9}))?(?:\.(\d{1,9})(-[0-9A-Za-z.-]+)?)?", spec[:200]):
+            rest = 10 ** 9 if op else 0             # ">5": above every 5.x; ">5.2.3": 5.2.3 itself is the nearest
+            p = parse(f"{major}.{minor or rest}.{int(patch) + bool(op and not pre) if patch else rest}{pre}")
+            if p and (want is None or _key(p) > _key(want)):
+                want = p
+    try:
+        times = _publish_times(name) or {}
+    except Exception:
+        times = {}
+    ok = []
+    for v in (meta.get("versions") or {}):
+        p = parse(v)
+        if p is None or (p[3] is not None and not (want and want[3] is not None)):
+            continue
+        try:
+            when = datetime.fromisoformat(str(times.get(v)).replace("Z", "+00:00"))
+            if (now - when).total_seconds() < hours * 3600:
+                continue
+        except (TypeError, ValueError):
+            pass                                  # no publish time known: still offered, as for PyPI
+        ok.append((_key(p), v))
+    if not ok:
+        return None
+    if want is None:
+        return max(ok)[1]
+    below = [x for x in ok if x[0] < _key(want)]
+    return max(below)[1] if below else min(ok)[1]
+
+
+def readable_spec(spec: str | None) -> bool:
+    """`spec` is a range this module understands, or the name of a tag: when no version matches, there is none."""
+    spec = (spec or "").strip()
+    if re.fullmatch(r"[A-Za-z][\w.-]*", spec) and not re.fullmatch(r"[vV]\d.*", spec):
+        return True
+    try:
+        satisfies("0.0.0", spec)
+        return True
+    except (ValueError, KeyError):
+        return False
+
+
 def settled_version(name: str, spec: str | None, version: str, meta: dict, hours: float, now=None) -> str | None:
     """The newest version below `version` published at least `hours` ago that still fits `spec` (an exact pin or a dist
     tag counts as "any version"); pre-releases only when `version` is one. None if there is none or times are unknown."""
@@ -162,11 +211,10 @@ def _key(p):
 
 def _partial(v: str):
     """'1', '1.2', '1.x', '1.2.3-rc.1' -> (parts with None for a wildcard, prerelease)."""
-    v = v.strip().lstrip("v=")
+    v = v.strip().lstrip("v=").split("+")[0]              # build metadata does not count
     if v in ("", "*", "x", "X"):
         return [None, None, None], None
     core, _, pre = v.partition("-")
-    core = core.split("+")[0]
     bits = core.split(".")
     if len(bits) > 3 or not all(b.isdigit() or b in ("x", "X", "*") for b in bits):
         raise ValueError(v)
@@ -730,16 +778,54 @@ def script_named_files(files: list[Path]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _binary_mains(root: Path) -> tuple:
+    """The archive path of the package's `main` when node can only load it as a native add-on, else (): exactly
+    `x.node` (node reads any other spelling, and a file named just `.node`, as JavaScript), in a package with one top
+    folder, no bundled dependency, no command (`bin`), no install script and no binding.gyp, so nothing in it can run that file as text."""
+    files = list(root.rglob("*"))
+    roots = root_package_jsons(files)
+    if len(roots) != 1 or roots[0].parent.parent != root:
+        return ()
+    top = roots[0].parent
+    if any(top not in f.parents or "node_modules" in f.parts[len(root.parts):] or (f.parent == top and f.name.lower() == "binding.gyp")
+           for f in files if f.is_file()):
+        return ()
+    doc = _read_json(roots[0])
+    main, scripts = doc.get("main"), doc.get("scripts") or {}
+    if not isinstance(main, str) or not main.endswith(".node") or main.endswith("/.node") or main == ".node" or not isinstance(scripts, dict) or any(e in scripts for e in LIFECYCLE):
+        return ()
+    main = main[2:] if main.startswith("./") else main
+    if doc.get("bin") or doc.get("directories") or ".." in main.split("/"):
+        return ()
+    return (f"{roots[0].parent.relative_to(root).as_posix()}/{main}",)
+
+
 def extract(raw: bytes, root: Path, skipped: list) -> list[Path]:
     """Unpack an npm tarball with KEEP_SUFFIXES, then the files its scripts name that those left out (`sh setup`,
-    `python3 setup.cfg`, `node test/setup`)."""
+    `python3 setup.cfg`, `node test/setup`). A large native binary they name (`"main": "next-swc.linux-x64-gnu.node"`,
+    143 MB) is only listed as one, as the binaries of a PyPI wheel are: the rest of the package is still checked. Only a
+    `.node` main of a package that runs nothing at install (_binary_mains; `sh x.node` would run it as text)."""
     import safe_extract
     safe_extract.extract_targz(raw, root, skipped, KEEP_SUFFIXES)
     named = script_named_files(list(root.rglob("*")))
     extra = tuple(dict.fromkeys(s for n in named for s in ("/" + n.lower().rstrip("/"), "/" + n.lower().rstrip("/") + "/index.js")))
     if extra:
-        safe_extract.extract_targz(raw, root, [], extra)
+        safe_extract.extract_targz(raw, root, [], extra, leave_native=_binary_mains(root))
+    _check_top_folders(root)
     return list(root.rglob("*"))
+
+
+def _check_top_folders(root: Path) -> None:
+    """npm drops the first path component of every file, so the files of all top folders land in the package's folder,
+    the last one of a name winning: a `binding.gyp` or a script in a folder beside `package/` runs like one inside it.
+    npm pack writes one top folder. With several and something that runs at install, what would run is not certain:
+    raises (the scan fails: a REVIEW)."""
+    files = [f for f in root.rglob("*") if f.is_file()]
+    if len({f.relative_to(root).parts[0] for f in files}) < 2:
+        return
+    if any(f.name.lower() == "binding.gyp" and len(f.relative_to(root).parts) <= 2 for f in files) \
+            or any(lifecycle_scripts(f) for f in root_package_jsons(files)):
+        raise ValueError("files in several top folders and an install script: what npm would run is not certain")
 
 
 def inline_node_code(cmd: str) -> str | None:

@@ -158,7 +158,7 @@ class ScanFeatures:
     # download_then_execute, install_hook, high_entropy, keyword
     evidence: list = field(default_factory=list)
     verdict_rules: list = field(default_factory=list)   # names of the rules that set the verdict (rule_engine.verdict_rule_names)
-    nearest_version: str | None = None    # the version asked for is not on PyPI: the nearest one that is (pypi_nearest_version)
+    nearest_version: str | None = None    # the version asked for is not on the registry: the nearest one that is (pypi_nearest_version, npm.nearest_version)
     safe_version: str | None = None       # one exact version to use instead of a held one (alternatives.py), from records only
 
     # [ML] anomaly detection result from the ML model (ml_bridge.ml_predict). None: no ML verdict
@@ -557,10 +557,9 @@ def _scan_package(name: str, version: str | None = None) -> Verdict:
         features.ml_code_wanted = True                      # not a dataclass field: never written to a record
 
     def fetch(dest: Path, art: dict) -> list:
-        _, files = pypi.fetch(name, version, dest, art, meta)
+        got, files = pypi.fetch(name, version, dest, art, meta)
         features.artifact, features.artifact_kind = art.get("artifact"), art.get("artifact_kind")
-        vdiff_handoff.offer(name, version, files)          # the hook's version_diff reads this copy (when it waits)
-        art["handoff"] = (name, version)
+        art["handoff"] = vdiff_handoff.offer(name, version, files, got)     # the hook's version_diff reads this copy (when it waits)
         # an sdist's dependencies may live only in setup.py (its PKG-INFO then has no Requires-Dist)
         try:
             for setup in rule_engine.install_time_setups(RULESET, files):
@@ -714,11 +713,11 @@ class _Either:
         return self.own.is_set() or _command_stops(self.name, self.version)
 
 
-def scan_replacements(items: list, workers: int = 4) -> list:
+def scan_replacements(items: list, workers: int = 4, seconds: float | None = None) -> list:
     """Verdicts for [(ecosystem, name, version)]: the versions the guard names instead of held ones, scanned now so the
     message says whether they pass (and a rerun with them reuses the ALLOW from the cache). Not stopped by the
-    command's BLOCK. A crash is a REVIEW that says so."""
-    from concurrent.futures import ThreadPoolExecutor
+    command's BLOCK. A crash, or a scan not done in `seconds`, is a REVIEW that says so."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
     keys = [_ekey(n, v) for _e, n, v in items]
     with _EXEMPT_LOCK:
         _EXEMPT.update(keys)
@@ -733,8 +732,19 @@ def scan_replacements(items: list, workers: int = 4) -> list:
     try:
         if not items:
             return []
-        with ThreadPoolExecutor(max(1, min(workers, len(items)))) as pool:
-            return list(pool.map(one, items))
+        until = None if seconds is None else time.monotonic() + max(0.0, seconds)
+        pool = ThreadPoolExecutor(max(1, min(workers, len(items))))
+        try:
+            futures, out = [pool.submit(one, it) for it in items], []
+            for (eco, name, version), fut in zip(items, futures):
+                try:
+                    out.append(fut.result(None if until is None else max(0.0, until - time.monotonic())))
+                except FutureTimeout:                     # what was found about the packages named is still reported
+                    f = ScanFeatures(name=name, version=version, ecosystem=eco, fetch_error="scan timed out")
+                    out.append(Verdict("NEEDS_HUMAN_REVIEW", 0.5, ["scan timed out"], f))
+            return out
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     finally:
         with _EXEMPT_LOCK:
             _EXEMPT.difference_update(keys)
@@ -963,7 +973,7 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
         features.__dict__.pop("ml_file_features", None)
         features.__dict__.pop("ml_code_wanted", None)
         if art.get("handoff"):
-            vdiff_handoff.join(*art["handoff"])          # version_diff's reading of the files is over
+            art["handoff"].join()          # version_diff's reading of the files is over
         tmp.cleanup()
 
 
@@ -1105,6 +1115,13 @@ def scan_files(files: list[Path], features: ScanFeatures) -> Verdict:
 
 
 def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
+    try:
+        return _scan_npm_package(name, spec)
+    finally:
+        vdiff_handoff.done("npm:" + name, spec)            # not read here (cache, stop, error): the comparison downloads it
+
+
+def _scan_npm_package(name: str, spec: str | None = None) -> Verdict:
     """An npm registry package (sources/npm.py): the version npm would install, its tarball and lifecycle scripts
     through the rules, OSV's npm records and the npm ML model, in the same pipeline as PyPI (_scan_release). PyPI-only
     checks (typosquat list, PyPI reputation, version history) are not applied; OSV's malicious-release records are
@@ -1117,8 +1134,11 @@ def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
         with _stage(features, "metadata"):
             meta = npm.metadata(name)
             version = npm.pick_version(meta, spec)
-        if version is None:
-            raise ValueError(f"no version on npm matches '{name}@{spec or 'latest'}'")
+        if version is None and not npm.readable_spec(spec):
+            raise ValueError(f"no version on npm matches '{name}@{spec}'")
+        if version is None:                               # npm would stop with ETARGET: nothing installs
+            features.nearest_version = npm.nearest_version(name, spec, meta, _fresh_hours())
+            raise ValueError(f"scan error: HTTP Error 404: version {spec or 'latest'} not on npm")
     except Exception as e:
         features.fetch_error = str(e)
         return _removed_release(features, "npm", spec) or \
@@ -1138,6 +1158,8 @@ def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
     def fetch(dest: Path, art: dict) -> list:
         _, files = npm.fetch(name, version, dest, meta, art)
         features.artifact, features.artifact_kind = art.get("artifact"), "npm"
+        import npm_version_diff
+        art["handoff"] = vdiff_handoff.offer("npm:" + name, spec, files, version, npm_version_diff.code_of)     # as for PyPI
         features.install_time_files = npm.install_time_files(files)
         return files
 
@@ -1281,7 +1303,7 @@ def scan_bundle(name: str, paths: list, texts: dict | None = None, kind: str | N
 
 
 # the scan function of each ecosystem other than PyPI (guard_core dispatches Parsed.ecosystem_packages through this)
-ECOSYSTEM_SCANNERS = {"npm": scan_npm_package}
+ECOSYSTEM_SCANNERS = {"npm": lambda name, spec=None: scan_npm_package(name, spec)}     # looked up when called (tests)
 
 
 def _finish(name: str, meta: dict, features: "ScanFeatures", vulns: list, ml_result) -> "Verdict":
@@ -1300,15 +1322,16 @@ def _finish(name: str, meta: dict, features: "ScanFeatures", vulns: list, ml_res
     return compute_verdict(features)
 
 
-SCAN_BUDGET_SECONDS = 540     # whole-command budget; the hook's own timeout is set above this
+SCAN_BUDGET_SECONDS = 500     # the packages a command names; below guard_core.CHECKS_BUDGET_SECONDS (540), so that what
+#                                was found is still reported when one scan is stuck
 SCAN_WORKERS = 4
 
 
 def scan_item(item: tuple) -> Verdict:
     """One item of scan_packages: (name, version) is a PyPI package, (name, version, "npm") an npm one."""
     name, version, *eco = item
-    if eco and eco[0] == "npm":
-        return scan_npm_package(name, version)
+    if eco and eco[0] != "pypi":
+        return ECOSYSTEM_SCANNERS[eco[0]](name, version)
     return scan_package(name, version)
 
 

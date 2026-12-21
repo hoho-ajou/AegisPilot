@@ -176,12 +176,19 @@ def fetch_code(name: str, version: str, meta: dict) -> dict | None:
         return code_of(files) if files else None
 
 
+def _done(read: dict | None) -> None:
+    if read is not None:
+        read["done"] = True
+
+
 def check(name: str, version: str | None, meta: dict | None = None, times: dict | None = None, fetch=fetch_code,
-          now: datetime | None = None) -> dict | None:
+          now: datetime | None = None, new_code=None, read: dict | None = None) -> dict | None:
     """{"previous", "signals", "since", "safe_version"} when this release adds a signal, else None. None (no opinion)
     as well when there is no earlier release or anything cannot be read. Same shape and window as version_diff.check.
     Downloads: 2 (this release and the previous one, in parallel); when nothing is new but the previous release came out
-    within RECENT_DAYS, 1 more (the newest release from before that window) and a binary search inside the window."""
+    within RECENT_DAYS, 1 more (the newest release from before that window) and a binary search inside the window.
+    new_code: a callable that gives this release's code as the scan read it (vdiff_handoff), None from it: downloaded
+    here. read: gets "done" when the releases needed were read, so that a None result means nothing is new."""
     from concurrent.futures import ThreadPoolExecutor
     from sources import npm
     meta = meta or npm.metadata(name)
@@ -197,16 +204,18 @@ def check(name: str, version: str | None, meta: dict | None = None, times: dict 
     prev_v, prev_t = hist[-1]
     with ThreadPoolExecutor(2) as pool:
         prev_f = pool.submit(fetch, name, prev_v, meta)
-        new = fetch(name, version, meta)
+        new = (new_code() if new_code is not None else None) or fetch(name, version, meta)
         prev = prev_f.result()
     if not new or prev is None:
         return None
     added = signals(new, prev)
     if added:
+        _done(read)
         return {"previous": prev_v, "signals": added[:MAX_SIGNALS], "since": None, "safe_version": prev_v}
     now = now or datetime.now(timezone.utc)
     cutoff = now - timedelta(days=RECENT_DAYS)
     if prev_t < cutoff:
+        _done(read)
         return None                                        # anything here was already there over RECENT_DAYS ago
     window = [(v, t) for v, t in hist if t >= cutoff]
     before = [(v, t) for v, t in hist if t < cutoff]
@@ -215,25 +224,30 @@ def check(name: str, version: str | None, meta: dict | None = None, times: dict 
     base = fetch(name, before[-1][0], meta)
     if base is None:
         return None
+    _done(read)
     recent = signals(new, base)
     if not recent:
         return None                                        # already there before the window: normal for this package
     target = {_sig_key(h) for h in recent}
 
-    def has(v):
+    def has(v):                                            # None: that release could not be read
         code = fetch(name, v, meta)
-        return code is not None and bool(target & {_sig_key(h) for h in signals(code, base)})
+        return None if code is None else bool(target & {_sig_key(h) for h in signals(code, base)})
 
     lo, hi = 0, len(window) - 1                            # window[hi] (= previous) has it, base does not
+    clean = before[-1][0]                                  # the newest release known not to have it
     for _ in range(MAX_BISECT_STEPS):
         if lo >= hi:
             break
         mid = (lo + hi) // 2
-        if has(window[mid][0]):
+        found = has(window[mid][0])
+        if found is None:
+            break                                          # not known: neither the first one nor a safe one
+        if found:
             hi = mid
         else:
-            lo = mid + 1
-    first_v, first_t = window[lo]
-    safe = window[lo - 1][0] if lo > 0 else before[-1][0]
+            lo, clean = mid + 1, window[mid][0]
+    first_v, first_t = window[hi]
+    safe = clean
     return {"previous": prev_v, "signals": recent[:MAX_SIGNALS], "since": {"version": first_v, "days": (now - first_t).days},
             "safe_version": safe}

@@ -28,12 +28,14 @@ worker lowers its own priority (WORKER_NICE), so the person's other programs get
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 PROCESS_MIN_PACKAGES = 3
 MIN_WORKERS = 2
 MAX_WORKERS = 4                 # owner's decision 2026-12-15: 8 workers, each with its ML helper, used 50-125 CPU-seconds per npm install
 WORKER_NICE = 5
+_MAIN_LOCK = threading.Lock()   # two checks of a command may start their workers at the same moment
 
 
 def default_workers() -> int:
@@ -76,8 +78,8 @@ def _scan_one(item, project_dir=None, diff=False, osv=None):
 
 def _replaced_scanner(scan_engine) -> bool:
     """A replaced scan_package / scan_npm_package (tests, patches) exists in this process only: threads use it."""
-    return any(getattr(getattr(scan_engine, f, None), "__module__", "scan_engine") != "scan_engine"
-               for f in ("scan_package", "scan_npm_package"))
+    used = [getattr(scan_engine, f, None) for f in ("scan_package", "scan_npm_package")] + list(scan_engine.ECOSYSTEM_SCANNERS.values())
+    return any(getattr(f, "__module__", "scan_engine") != "scan_engine" for f in used)
 
 
 def _use_processes(items) -> bool:
@@ -108,22 +110,23 @@ def scan_packages(items, budget: float | None = None, workers: int | None = None
         # (found in our own test) would then fail in every child. Hiding the path while the workers start makes
         # multiprocessing treat __main__ like an interactive session and skip that import; it is restored right after.
         import sys
-        main = sys.modules.get("__main__")
-        main_file = getattr(main, "__file__", None)
-        try:
-            if main_file is not None:
-                del main.__file__
-            project_dir = None
+        with _MAIN_LOCK:
+            main = sys.modules.get("__main__")
+            main_file = getattr(main, "__file__", None)
             try:
-                import verdict_cache
-                project_dir = verdict_cache.current_dir()
-            except Exception:
-                pass
-            futures = [ex.submit(_scan_one, item, project_dir, bool(diff) and tuple(item[:2]) in diff,
-                                 scan_engine.osv_batch_for([item])) for item in items]
-        finally:
-            if main_file is not None:
-                main.__file__ = main_file
+                if main_file is not None:
+                    del main.__file__
+                project_dir = None
+                try:
+                    import verdict_cache
+                    project_dir = verdict_cache.current_dir()
+                except Exception:
+                    pass
+                futures = [ex.submit(_scan_one, item, project_dir, bool(diff) and tuple(item[:2]) in diff,
+                                     scan_engine.osv_batch_for([item])) for item in items]
+            finally:
+                if main_file is not None:
+                    main.__file__ = main_file
         # wait piece by piece: a BLOCK here, or the command's stop from another check, ends the wait - the command is
         # refused either way, and the packages not finished are REVIEWs that say so (scan_engine.COMMAND_STOP)
         pending, stopped = set(futures), False
