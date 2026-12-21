@@ -367,9 +367,10 @@ def _place_link(m, written: dict, members: set, place, skipped: list, suffixes: 
 
 
 def extract_targz(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTED_SUFFIXES,
-                  aside: Path | None = None) -> list[Path]:
+                  aside: Path | None = None, leave_native: bool = False) -> list[Path]:
     """Extract the wanted members of a .tar.gz, streaming, with the stream limits of _BoundedGzip (suffixes, aside: see
-    extract_zip)."""
+    extract_zip). leave_native: a wanted member over MAX_MEMBER_BYTES that is a native executable by its first bytes is
+    left in the archive and listed (native_list), like the ones nobody asked for, instead of ending the scan."""
     out: list[Path] = []
     checked: dict = {}
     written: dict[str, Path] = {}                  # member path -> where its bytes were written (root or aside)
@@ -399,6 +400,11 @@ def extract_targz(raw: bytes, root: Path, skipped: list, suffixes: tuple = WANTE
                 return
         if policy == "marker":
             heads.add(rel, size, lambda: opener().read(HEAD_BYTES))
+        if leave_native and policy == "extract" and size > MAX_MEMBER_BYTES:
+            head = opener().read(HEAD_BYTES)               # once: the stream does not go back
+            if native_kind(head):
+                heads.add(rel, size, lambda: head)
+                return
         target = _target(aside if policy == "aside" else root, rel, checked)
         if target is None:
             skipped.append((name[:120], "resolves outside the extraction dir"))

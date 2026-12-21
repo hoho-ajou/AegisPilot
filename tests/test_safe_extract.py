@@ -134,6 +134,18 @@ class Bombs(unittest.TestCase):
             with self.assertRaisesRegex(SE.ArchiveLimitError, "files"):
                 run(SE.extract_targz, make_tar({f"p/{i}.py": b"x" for i in range(5)}))
 
+    def test_large_native_binary_can_be_left_in_the_archive(self):
+        elf, text = b"\x7fELF" + bytes(range(256)) * 8, b"x = 1;" * 400
+        with mock.patch.object(SE, "MAX_MEMBER_BYTES", 1000), tempfile.TemporaryDirectory() as d:
+            root = Path(d, "a.unpacked")
+            root.mkdir()
+            got = SE.extract_targz(make_tar({"p/big.node": elf, "p/a.js": b"1"}), root, [], (".node", ".js"), leave_native=True)
+            self.assertEqual([p.name for p in got], ["a.js"])
+            self.assertEqual(SE.native_list(root).read_text(), "ELF\tp/big.node\n")
+            for name, data, leave in (("p/big.node", elf, False), ("p/big.node", text, True)):      # not asked for; not a binary
+                with self.assertRaisesRegex(SE.ArchiveLimitError, "one file"):
+                    run(lambda r, o, s: SE.extract_targz(r, o, s, (".node",), leave_native=leave), make_tar({name: data}))
+
     def test_targz_stream_ratio_refused_before_writing_anything(self):
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tf:

@@ -732,13 +732,14 @@ def script_named_files(files: list[Path]) -> list[str]:
 
 def extract(raw: bytes, root: Path, skipped: list) -> list[Path]:
     """Unpack an npm tarball with KEEP_SUFFIXES, then the files its scripts name that those left out (`sh setup`,
-    `python3 setup.cfg`, `node test/setup`)."""
+    `python3 setup.cfg`, `node test/setup`). A large native binary they name (`"main": "next-swc.linux-x64-gnu.node"`,
+    143 MB) is only listed as one, as the binaries of a PyPI wheel are: the rest of the package is still checked."""
     import safe_extract
     safe_extract.extract_targz(raw, root, skipped, KEEP_SUFFIXES)
     named = script_named_files(list(root.rglob("*")))
     extra = tuple(dict.fromkeys(s for n in named for s in ("/" + n.lower().rstrip("/"), "/" + n.lower().rstrip("/") + "/index.js")))
     if extra:
-        safe_extract.extract_targz(raw, root, [], extra)
+        safe_extract.extract_targz(raw, root, [], extra, leave_native=True)
     return list(root.rglob("*"))
 
 
