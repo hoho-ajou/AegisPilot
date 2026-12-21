@@ -5,8 +5,8 @@ says so, never dropped.
 """
 from __future__ import annotations
 
-from checks.base import Check, Outcome, check_nearest, check_replacements, internal_package, post_rules_into
-from checks.pypi import EARLY_DEPS_EXTRA_WAIT, VDIFF_MAX_PACKAGES, VDIFF_WAIT_SECONDS, release_handoff     # the same limits as PyPI's
+from checks.base import FINISH_SECONDS, Check, Outcome, check_nearest, check_replacements, internal_package, post_rules_into
+from checks.pypi import EARLY_DEPS_EXTRA_WAIT, SUGGEST_SECONDS, VDIFF_MAX_PACKAGES, VDIFF_WAIT_SECONDS, release_handoff     # the same limits as PyPI's
 from install_parse import MAX_PACKAGES_PER_COMMAND
 from review_report import package_record
 
@@ -62,11 +62,11 @@ def _look_back(parsed) -> tuple[dict, list]:
     return box, threads
 
 
-def _wait_look_back(threads: list) -> None:
+def _wait_look_back(threads: list, left: float = 1e9) -> None:
     """After the scans, VDIFF_WAIT_SECONDS at most: a comparison not done by then is left out (no opinion)."""
     import time
     import scan_engine
-    until = time.monotonic() + VDIFF_WAIT_SECONDS
+    until = time.monotonic() + min(VDIFF_WAIT_SECONDS, left)
     for th in threads:
         if scan_engine.COMMAND_STOP.is_set():
             break                                         # the command is refused: the comparison adds nothing
@@ -102,10 +102,10 @@ def run(ctx) -> Outcome:
     try:
         results = _scan(ctx.parsed)
     finally:
-        release_handoff()                              # a comparison still waiting for the scan's copy downloads it
+        release_handoff([("npm:" + n, s) for _e, n, s in ctx.parsed.ecosystem_packages])     # a comparison still waiting for the scan's copy downloads it
     osv_ok = ctx.osv_ok()
     t = time.perf_counter()
-    _wait_look_back(vdiff_threads)
+    _wait_look_back(vdiff_threads, ctx.left() - FINISH_SECONDS)
     out.report["version_diff_seconds"] = round(time.perf_counter() - t, 3)
     for eco, name, version, result in results:
         rec = package_record(name, result.features.version or version, result)
@@ -113,10 +113,11 @@ def run(ctx) -> Outcome:
         post_rules_into(rec, result, result.features.version, osv_ok, vdiff_box.get((name, version)), None)
         verdict = "ALLOW" if internal_package(rec, result, ctx.parsed) else result.verdict
         out.add(rec, ctx.policy(rec, name, result.features.version, verdict))
-    check_nearest(out, [(eco, name, result) for eco, name, _spec, result in results], osv_ok)
+    if ctx.left() > SUGGEST_SECONDS:
+        check_nearest(ctx, out, [(eco, name, result) for eco, name, _spec, result in results], osv_ok)
     if th is not None:
         import transitive
-        th.join(transitive.settings()["budget_seconds"] + EARLY_DEPS_EXTRA_WAIT)
+        th.join(max(0.0, min(transitive.settings()["budget_seconds"] + EARLY_DEPS_EXTRA_WAIT, ctx.left() - FINISH_SECONDS)))
         if th.is_alive():
             out.dependencies_unfinished("npm")
             out.report["npm_dependency_scripts"] = {"notes": ["check of dependencies with install scripts did not finish in time"]}
@@ -126,7 +127,8 @@ def run(ctx) -> Outcome:
                 out.report["npm_dependency_scripts"] = deps_box["info"]
         if deps_out.report.get("dependency_seconds"):
             out.report["dependency_seconds"] = list(deps_out.report["dependency_seconds"])
-    check_replacements(ctx, out, osv_ok)                # the version named instead of each held one, scanned now
+    if ctx.left() > SUGGEST_SECONDS:
+        check_replacements(ctx, out, osv_ok)            # the version named instead of each held one, scanned now
     return out
 
 

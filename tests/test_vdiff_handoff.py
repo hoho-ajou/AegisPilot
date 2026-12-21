@@ -77,11 +77,10 @@ class Handoff(unittest.TestCase):
         slot = H.expect("good", "2.0")
         with tempfile.TemporaryDirectory() as t:
             files = self._files(t)
-            H.offer("good", "2.0", files)
-            H.join("good", "2.0")
+            H.offer("good", "2.0", files).join()
             self.assertEqual(H.wait(slot), V.code_of(files))
         H.done("good", "2.0")
-        H.release_all()
+        H.release([("good", "2.0")])
 
     def test_no_scan_copy(self):
         slot = H.expect("other", None)
@@ -91,7 +90,7 @@ class Handoff(unittest.TestCase):
         H.done("other", None)                   # the scan ended without the file (cache, error)
         th.join(5)
         self.assertEqual(got, [None])
-        H.release_all()
+        H.release([("other", None)])
         H.offer("other", None, [])               # nothing expected any more: nothing read
         self.assertNotIn(("other", None), H._SLOTS)
 
@@ -100,7 +99,25 @@ class Handoff(unittest.TestCase):
         H.drop(slot)
         H.offer("cached", "1.0", [Path("/nonexistent")])
         self.assertIsNone(slot["th"])
-        H.release_all()
+        H.release([("cached", "1.0")])
+
+    def test_release_leaves_the_slots_of_other_checks(self):
+        mine, other = H.expect("a", "1"), H.expect("npm:b", "2")
+        H.release([("a", "1")])
+        self.assertTrue(mine["ev"].is_set())
+        self.assertFalse(other["ev"].is_set())
+        self.assertIn(("npm:b", "2"), H._SLOTS)
+        H.release([("npm:b", "2")])
+
+    def test_the_scan_waits_for_the_reader_after_release(self):
+        slot, go = H.expect("npm:c", None), threading.Event()
+        th = H.offer("npm:c", None, [Path("index.js")], "1.0.1", lambda files: go.wait(5) and {"index.js": ["x"]})
+        H.release([("npm:c", None)])
+        self.assertTrue(th.is_alive())           # the scan still holds the thread: its files stay until it ends
+        go.set()
+        th.join(5)
+        self.assertEqual(H.wait(slot, "1.0.1"), {"index.js": ["x"]})
+        self.assertIsNone(H.wait(slot, "1.0.2"))  # the comparison is about another version: downloaded instead
 
     def test_check_downloads_only_the_previous_release(self):
         meta = {"info": {"version": "2.0"}, "releases": {

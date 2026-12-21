@@ -112,11 +112,16 @@ def _publish_times(name: str, max_bytes: int = FULL_DOC_MAX_BYTES) -> dict | Non
 def nearest_version(name: str, spec: str | None, meta: dict, hours: float, now=None) -> str | None:
     """A version that is on npm, nearest to a `spec` nothing matches: the highest release below it, else the lowest
     above it; over `hours` old, a pre-release only when `spec` is one (scan_engine.pypi_nearest_version, for npm).
-    A range counts from the first version it names; a tag that does not exist gives the newest release."""
+    A range counts from the highest version it names; a tag that does not exist gives the newest release."""
     from datetime import datetime, timezone
     now = now or datetime.now(timezone.utc)
-    m = re.search(r"(\d+)(?:\.(\d+))?(?:\.(\d+)(-[0-9A-Za-z.-]+)?)?", spec or "") if re.match(r"[\s\d^~<>=vV]", spec or "") else None
-    want = parse(f"{m.group(1)}.{m.group(2) or 0}.{m.group(3) or 0}{m.group(4) or ''}") if m else None
+    want = None
+    if re.match(r"[\s\d^~<>=vV]", spec or ""):
+        for op, major, minor, patch, pre in re.findall(r"(>(?!=))?\s*v?(\d{1,9})(?:\.(\d{1,9}))?(?:\.(\d{1,9})(-[0-9A-Za-z.-]+)?)?", spec[:200]):
+            rest = 10 ** 9 if op else 0             # ">5": above every 5.x; ">5.2.3": 5.2.3 itself is the nearest
+            p = parse(f"{major}.{minor or rest}.{int(patch) + bool(op and not pre) if patch else rest}{pre}")
+            if p and (want is None or _key(p) > _key(want)):
+                want = p
     try:
         times = _publish_times(name) or {}
     except Exception:
@@ -139,6 +144,18 @@ def nearest_version(name: str, spec: str | None, meta: dict, hours: float, now=N
         return max(ok)[1]
     below = [x for x in ok if x[0] < _key(want)]
     return max(below)[1] if below else min(ok)[1]
+
+
+def readable_spec(spec: str | None) -> bool:
+    """`spec` is a range this module understands, or the name of a tag: when no version matches, there is none."""
+    spec = (spec or "").strip()
+    if re.fullmatch(r"[A-Za-z][\w.-]*", spec) and not re.fullmatch(r"[vV]\d.*", spec):
+        return True
+    try:
+        satisfies("0.0.0", spec)
+        return True
+    except (ValueError, KeyError):
+        return False
 
 
 def settled_version(name: str, spec: str | None, version: str, meta: dict, hours: float, now=None) -> str | None:
@@ -194,11 +211,10 @@ def _key(p):
 
 def _partial(v: str):
     """'1', '1.2', '1.x', '1.2.3-rc.1' -> (parts with None for a wildcard, prerelease)."""
-    v = v.strip().lstrip("v=")
+    v = v.strip().lstrip("v=").split("+")[0]              # build metadata does not count
     if v in ("", "*", "x", "X"):
         return [None, None, None], None
     core, _, pre = v.partition("-")
-    core = core.split("+")[0]
     bits = core.split(".")
     if len(bits) > 3 or not all(b.isdigit() or b in ("x", "X", "*") for b in bits):
         raise ValueError(v)
@@ -762,16 +778,35 @@ def script_named_files(files: list[Path]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _binary_mains(root: Path) -> tuple:
+    """The archive path of the package's `main` when node can only load it as a native add-on, else (): exactly
+    `.node` (node reads any other spelling as JavaScript), in a package with one package.json at its root, no install
+    script and no binding.gyp, so nothing in it can be told to run that file as text."""
+    files = list(root.rglob("*"))
+    roots = root_package_jsons(files)
+    if len(roots) != 1 or any(f.name.lower() in ("package.json", "binding.gyp") and f.parent.parent == root and f != roots[0] for f in files):
+        return ()
+    doc = _read_json(roots[0])
+    main, scripts = doc.get("main"), doc.get("scripts") or {}
+    if not isinstance(main, str) or not main.endswith(".node") or not isinstance(scripts, dict) or any(e in scripts for e in LIFECYCLE):
+        return ()
+    main = main[2:] if main.startswith("./") else main
+    if doc.get("bin") or ".." in main.split("/"):
+        return ()
+    return (f"{roots[0].parent.relative_to(root).as_posix()}/{main}",)
+
+
 def extract(raw: bytes, root: Path, skipped: list) -> list[Path]:
     """Unpack an npm tarball with KEEP_SUFFIXES, then the files its scripts name that those left out (`sh setup`,
     `python3 setup.cfg`, `node test/setup`). A large native binary they name (`"main": "next-swc.linux-x64-gnu.node"`,
-    143 MB) is only listed as one, as the binaries of a PyPI wheel are: the rest of the package is still checked."""
+    143 MB) is only listed as one, as the binaries of a PyPI wheel are: the rest of the package is still checked. Only a
+    `.node` main of a package that runs nothing at install (_binary_mains; `sh x.node` would run it as text)."""
     import safe_extract
     safe_extract.extract_targz(raw, root, skipped, KEEP_SUFFIXES)
     named = script_named_files(list(root.rglob("*")))
     extra = tuple(dict.fromkeys(s for n in named for s in ("/" + n.lower().rstrip("/"), "/" + n.lower().rstrip("/") + "/index.js")))
     if extra:
-        safe_extract.extract_targz(raw, root, [], extra, leave_native=True)
+        safe_extract.extract_targz(raw, root, [], extra, leave_native=_binary_mains(root))
     return list(root.rglob("*"))
 
 

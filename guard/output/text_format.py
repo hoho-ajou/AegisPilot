@@ -193,7 +193,7 @@ def summary_line(rec: dict, width: int = 66) -> str:
         name = "dependencies"
         variants = [["OSV check failed", "try again"], ["OSV check failed"]]
         parts = variants[0]
-    elif case == "unscanned" and (rec.get("source") or {}).get("kind") == "dependency_time":
+    elif case == "unscanned" and (rec.get("source") or {}).get("kind") in ("dependency_time", "dependency_error"):
         name = "dependencies"
         variants = [["not fully checked", "try again"], ["not fully checked"]]
         parts = variants[0]
@@ -255,6 +255,8 @@ def popup_line(rec: dict, extra_packages: int = 0) -> str:
             body = "too many packages in one install, so some were not scanned. Install them in smaller batches. If approved, the rest install unscanned."
         elif kind == "dependency_osv":
             body = "OSV did not answer, so the dependencies were not checked against known-malicious releases. Try again shortly. If approved, they install unchecked."
+        elif kind == "dependency_error":
+            body = "an internal error stopped the dependency check, so not all dependencies were checked. Try again. If approved, the rest install unchecked."
         elif kind == "dependency_time":
             body = "the time limit was reached before all dependencies were checked. Try again: finished scans are kept. If approved, the rest install unchecked."
         else:
@@ -279,7 +281,7 @@ def popup_line(rec: dict, extra_packages: int = 0) -> str:
             return _cap(f"{_rr.PREFIX} {who} — name not on {reg}. It may be a typo or a made-up name. If approved, it tries to install unscanned.{tail}")
         if kind == "version_missing":
             near, nv = adv.get("nearest_version"), adv.get("nearest_verdict")
-            hint = (f" Nearest on {reg}: {_plain(near, 30)} (checked: {'passed' if nv == 'ALLOW' else 'held'})." if near else "")
+            hint = (f" Nearest on {reg}: {_plain(near, 30)} ({'checked: passed' if nv == 'ALLOW' else 'checked: held' if nv else 'not checked'})." if near else "")
             return _cap(f"{_rr.PREFIX} {who} — version not on {reg}.{hint} If approved, {'npm' if reg == 'npm' else 'pip'} fails: nothing installs.{tail}")
         if kind == "too_big":
             return _cap(f"{_rr.PREFIX} {who} — package too big, the code was not read. If approved, it installs unscanned.{tail}")
@@ -373,6 +375,8 @@ def build_rows(rec: dict, report_path: str | None) -> tuple[str, list[tuple[str,
                     if src.get("kind") == "dependency_osv"
                     else "the time limit was reached before all dependencies were checked"
                     if src.get("kind") == "dependency_time"
+                    else "an internal error stopped the dependency check"
+                    if src.get("kind") == "dependency_error"
                     else f"a source whose code cannot be fetched and scanned (outside {reg}, variables, substitution, unreadable file, etc.)"))
         if src.get("repo"):
             rows.append(("Source", f"{src.get('host', '')} / {src['repo']} " + ("(pinned to a commit)" if src.get("pinned") else "(branch or tag, not pinned to a commit)")))

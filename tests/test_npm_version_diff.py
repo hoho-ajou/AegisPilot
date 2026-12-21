@@ -85,6 +85,10 @@ assert NV.check("lib", "1.0.0", meta1, times1, fetcher({"1.0.0": BAD}, []), now=
 assert NV.check("lib", "1.0.1", *meta_times([("1.0.0", 9), ("1.0.1", 1)])[:1], {}, fetcher({}, []), now=now) is None
 meta2, times2 = meta_times([("1.0.0", 9), ("1.0.1", 1)])
 assert NV.check("lib", "1.0.1", meta2, times2, fetcher({"1.0.0": CLEAN, "1.0.1": None}, []), now=now) is None
+# a release of the window that cannot be read is neither "the first one" nor offered as the safe one
+meta4, times4 = meta_times([("1.0.0", 400), ("1.0.1", 5), ("1.0.2", 4), ("1.0.3", 3), ("1.0.4", 1)])
+r = NV.check("lib", "1.0.4", meta4, times4, fetcher({"1.0.0": CLEAN, "1.0.1": CLEAN, "1.0.2": None, "1.0.3": BAD, "1.0.4": BAD}, []), now=now)
+assert r and r["safe_version"] == "1.0.0" and r["since"]["version"] == "1.0.3", r
 # pre-releases are not "the previous release" of a final one; versions above the target are not either
 meta3, times3 = meta_times([("2.0.0", 100), ("2.1.0-rc.1", 10), ("2.1.0", 1), ("1.9.9", 0)])
 assert [v for v, _ in NV.history(meta3, times3, "2.1.0")] == ["1.9.9", "2.0.0"]
@@ -101,7 +105,7 @@ npm.metadata = lambda name: {"dist-tags": {"latest": "1.0.1"}, "versions": {"1.0
 NV.check = lambda name, version, meta, new_code=None, read=None: calls.append((name, version)) or {"previous": "1.0.0", "signals": [
     {"kind": "npm_install_script", "file": "package.json", "detail": "postinstall: node x"}], "since": None, "safe_version": "1.0.0"}
 box, threads = ecosystems._look_back(types.SimpleNamespace(ecosystem_packages=[("npm", "a", None), ("npm", "b", "^9.0.0")]))
-ecosystems.release_handoff()                        # as after the scans: nothing waits for a scan's copy any more
+ecosystems.release_handoff([("npm:a", None), ("npm:b", "^9.0.0")])                        # as after the scans: nothing waits for a scan's copy any more
 ecosystems._wait_look_back(threads)
 assert calls == [("a", "1.0.1")] and box[("a", None)]["previous"] == "1.0.0" and box[("b", "^9.0.0")] is None, (calls, box)
 import post_rules  # noqa: E402

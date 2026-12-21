@@ -99,6 +99,8 @@ assert json.loads(r.stdout.decode("utf-8"))["hookSpecificOutput"]["permissionDec
 
 # 6) the three time limits must nest: scan budget < the guard's own deadline < the hook timeout in settings
 import hook_runtime, scan_engine, guard_cli  # noqa: E402
+import guard_core  # noqa: E402
+assert scan_engine.SCAN_BUDGET_SECONDS + 30 <= guard_core.CHECKS_BUDGET_SECONDS < hook_runtime.HOOK_DEADLINE_SECONDS
 assert scan_engine.SCAN_BUDGET_SECONDS < hook_runtime.HOOK_DEADLINE_SECONDS < guard_cli.HOOK_TIMEOUT_SECONDS, \
     (scan_engine.SCAN_BUDGET_SECONDS, hook_runtime.HOOK_DEADLINE_SECONDS, guard_cli.HOOK_TIMEOUT_SECONDS)
 

@@ -36,7 +36,8 @@ def compare_pypi(name: str, version: str | None, slot: dict | None = None, feats
             feats.update(kept["feats"])
         return kept.get("diff")
     import vdiff_handoff
-    new_code = (lambda: vdiff_handoff.wait(slot)) if slot is not None else None
+    exact = version or (meta.get("info") or {}).get("version")
+    new_code = (lambda: vdiff_handoff.wait(slot, exact)) if slot is not None else None
     out: dict = {}
     diff = version_diff.check(name, version, meta, features_out=out, new_code=new_code)
     if out:
@@ -62,7 +63,7 @@ def compare_npm(name: str, spec: str | None, slot: dict | None = None):
     if found and isinstance(kept, dict):
         return kept.get("diff")
     import vdiff_handoff
-    new_code = (lambda: vdiff_handoff.wait(slot)) if slot is not None else None
+    new_code = (lambda: vdiff_handoff.wait(slot, version)) if slot is not None else None
     read: dict = {}
     diff = npm_version_diff.check(name, version, meta, new_code=new_code, read=read)
     if read.get("done"):

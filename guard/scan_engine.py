@@ -557,10 +557,9 @@ def _scan_package(name: str, version: str | None = None) -> Verdict:
         features.ml_code_wanted = True                      # not a dataclass field: never written to a record
 
     def fetch(dest: Path, art: dict) -> list:
-        _, files = pypi.fetch(name, version, dest, art, meta)
+        got, files = pypi.fetch(name, version, dest, art, meta)
         features.artifact, features.artifact_kind = art.get("artifact"), art.get("artifact_kind")
-        vdiff_handoff.offer(name, version, files)          # the hook's version_diff reads this copy (when it waits)
-        art["handoff"] = (name, version)
+        art["handoff"] = vdiff_handoff.offer(name, version, files, got)     # the hook's version_diff reads this copy (when it waits)
         # an sdist's dependencies may live only in setup.py (its PKG-INFO then has no Requires-Dist)
         try:
             for setup in rule_engine.install_time_setups(RULESET, files):
@@ -714,11 +713,11 @@ class _Either:
         return self.own.is_set() or _command_stops(self.name, self.version)
 
 
-def scan_replacements(items: list, workers: int = 4) -> list:
+def scan_replacements(items: list, workers: int = 4, seconds: float | None = None) -> list:
     """Verdicts for [(ecosystem, name, version)]: the versions the guard names instead of held ones, scanned now so the
     message says whether they pass (and a rerun with them reuses the ALLOW from the cache). Not stopped by the
-    command's BLOCK. A crash is a REVIEW that says so."""
-    from concurrent.futures import ThreadPoolExecutor
+    command's BLOCK. A crash, or a scan not done in `seconds`, is a REVIEW that says so."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
     keys = [_ekey(n, v) for _e, n, v in items]
     with _EXEMPT_LOCK:
         _EXEMPT.update(keys)
@@ -733,8 +732,19 @@ def scan_replacements(items: list, workers: int = 4) -> list:
     try:
         if not items:
             return []
-        with ThreadPoolExecutor(max(1, min(workers, len(items)))) as pool:
-            return list(pool.map(one, items))
+        until = None if seconds is None else time.monotonic() + max(0.0, seconds)
+        pool = ThreadPoolExecutor(max(1, min(workers, len(items))))
+        try:
+            futures, out = [pool.submit(one, it) for it in items], []
+            for (eco, name, version), fut in zip(items, futures):
+                try:
+                    out.append(fut.result(None if until is None else max(0.0, until - time.monotonic())))
+                except FutureTimeout:                     # what was found about the packages named is still reported
+                    f = ScanFeatures(name=name, version=version, ecosystem=eco, fetch_error="scan timed out")
+                    out.append(Verdict("NEEDS_HUMAN_REVIEW", 0.5, ["scan timed out"], f))
+            return out
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     finally:
         with _EXEMPT_LOCK:
             _EXEMPT.difference_update(keys)
@@ -963,7 +973,7 @@ def _scan_release(features: ScanFeatures, ecosystem: str, version: str | None, f
         features.__dict__.pop("ml_file_features", None)
         features.__dict__.pop("ml_code_wanted", None)
         if art.get("handoff"):
-            vdiff_handoff.join(*art["handoff"])          # version_diff's reading of the files is over
+            art["handoff"].join()          # version_diff's reading of the files is over
         tmp.cleanup()
 
 
@@ -1124,6 +1134,8 @@ def _scan_npm_package(name: str, spec: str | None = None) -> Verdict:
         with _stage(features, "metadata"):
             meta = npm.metadata(name)
             version = npm.pick_version(meta, spec)
+        if version is None and not npm.readable_spec(spec):
+            raise ValueError(f"no version on npm matches '{name}@{spec}'")
         if version is None:                               # npm would stop with ETARGET: nothing installs
             features.nearest_version = npm.nearest_version(name, spec, meta, _fresh_hours())
             raise ValueError(f"scan error: HTTP Error 404: version {spec or 'latest'} not on npm")
@@ -1147,8 +1159,7 @@ def _scan_npm_package(name: str, spec: str | None = None) -> Verdict:
         _, files = npm.fetch(name, version, dest, meta, art)
         features.artifact, features.artifact_kind = art.get("artifact"), "npm"
         import npm_version_diff
-        vdiff_handoff.offer("npm:" + name, spec, files, npm_version_diff.code_of)     # as for PyPI: one download for both
-        art["handoff"] = ("npm:" + name, spec)
+        art["handoff"] = vdiff_handoff.offer("npm:" + name, spec, files, version, npm_version_diff.code_of)     # as for PyPI
         features.install_time_files = npm.install_time_files(files)
         return files
 
@@ -1311,7 +1322,8 @@ def _finish(name: str, meta: dict, features: "ScanFeatures", vulns: list, ml_res
     return compute_verdict(features)
 
 
-SCAN_BUDGET_SECONDS = 540     # whole-command budget; the hook's own timeout is set above this
+SCAN_BUDGET_SECONDS = 500     # the packages a command names; below guard_core.CHECKS_BUDGET_SECONDS (540), so that what
+#                                was found is still reported when one scan is stuck
 SCAN_WORKERS = 4
 
 

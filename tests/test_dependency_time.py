@@ -58,6 +58,12 @@ class PyPI(unittest.TestCase):
     def test_finished_passes(self):
         self.assertEqual(self.check(60).action, "allow")
 
+    def test_an_error_in_the_stage_asks(self):
+        with mock.patch.object(transitive, "walk", side_effect=RuntimeError("broken")):
+            r = self.check(60)
+        self.assertNotEqual(r.action, "allow")
+        self.assertIn("internal error stopped the dependency check", r.reason)
+
     def test_stage_still_running_is_one_review(self):
         stop = threading.Event()
         th = threading.Thread(target=stop.wait, daemon=True)

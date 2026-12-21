@@ -230,20 +230,24 @@ def check(name: str, version: str | None, meta: dict | None = None, times: dict 
         return None                                        # already there before the window: normal for this package
     target = {_sig_key(h) for h in recent}
 
-    def has(v):
+    def has(v):                                            # None: that release could not be read
         code = fetch(name, v, meta)
-        return code is not None and bool(target & {_sig_key(h) for h in signals(code, base)})
+        return None if code is None else bool(target & {_sig_key(h) for h in signals(code, base)})
 
     lo, hi = 0, len(window) - 1                            # window[hi] (= previous) has it, base does not
+    clean = before[-1][0]                                  # the newest release known not to have it
     for _ in range(MAX_BISECT_STEPS):
         if lo >= hi:
             break
         mid = (lo + hi) // 2
-        if has(window[mid][0]):
+        found = has(window[mid][0])
+        if found is None:
+            break                                          # not known: neither the first one nor a safe one
+        if found:
             hi = mid
         else:
-            lo = mid + 1
-    first_v, first_t = window[lo]
-    safe = window[lo - 1][0] if lo > 0 else before[-1][0]
+            lo, clean = mid + 1, window[mid][0]
+    first_v, first_t = window[hi]
+    safe = clean
     return {"previous": prev_v, "signals": recent[:MAX_SIGNALS], "since": {"version": first_v, "days": (now - first_t).days},
             "safe_version": safe}

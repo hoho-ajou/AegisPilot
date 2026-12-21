@@ -61,8 +61,7 @@ class ScanItemDiff(unittest.TestCase):
             f.write_text("import os\n")
 
             def scan(item):
-                H.offer(item[0], item[1], [f])
-                H.join(item[0], item[1])
+                H.offer(item[0], item[1], [f]).join()
                 return allow(*item)
             se.scan_item = scan
 

@@ -126,8 +126,8 @@ def _script_deps(ctx, out: Outcome) -> dict | None:
     `via`: those with install scripts (package-lock.json's hasInstallScript, or the registry's; up to
     NPM_SCRIPT_DEPS_MAX), then those published within recent_days (newest first, up to max_npm_recent_scans), in
     budget_seconds (the tree and the publish times included). With transitive all_ages every one of the tree or of package-lock.json, the rest after those, up
-    to max_scans. A dependency not downloaded or not scanned in time is a review that says so. Never raises: what could not be checked is
-    noted in the record."""
+    to max_scans. A dependency not downloaded or not scanned in time is a review that says so. Never raises: a failure here
+    is a REVIEW that says so."""
     parsed, osv_ok = ctx.parsed, ctx.osv_ok()
     names = [(n, s) for eco, n, s in getattr(parsed, "ecosystem_packages", []) if eco == "npm"]
     from_lock = getattr(parsed, "npm_lock_scripts", None)
@@ -224,6 +224,7 @@ def _script_deps(ctx, out: Outcome) -> dict | None:
             info["tree_malicious"] = len(malicious)
         return info
     except Exception as e:
+        out.dependencies_unfinished("npm", error=True)
         return {"error": clean(f"{type(e).__name__}: {e}", 160)}
 
 

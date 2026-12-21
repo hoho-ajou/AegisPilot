@@ -12,11 +12,12 @@ import threading
 import json
 import time
 
-from checks.base import POST_LABELS, Check, Outcome, _hours_text, check_nearest, check_replacements, internal_package, post_rules_into, risky_code_into
+from checks.base import FINISH_SECONDS, POST_LABELS, Check, Outcome, _hours_text, check_nearest, check_replacements, internal_package, post_rules_into, risky_code_into
 from review_report import clean, package_record
 
 VDIFF_MAX_PACKAGES = 20     # look-backs started per command (each downloads the release, and the previous one if needed)
 VDIFF_WAIT_SECONDS = 30     # waited after the scan at most
+SUGGEST_SECONDS = 60        # with less left, the versions only suggested are not scanned
 
 
 def _look_back(packages) -> tuple[dict, dict, dict, list]:
@@ -53,7 +54,8 @@ def _look_back(packages) -> tuple[dict, dict, dict, list]:
                         vfeat_box[(name, version)] = kept["feats"]
                     return
                 feats: dict = {}
-                new_code = (lambda: vdiff_handoff.wait(slot)) if slot is not None else None
+                exact = version or (meta.get("info") or {}).get("version")
+                new_code = (lambda: vdiff_handoff.wait(slot, exact)) if slot is not None else None
                 vdiff_box[(name, version)] = diff = vdiff_check(name, version, meta, features_out=feats, new_code=new_code)
                 if feats:
                     vfeat_box[(name, version)] = feats
@@ -77,10 +79,10 @@ def _look_back(packages) -> tuple[dict, dict, dict, list]:
     return vdiff_box, late_box, vfeat_box, threads
 
 
-def release_handoff() -> None:
+def release_handoff(keys) -> None:
     try:
         import vdiff_handoff
-        vdiff_handoff.release_all()
+        vdiff_handoff.release(keys)
     except Exception:                                   # noqa: BLE001
         pass
 
@@ -133,9 +135,9 @@ def run(ctx) -> Outcome:
     try:
         results = ctx.scan_packages(parsed.packages)   # verdict_cache: inside the scan, for every package and dependency
     finally:
-        release_handoff()                             # a look-back still waiting for the scan's copy downloads it
+        release_handoff(list(parsed.packages))     # a look-back still waiting for the scan's copy downloads it
     osv_ok = ctx.osv_ok()
-    wait_until = time.monotonic() + VDIFF_WAIT_SECONDS     # after the scan; a slow look-back is skipped, never waited on
+    wait_until = time.monotonic() + min(VDIFF_WAIT_SECONDS, ctx.left() - FINISH_SECONDS)     # after the scan; a slow look-back is skipped, never waited on
     import scan_engine as _se
     for th in threads:
         if _se.COMMAND_STOP.is_set():
@@ -150,11 +152,13 @@ def run(ctx) -> Outcome:
             rec["project_install"] = True          # the card then explains the project file formats and lock refresh
         out.add(rec, ctx.policy(rec, name, version, "ALLOW" if internal_package(rec, result, parsed) else result.verdict))
         out.url_dependencies(name, result.features.resolved_version or version, result.features)
-    check_nearest(out, [("pypi", name, result) for (name, _v), result in zip(parsed.packages, results)], osv_ok)
-    info = _finish_dependencies(early, parsed, results, osv_ok, out)
+    if ctx.left() > SUGGEST_SECONDS:
+        check_nearest(ctx, out, [("pypi", name, result) for (name, _v), result in zip(parsed.packages, results)], osv_ok)
+    info = _finish_dependencies(early, parsed, results, osv_ok, out, ctx.left() - FINISH_SECONDS)
     if info:
         out.report["transitive"] = info
-    check_replacements(ctx, out, osv_ok)                # the version named instead of each held one, scanned now
+    if ctx.left() > SUGGEST_SECONDS:
+        check_replacements(ctx, out, osv_ok)            # the version named instead of each held one, scanned now
     return out
 
 
@@ -213,13 +217,14 @@ def _same_direct(a: list, b: list) -> bool:
 def transitive(parsed, results, osv_ok: bool, out: Outcome) -> dict | None:
     """Dependencies of the packages this command installs (transitive.py): OSV-malicious releases and recent releases
     are scanned like direct packages; their records carry `via` (which direct package pulls them in). Never raises:
-    a failure here is recorded and the direct packages' decision stands."""
+    a failure here is a REVIEW that says so."""
     import scan_engine
     if scan_engine.COMMAND_STOP.is_set():
         return {"notes": [scan_engine.COMMAND_STOP_NOTE]}   # refused already: the dependencies are checked next time
     try:
         direct = _direct_list(parsed, results)
     except Exception as e:
+        out.dependencies_unfinished("pypi", error=True)
         return {"error": clean(f"{type(e).__name__}: {e}", 160)}
     return _deps_stage(direct, parsed, osv_ok, out)
 
@@ -297,6 +302,7 @@ def _deps_stage_run(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | 
         return {"found": len(found), "osv_checked": bool(osv_ok and found), "scanned": len(todo),
                 "malicious": len(malicious), "notes": [clean(n, 160) for n in notes]}
     except Exception as e:
+        out.dependencies_unfinished("pypi", error=True)
         return {"error": clean(f"{type(e).__name__}: {e}", 160)}
 
 
@@ -321,18 +327,20 @@ def _start_dependencies(ctx, parsed) -> dict:
     return box
 
 
-def _finish_dependencies(early: dict, parsed, results, osv_ok: bool, out: Outcome) -> dict | None:
+def _finish_dependencies(early: dict, parsed, results, osv_ok: bool, out: Outcome, left: float = 1e9) -> dict | None:
     """The early stage's records when it looked at the same packages and dependency lists the scans read; otherwise
     (a version resolved differently, a release information read that failed) the stage runs again on the scans' lists."""
     import scan_engine
     import transitive as _tr
     th = early["thread"]
-    th.join(_tr.settings()["budget_seconds"] + EARLY_DEPS_EXTRA_WAIT)
+    started, budget = time.monotonic(), _tr.settings()["budget_seconds"] + EARLY_DEPS_EXTRA_WAIT
+    th.join(max(0.0, min(budget, left)))
     for x in early["out"].report.get("dependency_seconds", []):   # the early stage's time, used or not
         out.report.setdefault("dependency_seconds", []).append({**x, "early": True})
     try:
         direct = _direct_list(parsed, results)
     except Exception as e:
+        out.dependencies_unfinished("pypi", error=True)
         return {"error": clean(f"{type(e).__name__}: {e}", 160)}
     if th.is_alive():
         out.dependencies_unfinished("pypi")
@@ -342,6 +350,9 @@ def _finish_dependencies(early: dict, parsed, results, osv_ok: bool, out: Outcom
         return early.get("info")
     if scan_engine.COMMAND_STOP.is_set():
         return {"notes": [scan_engine.COMMAND_STOP_NOTE]}
+    if left - (time.monotonic() - started) < budget and any(d["dependencies"] for d in direct):
+        out.dependencies_unfinished("pypi")               # no time to look again on the right lists
+        return {"notes": ["the dependency check did not finish in time"]}
     return _deps_stage(direct, parsed, osv_ok, out)
 
 

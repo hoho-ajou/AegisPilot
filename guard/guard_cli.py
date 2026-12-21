@@ -50,7 +50,7 @@ from pathlib import Path
 
 
 HERE = Path(__file__).resolve().parent
-HOOK_TIMEOUT_SECONDS = 600      # the scan budget is 540s (scan_engine.SCAN_BUDGET_SECONDS); keep this above it
+HOOK_TIMEOUT_SECONDS = 600      # the checks have 540s (guard_core.CHECKS_BUDGET_SECONDS); keep this above it
 
 
 # -I: isolated - no PYTHON* environment variables and no user site-packages, so a .pth that a `pip install --user`
