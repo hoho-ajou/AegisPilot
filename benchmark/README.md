@@ -4,7 +4,7 @@ Measurements of AegisPilot against public malicious-package datasets and recent 
 
 ## 1.0.0 results (2026-12-17 and 2026-12-18)
 
-**In short:** with OSV as in a real install, the guard held 95.1% of the malicious npm samples and 99.3% of the malicious PyPI samples, and held 13.8% of the ordinary npm installs and 9.7% of the ordinary PyPI installs for review (npm: 13.2% as measured, plus the installs held since fixes made after the run, see [Ordinary packages held](#ordinary-packages-held)). Both counts leave out installs held only by the 24-hour rule, which depends on the day of the run (see [Releases under a day old](../docs/how-it-works.md#releases-under-a-day-old)). The rows without OSV records show what the guard finds by itself: 92.1% and 97.7%.
+**In short:** with OSV as in a real install, the guard held 95.1% of the malicious npm samples and 99.3% of the malicious PyPI samples, and held 13.8% of the ordinary npm installs and 9.7% of the ordinary PyPI installs for review (npm: 13.2% as measured, plus the installs held since fixes made after the run, see [Ordinary packages held](#ordinary-packages-held)). Both counts leave out installs held only by the 24-hour rule, which depends on the day of the run (see [Releases under a day old](../docs/how-it-works.md#releases-under-a-day-old)). The rows without OSV records show what the guard finds by itself: 84.0% and 97.7%.
 
 Speed (see [1.0.0 speed](#100-speed-2026-12-19-to-2026-12-21)): an agent's install task took 3% longer with the guard at the median (+0.3 s).
 
