@@ -781,13 +781,14 @@ def script_named_files(files: list[Path]) -> list[str]:
 def _binary_mains(root: Path) -> tuple:
     """The archive path of the package's `main` when node can only load it as a native add-on, else (): exactly
     `x.node` (node reads any other spelling, and a file named just `.node`, as JavaScript), in a package with one top
-    folder, no command (`bin`), no install script and no binding.gyp, so nothing in it can run that file as text."""
+    folder, no bundled dependency, no command (`bin`), no install script and no binding.gyp, so nothing in it can run that file as text."""
     files = list(root.rglob("*"))
     roots = root_package_jsons(files)
     if len(roots) != 1 or roots[0].parent.parent != root:
         return ()
     top = roots[0].parent
-    if any(top not in f.parents or (f.parent == top and f.name.lower() == "binding.gyp") for f in files if f.is_file()):
+    if any(top not in f.parents or "node_modules" in f.parts[len(root.parts):] or (f.parent == top and f.name.lower() == "binding.gyp")
+           for f in files if f.is_file()):
         return ()
     doc = _read_json(roots[0])
     main, scripts = doc.get("main"), doc.get("scripts") or {}
@@ -810,33 +811,21 @@ def extract(raw: bytes, root: Path, skipped: list) -> list[Path]:
     extra = tuple(dict.fromkeys(s for n in named for s in ("/" + n.lower().rstrip("/"), "/" + n.lower().rstrip("/") + "/index.js")))
     if extra:
         safe_extract.extract_targz(raw, root, [], extra, leave_native=_binary_mains(root))
-    _merge_top_folders(root)
+    _check_top_folders(root)
     return list(root.rglob("*"))
 
 
-MAX_ROOTS = 4
-
-
-def _merge_top_folders(root: Path) -> None:
-    """npm drops the first path component of every file, so the files of all top folders land in the package's folder: a
-    `binding.gyp` or a script beside `package/`, in a folder of its own, runs like one inside it. Each folder with a
-    package.json gets the files of the others it has none of (the originals stay). Raises (the scan fails: a REVIEW)
-    when the package cannot be laid out."""
-    import shutil
+def _check_top_folders(root: Path) -> None:
+    """npm drops the first path component of every file, so the files of all top folders land in the package's folder,
+    the last one of a name winning: a `binding.gyp` or a script in a folder beside `package/` runs like one inside it.
+    npm pack writes one top folder. With several and something that runs at install, what would run is not certain:
+    raises (the scan fails: a REVIEW)."""
     files = [f for f in root.rglob("*") if f.is_file()]
-    tops = {f.parent for f in root_package_jsons(files) if f.parent == root or f.parent.parent == root}
     if len({f.relative_to(root).parts[0] for f in files}) < 2:
-        return                                     # one top folder, as npm pack writes it
-    placed = []                                    # (path in the installed package, file)
-    for f in files:
-        rel = f.relative_to(root).parts
-        placed.append((Path(*(rel[1:] or rel)), f))
-    todo = [(top / rel, f) for top in tops for rel, f in placed if top not in f.parents and not (top / rel).exists()]
-    if todo and len(tops) > MAX_ROOTS:
-        raise ValueError(f"unusual npm package: {len(tops)} top folders with a package.json")
-    for target, f in todo:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(f, target)
+        return
+    if any(f.name.lower() == "binding.gyp" and len(f.relative_to(root).parts) <= 2 for f in files) \
+            or any(lifecycle_scripts(f) for f in root_package_jsons(files)):
+        raise ValueError("files in several top folders and an install script: what npm would run is not certain")
 
 
 def inline_node_code(cmd: str) -> str | None:

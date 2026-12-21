@@ -135,11 +135,6 @@ for label, members in {
         "npm run follows the script": {"package.json": pj({"postinstall": "npm run build", "build": PAYLOAD_SH.strip()})},
         "yarn <script> and pre-hooks": {"package.json": pj({"install": "yarn build", "prebuild": PAYLOAD_SH.strip(), "build": "tsc"})},
         "node-gyp rebuild reads binding.gyp": {"package.json": pj({"install": "node-gyp rebuild"}), "binding.gyp": GYP},
-        "binding.gyp in another top folder": {"package.json": pj({}), "/c/binding.gyp": GYP},
-        "binding.gyp beside the top folder": {"package.json": pj({}), "/./binding.gyp": GYP},
-        "script in another top folder": {"package.json": pj({"postinstall": "sh setup"}), "/c/setup": PAYLOAD_SH},
-        "script of one top folder run by the package.json of another": {"/b/package.json": pj({"postinstall": "node lib/s"}),
-                                                                       "package.json": pj({}), "lib/s.js": PAYLOAD_JS},
         "binding.gyp without install script": {"package.json": pj({}), "binding.gyp": GYP},
         ".gypi included by the gyp file": {"package.json": pj({}), "binding.gyp": json.dumps({"includes": ["c.gypi"]}),
                                            "c.gypi": GYP},
@@ -155,6 +150,21 @@ for label, members in {
         "test script is not run at install": {"package.json": pj({"test": "sh setup"}), "setup": PAYLOAD_SH},
 }.items():
     assert scan_tarball(members) == "ALLOW", label
+for label, members in {                       # npm merges the top folders of a tarball: what would run is not certain, so the scan fails
+        "binding.gyp in another top folder": {"package.json": pj({}), "/c/binding.gyp": GYP},
+        "binding.gyp beside the top folder": {"package.json": pj({}), "/./binding.gyp": GYP},
+        "script in another top folder": {"package.json": pj({"postinstall": "sh setup"}), "/c/setup": PAYLOAD_SH},
+        "the same script in two top folders": {"package.json": pj({"postinstall": "sh setup"}), "setup": "echo ok\n", "/z/setup": PAYLOAD_SH},
+        "script in a folder beside the package": {"package.json": pj({"postinstall": "sh a/setup"}), "/./a/setup": PAYLOAD_SH},
+        "script of one top folder run by the package.json of another": {"/b/package.json": pj({"postinstall": "node lib/s"}),
+                                                                       "package.json": pj({}), "lib/s.js": PAYLOAD_JS},
+}.items():
+    try:
+        scan_tarball(members)
+    except ValueError as e:
+        assert "several top folders" in str(e), (label, e)
+    else:
+        raise AssertionError(label)
 # a script name is the package's: it never becomes a path outside the scan folder
 with tempfile.TemporaryDirectory() as d:
     root = Path(d, "x-1.0.0.tgz.unpacked", "package")
