@@ -109,6 +109,38 @@ def _publish_times(name: str, max_bytes: int = FULL_DOC_MAX_BYTES) -> dict | Non
     return times
 
 
+def nearest_version(name: str, spec: str | None, meta: dict, hours: float, now=None) -> str | None:
+    """A version that is on npm, nearest to a `spec` nothing matches: the highest release below it, else the lowest
+    above it; over `hours` old, a pre-release only when `spec` is one (scan_engine.pypi_nearest_version, for npm).
+    A range counts from the first version it names; a tag that does not exist gives the newest release."""
+    from datetime import datetime, timezone
+    now = now or datetime.now(timezone.utc)
+    m = re.search(r"(\d+)(?:\.(\d+))?(?:\.(\d+)(-[0-9A-Za-z.-]+)?)?", spec or "") if re.match(r"[\s\d^~<>=vV]", spec or "") else None
+    want = parse(f"{m.group(1)}.{m.group(2) or 0}.{m.group(3) or 0}{m.group(4) or ''}") if m else None
+    try:
+        times = _publish_times(name) or {}
+    except Exception:
+        times = {}
+    ok = []
+    for v in (meta.get("versions") or {}):
+        p = parse(v)
+        if p is None or (p[3] is not None and not (want and want[3] is not None)):
+            continue
+        try:
+            when = datetime.fromisoformat(str(times.get(v)).replace("Z", "+00:00"))
+            if (now - when).total_seconds() < hours * 3600:
+                continue
+        except (TypeError, ValueError):
+            pass                                  # no publish time known: still offered, as for PyPI
+        ok.append((_key(p), v))
+    if not ok:
+        return None
+    if want is None:
+        return max(ok)[1]
+    below = [x for x in ok if x[0] < _key(want)]
+    return max(below)[1] if below else min(ok)[1]
+
+
 def settled_version(name: str, spec: str | None, version: str, meta: dict, hours: float, now=None) -> str | None:
     """The newest version below `version` published at least `hours` ago that still fits `spec` (an exact pin or a dist
     tag counts as "any version"); pre-releases only when `version` is one. None if there is none or times are unknown."""

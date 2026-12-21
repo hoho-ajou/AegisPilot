@@ -324,4 +324,29 @@ def check_replacements(ctx, out: Outcome, osv_ok: bool) -> None:
         pass
 
 
+def check_nearest(out, scanned: list, osv_ok: bool) -> None:
+    """A version that is not on the registry: the nearest one that is (scan_engine.pypi_nearest_version, sources/npm
+    nearest_version) is scanned now, so the card offers a version already checked - with its own verdict and rules when
+    that one is held too. scanned: (ecosystem, name, result) of the packages the command names, in the order of out.records."""
+    todo = [(rec, eco, name, result.features.nearest_version) for (rec, _v), (eco, name, result)
+            in zip(out.records, scanned) if getattr(result.features, "nearest_version", None)]
+    if not todo:
+        return
+    try:
+        from review_report import verdict_rule_names
+        import scan_engine                           # a version only named: not stopped by the command's BLOCK
+        checked = scan_engine.scan_replacements([(eco, name, near) for _r, eco, name, near in todo])
+    except Exception:
+        return
+    for (rec, eco, name, near), res in zip(todo, checked):
+        check = package_record(name, near, res)
+        if eco != "pypi":
+            check["ecosystem"] = eco
+        post_rules_into(check, res, near, osv_ok, None, None)
+        adv = rec.setdefault("advice", {})
+        adv["nearest_version"] = clean(str(near), 40)
+        adv["nearest_verdict"] = check.get("verdict") or res.verdict
+        adv["nearest_rules"] = verdict_rule_names(check)
+
+
 REPLACEMENTS_MAX = 10           # replacement versions scanned per command (each held package has at most one)

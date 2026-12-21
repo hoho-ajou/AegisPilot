@@ -117,7 +117,7 @@ transitive.settings()["all_ages"] = 0
 # a dependency scan not finished in time (5 s at least, as for PyPI) is a review that says so, never a silent pass
 keep_budget = transitive.settings()["budget_seconds"]
 transitive.settings()["budget_seconds"] = 1
-se.scan_npm_package = lambda name, spec=None: (time.sleep(7) if name == "clean-native" else None) or fake_scan(name, spec)
+se.scan_npm_package = se.ECOSYSTEM_SCANNERS["npm"] = lambda name, spec=None: (time.sleep(7) if name == "clean-native" else None) or fake_scan(name, spec)
 REG["lib"]["2.1.0"]["dependencies"] = {"clean-native": "1.x"}
 with tempfile.TemporaryDirectory() as d:
     r = guard_core.check_command("npm install app", d)
@@ -126,7 +126,7 @@ with tempfile.TemporaryDirectory() as d:
     assert slow and slow[0]["verdict"] == "NEEDS_HUMAN_REVIEW" and r.action != "allow", (r, slow)
 REG["lib"]["2.1.0"]["dependencies"] = {"evil-native": "~1.0.0", "clean-native": "1.x"}
 transitive.settings()["budget_seconds"] = keep_budget
-se.scan_npm_package = fake_scan
+se.scan_npm_package = se.ECOSYSTEM_SCANNERS["npm"] = fake_scan
 
 # a malicious dependency with no install script (it does its harm when imported) is found by the tree's OSV check:
 # BLOCK with the path that pulls it in; a malicious one with an install script is not scanned again

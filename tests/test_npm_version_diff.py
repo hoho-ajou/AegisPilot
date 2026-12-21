@@ -91,20 +91,30 @@ assert [v for v, _ in NV.history(meta3, times3, "2.1.0")] == ["1.9.9", "2.0.0"]
 assert [v for v, _ in NV.history(meta3, times3, "2.1.0-rc.1")] == ["1.9.9", "2.0.0"]
 print("npm_version_diff: all cases passed")
 
-# the npm check compares only what the scan did not block, and hands the result to the post rule
+# the npm check compares each npm release the command names, and hands the result to the post rule
 import types  # noqa: E402
 from checks import ecosystems  # noqa: E402
 
 calls = []
-NV.check = lambda name, version: calls.append((name, version)) or {"previous": "1.0.0", "signals": [
+from sources import npm  # noqa: E402
+npm.metadata = lambda name: {"dist-tags": {"latest": "1.0.1"}, "versions": {"1.0.0": {}, "1.0.1": {}}}
+NV.check = lambda name, version, meta, new_code=None, read=None: calls.append((name, version)) or {"previous": "1.0.0", "signals": [
     {"kind": "npm_install_script", "file": "package.json", "detail": "postinstall: node x"}], "since": None, "safe_version": "1.0.0"}
-ok = types.SimpleNamespace(verdict="ALLOW", features=types.SimpleNamespace(version="1.0.1", fetch_error=None))
-blocked = types.SimpleNamespace(verdict="BLOCK", features=types.SimpleNamespace(version="2.0.0", fetch_error=None))
-box = ecosystems._look_back([("npm", "a", None, ok), ("npm", "b", None, blocked), ("pypi", "c", None, ok)])
-assert calls == [("a", "1.0.1")] and box[("a", "1.0.1")]["previous"] == "1.0.0", (calls, box)
+box, threads = ecosystems._look_back(types.SimpleNamespace(ecosystem_packages=[("npm", "a", None), ("npm", "b", "^9.0.0")]))
+ecosystems.release_handoff()                        # as after the scans: nothing waits for a scan's copy any more
+ecosystems._wait_look_back(threads)
+assert calls == [("a", "1.0.1")] and box[("a", None)]["previous"] == "1.0.0" and box[("b", "^9.0.0")] is None, (calls, box)
 import post_rules  # noqa: E402
 import scan_engine  # noqa: E402
 f = scan_engine.ScanFeatures(name="a", version="1.0.1", ecosystem="npm", fetch_ok=True)
-verdict, fired = post_rules.apply(scan_engine.Verdict("ALLOW", 0.1, [], f), "1.0.1", True, box[("a", "1.0.1")], None)
+verdict, fired = post_rules.apply(scan_engine.Verdict("ALLOW", 0.1, [], f), "1.0.1", True, box[("a", None)], None)
 assert verdict == "NEEDS_HUMAN_REVIEW" and fired["rule"] == "new_risky_code", (verdict, fired)
+verdict, _fired = post_rules.apply(scan_engine.Verdict("BLOCK", 1.0, [], f), "1.0.1", True, box[("a", None)], None)
+assert verdict == "BLOCK", verdict                   # the comparison never softens a BLOCK
+# the scan's copy of the release is used instead of a second download; "done" says that both releases were read
+log, read = [], {}
+import importlib  # noqa: E402
+NV = importlib.reload(NV)
+assert NV.check("lib", "1.0.1", meta2, times2, fetcher({"1.0.0": CLEAN}, log), now=now, new_code=lambda: BAD, read=read)["signals"]
+assert log == ["1.0.0"] and read == {"done": True}, (log, read)
 print("npm_version_diff: check wiring passed")

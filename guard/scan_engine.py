@@ -158,7 +158,7 @@ class ScanFeatures:
     # download_then_execute, install_hook, high_entropy, keyword
     evidence: list = field(default_factory=list)
     verdict_rules: list = field(default_factory=list)   # names of the rules that set the verdict (rule_engine.verdict_rule_names)
-    nearest_version: str | None = None    # the version asked for is not on PyPI: the nearest one that is (pypi_nearest_version)
+    nearest_version: str | None = None    # the version asked for is not on the registry: the nearest one that is (pypi_nearest_version, npm.nearest_version)
     safe_version: str | None = None       # one exact version to use instead of a held one (alternatives.py), from records only
 
     # [ML] anomaly detection result from the ML model (ml_bridge.ml_predict). None: no ML verdict
@@ -1105,6 +1105,13 @@ def scan_files(files: list[Path], features: ScanFeatures) -> Verdict:
 
 
 def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
+    try:
+        return _scan_npm_package(name, spec)
+    finally:
+        vdiff_handoff.done("npm:" + name, spec)            # not read here (cache, stop, error): the comparison downloads it
+
+
+def _scan_npm_package(name: str, spec: str | None = None) -> Verdict:
     """An npm registry package (sources/npm.py): the version npm would install, its tarball and lifecycle scripts
     through the rules, OSV's npm records and the npm ML model, in the same pipeline as PyPI (_scan_release). PyPI-only
     checks (typosquat list, PyPI reputation, version history) are not applied; OSV's malicious-release records are
@@ -1117,8 +1124,9 @@ def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
         with _stage(features, "metadata"):
             meta = npm.metadata(name)
             version = npm.pick_version(meta, spec)
-        if version is None:
-            raise ValueError(f"no version on npm matches '{name}@{spec or 'latest'}'")
+        if version is None:                               # npm would stop with ETARGET: nothing installs
+            features.nearest_version = npm.nearest_version(name, spec, meta, _fresh_hours())
+            raise ValueError(f"scan error: HTTP Error 404: version {spec or 'latest'} not on npm")
     except Exception as e:
         features.fetch_error = str(e)
         return _removed_release(features, "npm", spec) or \
@@ -1138,6 +1146,9 @@ def scan_npm_package(name: str, spec: str | None = None) -> Verdict:
     def fetch(dest: Path, art: dict) -> list:
         _, files = npm.fetch(name, version, dest, meta, art)
         features.artifact, features.artifact_kind = art.get("artifact"), "npm"
+        import npm_version_diff
+        vdiff_handoff.offer("npm:" + name, spec, files, npm_version_diff.code_of)     # as for PyPI: one download for both
+        art["handoff"] = ("npm:" + name, spec)
         features.install_time_files = npm.install_time_files(files)
         return files
 
@@ -1281,7 +1292,7 @@ def scan_bundle(name: str, paths: list, texts: dict | None = None, kind: str | N
 
 
 # the scan function of each ecosystem other than PyPI (guard_core dispatches Parsed.ecosystem_packages through this)
-ECOSYSTEM_SCANNERS = {"npm": scan_npm_package}
+ECOSYSTEM_SCANNERS = {"npm": lambda name, spec=None: scan_npm_package(name, spec)}     # looked up when called (tests)
 
 
 def _finish(name: str, meta: dict, features: "ScanFeatures", vulns: list, ml_result) -> "Verdict":
@@ -1307,8 +1318,8 @@ SCAN_WORKERS = 4
 def scan_item(item: tuple) -> Verdict:
     """One item of scan_packages: (name, version) is a PyPI package, (name, version, "npm") an npm one."""
     name, version, *eco = item
-    if eco and eco[0] == "npm":
-        return scan_npm_package(name, version)
+    if eco and eco[0] != "pypi":
+        return ECOSYSTEM_SCANNERS[eco[0]](name, version)
     return scan_package(name, version)
 
 

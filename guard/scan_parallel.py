@@ -76,8 +76,8 @@ def _scan_one(item, project_dir=None, diff=False, osv=None):
 
 def _replaced_scanner(scan_engine) -> bool:
     """A replaced scan_package / scan_npm_package (tests, patches) exists in this process only: threads use it."""
-    return any(getattr(getattr(scan_engine, f, None), "__module__", "scan_engine") != "scan_engine"
-               for f in ("scan_package", "scan_npm_package"))
+    used = [getattr(scan_engine, f, None) for f in ("scan_package", "scan_npm_package")] + list(scan_engine.ECOSYSTEM_SCANNERS.values())
+    return any(getattr(f, "__module__", "scan_engine") != "scan_engine" for f in used)
 
 
 def _use_processes(items) -> bool:

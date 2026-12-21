@@ -280,7 +280,7 @@ def popup_line(rec: dict, extra_packages: int = 0) -> str:
         if kind == "version_missing":
             near, nv = adv.get("nearest_version"), adv.get("nearest_verdict")
             hint = (f" Nearest on {reg}: {_plain(near, 30)} (checked: {'passed' if nv == 'ALLOW' else 'held'})." if near else "")
-            return _cap(f"{_rr.PREFIX} {who} — version not on {reg}.{hint} If approved, pip fails: nothing installs.{tail}")
+            return _cap(f"{_rr.PREFIX} {who} — version not on {reg}.{hint} If approved, {'npm' if reg == 'npm' else 'pip'} fails: nothing installs.{tail}")
         if kind == "too_big":
             return _cap(f"{_rr.PREFIX} {who} — package too big, the code was not read. If approved, it installs unscanned.{tail}")
         if kind in _rr.RETRYABLE_FAILURES:

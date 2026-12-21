@@ -4,7 +4,7 @@ for npm).
 
 The packages a command names are compared in checks/pypi.py and checks/ecosystems.py. The dependencies that get a full
 scan (transitive.py: released within recent_days, or with code that runs at install) are compared here, in the same
-process as their scan - a worker process of scan_parallel, or a thread - so a PyPI comparison reads the release the
+process as their scan - a worker process of scan_parallel, or a thread - so the comparison reads the release the
 scan already unpacked (vdiff_handoff) and downloads only the previous one. A hijacked release usually reaches a person
 as a dependency, and the comparison catches added code that the rules for one release alone pass.
 
@@ -46,28 +46,47 @@ def compare_pypi(name: str, version: str | None, slot: dict | None = None, feats
     return diff
 
 
-def compare_npm(name: str, version: str | None):
+def compare_npm(name: str, spec: str | None, slot: dict | None = None):
+    """The same for the version npm installs for `spec` (npm_version_diff.check). Raises on failure."""
     import npm_version_diff
-    return npm_version_diff.check(name, version)
+    import scan_engine
+    import verdict_cache
+    from sources import npm
+    meta = npm.metadata(name)
+    version = npm.pick_version(meta, spec)
+    if not version:
+        return None
+    ck = scan_engine._cache_key_npm(name, meta, version)
+    ck = "vdiff|" + ck if ck else None
+    found, kept = verdict_cache.aux_get(ck)
+    if found and isinstance(kept, dict):
+        return kept.get("diff")
+    import vdiff_handoff
+    new_code = (lambda: vdiff_handoff.wait(slot)) if slot is not None else None
+    read: dict = {}
+    diff = npm_version_diff.check(name, version, meta, new_code=new_code, read=read)
+    if read.get("done"):
+        verdict_cache.aux_put(ck, {"diff": diff})
+    return diff
 
 
 def start(item) -> dict:
     """Start the comparison of one scan item ((name, version) or (name, version, "npm")) on a thread, before its scan."""
     name, version, *eco = item
     eco = eco[0] if eco else "pypi"
-    job = {"t0": time.monotonic(), "diff": None, "key": (name, version), "slot": None}
+    key = ("npm:" + name if eco == "npm" else name, version)
+    job = {"t0": time.monotonic(), "diff": None, "key": key, "slot": None}
     if not version:
         return job
-    if eco == "pypi":
-        try:
-            import vdiff_handoff
-            job["slot"] = vdiff_handoff.expect(name, version)
-        except Exception:                                  # noqa: BLE001 - version_diff downloads it
-            job["slot"] = None
+    try:
+        import vdiff_handoff
+        job["slot"] = vdiff_handoff.expect(*key)
+    except Exception:                                      # noqa: BLE001 - the comparison downloads it
+        job["slot"] = None
 
     def run():
         try:
-            job["diff"] = compare_pypi(name, version, job["slot"]) if eco == "pypi" else compare_npm(name, version)
+            job["diff"] = compare_pypi(name, version, job["slot"]) if eco == "pypi" else compare_npm(name, version, job["slot"])
         except Exception:                                  # noqa: BLE001 - no opinion
             job["diff"] = None
         finally:

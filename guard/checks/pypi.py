@@ -12,7 +12,7 @@ import threading
 import json
 import time
 
-from checks.base import POST_LABELS, Check, Outcome, _hours_text, check_replacements, internal_package, post_rules_into, risky_code_into
+from checks.base import POST_LABELS, Check, Outcome, _hours_text, check_nearest, check_replacements, internal_package, post_rules_into, risky_code_into
 from review_report import clean, package_record
 
 VDIFF_MAX_PACKAGES = 20     # look-backs started per command (each downloads the release, and the previous one if needed)
@@ -77,7 +77,7 @@ def _look_back(packages) -> tuple[dict, dict, dict, list]:
     return vdiff_box, late_box, vfeat_box, threads
 
 
-def _release_handoff() -> None:
+def release_handoff() -> None:
     try:
         import vdiff_handoff
         vdiff_handoff.release_all()
@@ -124,28 +124,6 @@ def _pin_ranges(parsed) -> None:
         pool.shutdown(wait=False, cancel_futures=True)   # a lookup still running is left behind, not waited for
 
 
-def _check_nearest(ctx, out, parsed, results, osv_ok: bool) -> None:
-    """A version that is not on PyPI: the nearest one that is (scan_engine.pypi_nearest_version) is scanned now, so the
-    card offers a version already checked - with its own verdict and rules when that one is held too."""
-    todo = [(rec, name, result.features.nearest_version) for (rec, _v), (name, _ver), result
-            in zip(out.records, parsed.packages, results) if getattr(result.features, "nearest_version", None)]
-    if not todo:
-        return
-    try:
-        from review_report import verdict_rule_names
-        import scan_engine                           # a version only named: not stopped by the command's BLOCK
-        scanned = scan_engine.scan_replacements([("pypi", name, near) for _r, name, near in todo])
-    except Exception:
-        return
-    for (rec, name, near), res in zip(todo, scanned):
-        check = package_record(name, near, res)
-        post_rules_into(check, res, near, osv_ok, None, None)
-        adv = rec.setdefault("advice", {})
-        adv["nearest_version"] = clean(str(near), 40)
-        adv["nearest_verdict"] = check.get("verdict") or res.verdict
-        adv["nearest_rules"] = verdict_rule_names(check)
-
-
 def run(ctx) -> Outcome:
     parsed, out = ctx.parsed, Outcome()
     _pin_ranges(parsed)
@@ -155,7 +133,7 @@ def run(ctx) -> Outcome:
     try:
         results = ctx.scan_packages(parsed.packages)   # verdict_cache: inside the scan, for every package and dependency
     finally:
-        _release_handoff()                             # a look-back still waiting for the scan's copy downloads it
+        release_handoff()                             # a look-back still waiting for the scan's copy downloads it
     osv_ok = ctx.osv_ok()
     wait_until = time.monotonic() + VDIFF_WAIT_SECONDS     # after the scan; a slow look-back is skipped, never waited on
     import scan_engine as _se
@@ -172,7 +150,7 @@ def run(ctx) -> Outcome:
             rec["project_install"] = True          # the card then explains the project file formats and lock refresh
         out.add(rec, ctx.policy(rec, name, version, "ALLOW" if internal_package(rec, result, parsed) else result.verdict))
         out.url_dependencies(name, result.features.resolved_version or version, result.features)
-    _check_nearest(ctx, out, parsed, results, osv_ok)
+    check_nearest(out, [("pypi", name, result) for (name, _v), result in zip(parsed.packages, results)], osv_ok)
     info = _finish_dependencies(early, parsed, results, osv_ok, out)
     if info:
         out.report["transitive"] = info

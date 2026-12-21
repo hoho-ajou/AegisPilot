@@ -136,7 +136,7 @@ def fake_npm(name, spec=None):
 
 se.ECOSYSTEM_SCANNERS["npm"] = fake_npm
 se.scan_packages = lambda pkgs, *a, **k: [se.Verdict("ALLOW", 0.0, [], se.ScanFeatures(name=n, version=v, resolved_version=v or "1.0",
-                                                                                         fetch_ok=True)) for n, v in pkgs]
+                                                                                         fetch_ok=True)) for n, v, *_eco in pkgs]
 npm.malicious_releases = lambda pairs: {}
 npm.install_script_deps = lambda roots, deadline, skip=None: ([], [])
 guard_core.check_integrity = lambda: []

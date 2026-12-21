@@ -1,4 +1,4 @@
-"""A version that is not on PyPI: the guard names the nearest one that is, checked (run: python3 tests/test_nearest_version.py)."""
+"""A version that is not on PyPI or npm: the guard names the nearest one that is, checked (run: python3 tests/test_nearest_version.py)."""
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,4 +34,32 @@ assert "Nearest on PyPI: 2.34.1 (checked: passed)" in text_format.popup_line(rec
 held = {**rec, "advice": {**rec["advice"], "nearest_verdict": "NEEDS_HUMAN_REVIEW", "nearest_rules": ["known_vulnerability"]}}
 assert "checked: held too" in render.auto_reason(held)
 assert "checked: held" in text_format.popup_line(held)
+
+# npm: the same choice, and the same check of the version named
+from unittest import mock  # noqa: E402
+from sources import npm  # noqa: E402
+TIMES = {"1.0.0": 900, "2.1.0": 500, "2.2.0": 400, "3.0.0-rc.1": 200, "3.0.0": 100, "3.0.1": 3}
+NPM_META = {"dist-tags": {"latest": "3.0.1"}, "versions": {v: {} for v in TIMES}}
+with mock.patch.object(npm, "_publish_times", lambda name: {v: (NOW - timedelta(hours=h)).isoformat() for v, h in TIMES.items()}):
+    def npm_near(spec):
+        return npm.nearest_version("pkg", spec, NPM_META, 24, NOW)
+    assert npm_near("2.1.5") == npm_near("=2.1.5") == "2.1.0"      # the highest release below
+    assert npm_near("9.0.0") == npm_near("^9.0.0") == "3.0.0"      # 3.0.1 is under a day old
+    assert npm_near("0.1.0") == "1.0.0"                            # nothing below: the lowest above
+    assert npm_near("3.0.0-rc.2") == "3.0.0-rc.1"                  # a pre-release asked for: pre-releases count
+    assert npm_near("no-such-tag") == "3.0.0"
+    assert npm.nearest_version("pkg", "1.0.0", {"versions": {}}, 24, NOW) is None
+
+import tempfile  # noqa: E402
+import guard_core  # noqa: E402
+import post_rules  # noqa: E402
+from checks import npm as check_npm  # noqa: E402
+with mock.patch.object(npm, "metadata", lambda name: NPM_META), mock.patch.object(npm, "_publish_times", lambda name: {}), \
+        mock.patch.object(se, "scan_replacements", lambda items: [se.Verdict("ALLOW", 0.0, [], se.ScanFeatures(
+            name=n, version=v, resolved_version=v, ecosystem=e, fetch_ok=True)) for e, n, v in items]) as _s, \
+        mock.patch.object(se, "query_osv", lambda *a, **k: []), mock.patch.object(check_npm, "script_deps", lambda *a: None), \
+        mock.patch.object(post_rules, "osv_reachable", lambda *a, **k: True), tempfile.TemporaryDirectory() as d:
+    r = guard_core.check_command("npm install pkg@9.0.0", d)
+    assert r.action != "allow" and "version not on npm" in r.reason and "Nearest on npm: 3.0.1 (checked: passed)" in r.reason, r
+    assert "npm fails: nothing installs" in r.reason, r
 print("nearest_version: all cases passed")
