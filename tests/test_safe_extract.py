@@ -165,6 +165,9 @@ class Bombs(unittest.TestCase):
                       {J: {"main": "a.node", "bin": "a.node"}, "p/a.node": fake},
                       {J: {"main": "a.node"}, "p/a.node": b"\x7fELF", "p/d/a.node": fake},           # another file of that name
                       {"q/package.json": {"scripts": {"postinstall": "sh a.node"}}, J: {"main": "a.node"}, "p/a.node": fake},
+                      {J: {"main": ".node"}, "p/.node": fake}, {J: {"main": "./lib/.node"}, "p/lib/.node": fake},
+                      {J: {"main": "b/a.node", "directories": {"bin": "b"}}, "p/b/a.node": fake},
+                      {J: {"main": "a.node"}, "q/binding.gyp": b"{}", "p/a.node": fake},
                       {J: {"main": "a.node"}, "p/binding.gyp": b"{}", "p/a.node": fake}):
             with self.subTest(files=list(files)), self.assertRaisesRegex(SE.ArchiveLimitError, "one file"):
                 get(files)

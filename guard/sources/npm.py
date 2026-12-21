@@ -780,18 +780,21 @@ def script_named_files(files: list[Path]) -> list[str]:
 
 def _binary_mains(root: Path) -> tuple:
     """The archive path of the package's `main` when node can only load it as a native add-on, else (): exactly
-    `.node` (node reads any other spelling as JavaScript), in a package with one package.json at its root, no install
-    script and no binding.gyp, so nothing in it can be told to run that file as text."""
+    `x.node` (node reads any other spelling, and a file named just `.node`, as JavaScript), in a package with one top
+    folder, no command (`bin`), no install script and no binding.gyp, so nothing in it can run that file as text."""
     files = list(root.rglob("*"))
     roots = root_package_jsons(files)
-    if len(roots) != 1 or any(f.name.lower() in ("package.json", "binding.gyp") and f.parent.parent == root and f != roots[0] for f in files):
+    if len(roots) != 1 or roots[0].parent.parent != root:
+        return ()
+    top = roots[0].parent
+    if any(top not in f.parents or (f.parent == top and f.name.lower() == "binding.gyp") for f in files if f.is_file()):
         return ()
     doc = _read_json(roots[0])
     main, scripts = doc.get("main"), doc.get("scripts") or {}
-    if not isinstance(main, str) or not main.endswith(".node") or not isinstance(scripts, dict) or any(e in scripts for e in LIFECYCLE):
+    if not isinstance(main, str) or not main.endswith(".node") or main.endswith("/.node") or main == ".node" or not isinstance(scripts, dict) or any(e in scripts for e in LIFECYCLE):
         return ()
     main = main[2:] if main.startswith("./") else main
-    if doc.get("bin") or ".." in main.split("/"):
+    if doc.get("bin") or doc.get("directories") or ".." in main.split("/"):
         return ()
     return (f"{roots[0].parent.relative_to(root).as_posix()}/{main}",)
 
@@ -807,7 +810,33 @@ def extract(raw: bytes, root: Path, skipped: list) -> list[Path]:
     extra = tuple(dict.fromkeys(s for n in named for s in ("/" + n.lower().rstrip("/"), "/" + n.lower().rstrip("/") + "/index.js")))
     if extra:
         safe_extract.extract_targz(raw, root, [], extra, leave_native=_binary_mains(root))
+    _merge_top_folders(root)
     return list(root.rglob("*"))
+
+
+MAX_ROOTS = 4
+
+
+def _merge_top_folders(root: Path) -> None:
+    """npm drops the first path component of every file, so the files of all top folders land in the package's folder: a
+    `binding.gyp` or a script beside `package/`, in a folder of its own, runs like one inside it. Each folder with a
+    package.json gets the files of the others it has none of (the originals stay). Raises (the scan fails: a REVIEW)
+    when the package cannot be laid out."""
+    import shutil
+    files = [f for f in root.rglob("*") if f.is_file()]
+    tops = {f.parent for f in root_package_jsons(files) if f.parent == root or f.parent.parent == root}
+    if len({f.relative_to(root).parts[0] for f in files}) < 2:
+        return                                     # one top folder, as npm pack writes it
+    placed = []                                    # (path in the installed package, file)
+    for f in files:
+        rel = f.relative_to(root).parts
+        placed.append((Path(*(rel[1:] or rel)), f))
+    todo = [(top / rel, f) for top in tops for rel, f in placed if top not in f.parents and not (top / rel).exists()]
+    if todo and len(tops) > MAX_ROOTS:
+        raise ValueError(f"unusual npm package: {len(tops)} top folders with a package.json")
+    for target, f in todo:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(f, target)
 
 
 def inline_node_code(cmd: str) -> str | None:

@@ -101,7 +101,7 @@ def tarball(members: dict) -> bytes:
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for name, text in members.items():
             data = text.encode()
-            info = tarfile.TarInfo("package/" + name)
+            info = tarfile.TarInfo(name[1:] if name.startswith("/") else "package/" + name)      # "/x/y": another top folder
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
     return buf.getvalue()
@@ -135,6 +135,11 @@ for label, members in {
         "npm run follows the script": {"package.json": pj({"postinstall": "npm run build", "build": PAYLOAD_SH.strip()})},
         "yarn <script> and pre-hooks": {"package.json": pj({"install": "yarn build", "prebuild": PAYLOAD_SH.strip(), "build": "tsc"})},
         "node-gyp rebuild reads binding.gyp": {"package.json": pj({"install": "node-gyp rebuild"}), "binding.gyp": GYP},
+        "binding.gyp in another top folder": {"package.json": pj({}), "/c/binding.gyp": GYP},
+        "binding.gyp beside the top folder": {"package.json": pj({}), "/./binding.gyp": GYP},
+        "script in another top folder": {"package.json": pj({"postinstall": "sh setup"}), "/c/setup": PAYLOAD_SH},
+        "script of one top folder run by the package.json of another": {"/b/package.json": pj({"postinstall": "node lib/s"}),
+                                                                       "package.json": pj({}), "lib/s.js": PAYLOAD_JS},
         "binding.gyp without install script": {"package.json": pj({}), "binding.gyp": GYP},
         ".gypi included by the gyp file": {"package.json": pj({}), "binding.gyp": json.dumps({"includes": ["c.gypi"]}),
                                            "c.gypi": GYP},
@@ -146,6 +151,7 @@ for label, members in {
             {"targets": [{"target_name": "a", "include_dirs": ["<!(node -p \"require('node-addon-api').include\")"]}]})},
         "binding.gyp with an install script that is not node-gyp": {"package.json": pj({"install": "echo prebuilt"}), "binding.gyp": GYP},
         "make with a build recipe": {"package.json": pj({"preinstall": "make"}), "Makefile": "all:\n\t@echo build\n\tcc -o a a.c\n"},
+        "a second top folder with ordinary files": {"package.json": pj({}), "index.js": "module.exports = 1\n", "/c/a.js": "x = 1\n"},
         "test script is not run at install": {"package.json": pj({"test": "sh setup"}), "setup": PAYLOAD_SH},
 }.items():
     assert scan_tarball(members) == "ALLOW", label
