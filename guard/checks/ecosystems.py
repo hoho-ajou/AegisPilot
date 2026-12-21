@@ -115,6 +115,7 @@ def run(ctx) -> Outcome:
     if th is not None:
         th.join(max(0.0, npm_check.stage_seconds() - (time.monotonic() - started)))
         if th.is_alive():
+            out.dependencies_unfinished("npm")
             out.report["npm_dependency_scripts"] = {"notes": ["check of dependencies with install scripts did not finish in time"]}
         else:
             out.dependencies.extend(deps_out.dependencies)
@@ -129,6 +130,8 @@ def run(ctx) -> Outcome:
 def on_timeout(ctx) -> Outcome:
     out = Outcome(report={"npm_dependency_scripts": {"notes": ["check of dependencies with install scripts did not finish in time"]}}
                   if _npm_wanted(ctx.parsed) else {})
+    if _npm_wanted(ctx.parsed):
+        out.dependencies_unfinished("npm")
     for eco, name, spec in ctx.parsed.ecosystem_packages:
         out.timed_out(name, spec, eco)
     return out

@@ -193,6 +193,10 @@ def summary_line(rec: dict, width: int = 66) -> str:
         name = "dependencies"
         variants = [["OSV check failed", "try again"], ["OSV check failed"]]
         parts = variants[0]
+    elif case == "unscanned" and (rec.get("source") or {}).get("kind") == "dependency_time":
+        name = "dependencies"
+        variants = [["not fully checked", "try again"], ["not fully checked"]]
+        parts = variants[0]
     elif case == "unscanned":
         src = rec.get("source") or {}
         kind = src.get("kind")
@@ -251,6 +255,8 @@ def popup_line(rec: dict, extra_packages: int = 0) -> str:
             body = "too many packages in one install, so some were not scanned. Install them in smaller batches. If approved, the rest install unscanned."
         elif kind == "dependency_osv":
             body = "OSV did not answer, so the dependencies were not checked against known-malicious releases. Try again shortly. If approved, they install unchecked."
+        elif kind == "dependency_time":
+            body = "the time limit was reached before all dependencies were checked. Try again: finished scans are kept. If approved, the rest install unchecked."
         else:
             reg = _rr.REGISTRY_NAMES.get(rec.get("ecosystem") or "pypi", "PyPI")
             body = f"source outside {reg}, so the code was not scanned. If approved, it installs unscanned."
@@ -365,6 +371,8 @@ def build_rows(rec: dict, report_path: str | None) -> tuple[str, list[tuple[str,
         rows.append(("Reason", "too many packages in one command, so some were not scanned" if src.get("kind") == "too_many_packages"
                     else "OSV did not answer (after a retry), so the dependencies were not checked against known-malicious releases"
                     if src.get("kind") == "dependency_osv"
+                    else "the time limit was reached before all dependencies were checked"
+                    if src.get("kind") == "dependency_time"
                     else f"a source whose code cannot be fetched and scanned (outside {reg}, variables, substitution, unreadable file, etc.)"))
         if src.get("repo"):
             rows.append(("Source", f"{src.get('host', '')} / {src['repo']} " + ("(pinned to a commit)" if src.get("pinned") else "(branch or tag, not pinned to a commit)")))

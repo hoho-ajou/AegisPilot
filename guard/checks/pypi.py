@@ -265,6 +265,8 @@ def _deps_stage_run(direct: list, parsed, osv_ok: bool, out: Outcome) -> dict | 
         deadline = _t.monotonic() + cfg["budget_seconds"]
         from sources import pypi
         found, notes = transitive.walk(direct, pypi.metadata, parsed.lock_pins, deadline=deadline)
+        if transitive.TIME_NOTE in notes:
+            out.dependencies_unfinished("pypi")
         malicious = {}
         if osv_ok and found:
             try:
@@ -355,6 +357,7 @@ def _finish_dependencies(early: dict, parsed, results, osv_ok: bool, out: Outcom
     except Exception as e:
         return {"error": clean(f"{type(e).__name__}: {e}", 160)}
     if th.is_alive():
+        out.dependencies_unfinished("pypi")
         return {"notes": ["the dependency check did not finish in time"]}
     if "direct" in early and "error" not in early and _same_direct(early["direct"], direct):
         out.dependencies.extend(early["out"].dependencies)

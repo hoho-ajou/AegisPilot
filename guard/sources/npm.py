@@ -886,6 +886,10 @@ def hosted_git_source(spec: str) -> str | None:
     return next((h for h in HOSTED_GIT if host == h or host.endswith("." + h)), None)
 
 
+TREE_TIME_NOTE = "dependency tree not fully checked within the time limit"               # checks/npm.py: a REVIEW
+DATES_TIME_NOTE = "dependency publish times not all read within the time limit"         # so is this one
+
+
 def install_script_deps(roots: list[tuple[str, str | None]], deadline: float, skip: set | None = None,
                         resolved: list | None = None, off_registry: list | None = None) -> tuple[list[dict], list[str]]:
     """([{name, version, via}] of packages in the dependency tree of `roots` (name, spec) whose resolved version has an
@@ -954,7 +958,7 @@ def install_script_deps(roots: list[tuple[str, str | None]], deadline: float, sk
                 break
             left = deadline - time.monotonic()
             if left <= 0:
-                notes.append("dependency tree not fully checked within the time limit")
+                notes.append(TREE_TIME_NOTE)
                 break
             done, _ = wait(list(running), timeout=left, return_when=FIRST_COMPLETED)
             for fut in done:
@@ -1078,7 +1082,7 @@ def recent_releases(tree: list[dict], days: int, deadline: float, skip: set | No
         futs = {pool.submit(_publish_times, d["name"], RECENT_DOC_MAX_BYTES): d for d in cands}
         done, pending = wait(futs, timeout=max(0.0, deadline - time.monotonic()))
         if pending:
-            notes.append("dependency publish times not all read within the time limit")
+            notes.append(DATES_TIME_NOTE)
         too_big = 0
         for f in done:
             d = futs[f]
