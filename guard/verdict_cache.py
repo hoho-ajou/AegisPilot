@@ -123,6 +123,7 @@ def _connect(base: Path):
     folder = safe_write.real_dir(base, Path("cache"))
     path = folder / DB_NAME
     for attempt in (0, 1):
+        conn = None
         try:
             if path.is_symlink():
                 raise OSError(f"{path} is a link")
@@ -133,9 +134,13 @@ def _connect(base: Path):
             conn.execute("CREATE TABLE IF NOT EXISTS entries (k TEXT PRIMARY KEY, v TEXT NOT NULL, t REAL NOT NULL, "
                          "used REAL NOT NULL)")
             conn.execute("CREATE INDEX IF NOT EXISTS entries_used ON entries (used)")
+            conn.execute("SELECT v FROM meta").fetchall()          # damage inside the file shows only when it is read
+            conn.execute("SELECT v FROM entries LIMIT 1").fetchone()
             return conn
-        except sqlite3.DatabaseError:
-            if attempt:
+        except sqlite3.DatabaseError as e:
+            if conn is not None:
+                conn.close()                            # before the new file: a later close would damage that one
+            if attempt or "locked" in str(e):           # in use by another check: not damaged, no cache this time
                 raise
             for suffix in ("", "-wal", "-shm"):
                 try:

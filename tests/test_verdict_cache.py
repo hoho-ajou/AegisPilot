@@ -132,6 +132,28 @@ try:
         VC.begin(d); se.scan_package("good", "2.0"); VC.end()
         VC.begin(d); se.scan_package("good", "2.0"); VC.end()
         assert len(scans) == n + 1
+        # damage inside a file that still opens: replaced too
+        import sqlite3
+        c = db(); c.execute("PRAGMA wal_checkpoint(TRUNCATE)"); c.close()
+        raw = bytearray(UF.read_bytes())
+        raw[4096:] = b"\xff" * (len(raw) - 4096)
+        UF.write_bytes(raw)
+        n = len(scans)
+        VC.begin(d); se.scan_package("good", "2.0"); VC.end()
+        VC.begin(d); se.scan_package("good", "2.0"); VC.end()
+        assert len(scans) == n + 1
+        # in use by another check: left alone, no cache this time
+        real = sqlite3.connect
+        def locked(*a, **k):
+            raise sqlite3.OperationalError("database is locked")
+        sqlite3.connect = locked
+        try:
+            VC.begin(d); se.scan_package("good", "2.0"); VC.end()
+        finally:
+            sqlite3.connect = real
+        assert len(scans) == n + 2
+        VC.begin(d); se.scan_package("good", "2.0"); VC.end()
+        assert len(scans) == n + 2
         # the JSON file of older guards is removed
         old = UF.parent / "verdicts.json"
         old.write_text("{}")
