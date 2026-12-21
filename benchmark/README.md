@@ -4,7 +4,7 @@ Measurements of AegisPilot against public malicious-package datasets and recent 
 
 ## 1.0.0 results (2026-12-17 and 2026-12-18)
 
-**In short:** with OSV as in a real install, the guard held 95.1% of the malicious npm samples and 99.3% of the malicious PyPI samples, and held 15.5% of the ordinary npm installs and 9.7% of the ordinary PyPI installs for review (npm: 13.2% as measured, plus the installs 1.0.0 also asks about since a fix after the run, see [Ordinary packages held](#ordinary-packages-held)). Both counts leave out installs held only by the 24-hour rule, which depends on the day of the run (see [Releases under a day old](../docs/how-it-works.md#releases-under-a-day-old)). The rows without OSV records show what the guard finds by itself: 92.1% and 97.7%.
+**In short:** with OSV as in a real install, the guard held 95.1% of the malicious npm samples and 99.3% of the malicious PyPI samples, and held 13.8% of the ordinary npm installs and 9.7% of the ordinary PyPI installs for review (npm: 13.2% as measured, plus the installs held since fixes made after the run, see [Ordinary packages held](#ordinary-packages-held)). Both counts leave out installs held only by the 24-hour rule, which depends on the day of the run (see [Releases under a day old](../docs/how-it-works.md#releases-under-a-day-old)). The rows without OSV records show what the guard finds by itself: 92.1% and 97.7%.
 
 Speed (see [1.0.0 speed](#100-speed-2026-12-19-to-2026-12-21)): an agent's install task took 3% longer with the guard at the median (+0.3 s).
 
@@ -40,7 +40,7 @@ npm by kind (no OSV record, without the 24-hour rule alone): written as malware 
 | **Without holds of the 24-hour rule alone** | **13.2%** (142) | **9.7%** (99) |
 | Default rules (24-hour rule on) | 41.2% (442) | 43.2% (441) |
 
-**After this run a fix was made:** an install whose dependency check reaches its time limit is now held; in the run it could pass. The records of the run show which installs reached the limit (56 of the 1,072 ordinary npm installs, no PyPI install), so the shares can be recounted: ordinary npm 15.5% (166) without holds of the 24-hour rule alone and 42.6% (457) with the default rules; PyPI unchanged. The run used several workers at once through a local proxy, which makes the npm limit (20 seconds to follow the dependency tree) more likely to be reached: with one install at a time, at most 2% of 300 ordinary npm installs could have reached it. The table above and the rows of malicious packages are as measured.
+**Fixes made after this run:** an install whose dependencies are not all checked, because the time limit was reached or one could not be downloaded, is now held; in the run it could pass. npm also got PyPI's time limit for the dependency check (120 seconds for all of it, instead of 20 seconds for following the tree). 56 of the 1,072 ordinary npm installs had reached the old limit, no PyPI install had reached its own. Those 56 were run again with the fixes on 2026-12-21, one at a time, straight to the npm registry: none reached the limit (following the tree took 13 seconds at most), 6 were held that had not been before and 6 were not held any more, partly because newer dependency versions had come out since. Counting the 6 new holds and keeping all the earlier ones gives 13.8% (148) without holds of the 24-hour rule alone; PyPI is unchanged. The table above and the rows of malicious packages are as measured.
 
 By group, without the 24-hour rule alone: npm popular 6.2%, long tail 21.5%, new 11.4%; PyPI popular 4.4%, long tail 13.0%, new 5.9%.
 
