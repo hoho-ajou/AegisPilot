@@ -1,0 +1,12 @@
+{
+ "channel": "release",
+ "commit": "2de9803555e9b9abbbb4ea471a4537ed0d958ed8",
+ "branch": "main",
+ "dirty": false,
+ "built_at": "2026-12-21T15:01:46+0900",
+ "layout": "plugin",
+ "version": "1.0.0",
+ "source": "https://github.com/hoho-ajou/AegisPilot",
+ "ref": "v1.0.0",
+ "path": "guard"
+}
