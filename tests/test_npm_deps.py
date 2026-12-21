@@ -114,10 +114,10 @@ with tempfile.TemporaryDirectory() as d:
     assert lib["via"] == "app → lib" and not lib.get("install_script_dependency"), lib
 transitive.settings()["all_ages"] = 0
 
-# a dependency scan not finished in time is a review that says so, never a silent pass (here one with an install script)
+# a dependency scan not finished in time (5 s at least, as for PyPI) is a review that says so, never a silent pass
 keep_budget = transitive.settings()["budget_seconds"]
 transitive.settings()["budget_seconds"] = 1
-se.scan_npm_package = lambda name, spec=None: (time.sleep(3) if name == "clean-native" else None) or fake_scan(name, spec)
+se.scan_npm_package = lambda name, spec=None: (time.sleep(7) if name == "clean-native" else None) or fake_scan(name, spec)
 REG["lib"]["2.1.0"]["dependencies"] = {"clean-native": "1.x"}
 with tempfile.TemporaryDirectory() as d:
     r = guard_core.check_command("npm install app", d)

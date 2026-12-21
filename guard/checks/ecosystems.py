@@ -6,12 +6,9 @@ says so, never dropped.
 from __future__ import annotations
 
 from checks.base import Check, Outcome, check_replacements, internal_package, post_rules_into
+from checks.pypi import EARLY_DEPS_EXTRA_WAIT, VDIFF_MAX_PACKAGES, VDIFF_WAIT_SECONDS     # the same limits as PyPI's
+from install_parse import MAX_PACKAGES_PER_COMMAND
 from review_report import package_record
-
-ECOSYSTEM_MAX_PACKAGES = 40      # packages scanned per command (a package.json can list many more)
-ECOSYSTEM_BUDGET_SECONDS = 300
-VDIFF_MAX_PACKAGES = 20          # npm releases compared with their previous release per command (as for PyPI)
-VDIFF_WAIT_SECONDS = 30          # waited after the scan at most; a slow comparison is skipped
 
 
 def _scan(parsed) -> list:
@@ -20,12 +17,12 @@ def _scan(parsed) -> list:
     items = list(getattr(parsed, "ecosystem_packages", []))
     if not items:
         return []
-    import scan_engine
+    import scan_engine                                 # here: a guard part that cannot load is reported by the caller
     from concurrent.futures import ThreadPoolExecutor, wait
-    out, todo = [], items[:ECOSYSTEM_MAX_PACKAGES]
+    out, todo = [], items[:MAX_PACKAGES_PER_COMMAND]
     ex = ThreadPoolExecutor(min(4, len(todo)))
     futures = [ex.submit(scan_engine.ECOSYSTEM_SCANNERS[eco], name, spec) for eco, name, spec in todo]
-    wait(futures, timeout=ECOSYSTEM_BUDGET_SECONDS)
+    wait(futures, timeout=scan_engine.SCAN_BUDGET_SECONDS)
     ex.shutdown(wait=False, cancel_futures=True)
 
     def unscanned(eco, name, spec, why):
@@ -36,7 +33,7 @@ def _scan(parsed) -> list:
             out.append((eco, name, spec, fut.result()))
         else:
             out.append(unscanned(eco, name, spec, "not checked: timed out" if not fut.done() else f"check failed: {type(fut.exception()).__name__}"))
-    out += [unscanned(eco, name, spec, "not checked: too many packages in one command") for eco, name, spec in items[ECOSYSTEM_MAX_PACKAGES:]]
+    out += [unscanned(eco, name, spec, "not checked: too many packages in one command") for eco, name, spec in items[MAX_PACKAGES_PER_COMMAND:]]
     return out
 
 
@@ -100,7 +97,6 @@ def run(ctx) -> Outcome:
             deps_box["info"] = npm_check.script_deps(ctx, deps_out)
         th = threading.Thread(target=deps, daemon=True)
         th.start()
-    started = time.monotonic()
     results = _scan(ctx.parsed)
     osv_ok = ctx.osv_ok()
     t = time.perf_counter()
@@ -113,7 +109,8 @@ def run(ctx) -> Outcome:
         verdict = "ALLOW" if internal_package(rec, result, ctx.parsed) else result.verdict
         out.add(rec, ctx.policy(rec, name, result.features.version, verdict))
     if th is not None:
-        th.join(max(0.0, npm_check.stage_seconds() - (time.monotonic() - started)))
+        import transitive
+        th.join(transitive.settings()["budget_seconds"] + EARLY_DEPS_EXTRA_WAIT)
         if th.is_alive():
             out.dependencies_unfinished("npm")
             out.report["npm_dependency_scripts"] = {"notes": ["check of dependencies with install scripts did not finish in time"]}

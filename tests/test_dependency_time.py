@@ -77,19 +77,19 @@ class Npm(unittest.TestCase):
         return SimpleNamespace(parsed=SimpleNamespace(ecosystem_packages=[("npm", "app", "1.0.0")], npm_lock_scripts=None),
                                osv_ok=lambda: True, policy=lambda rec, name, version, verdict: verdict)
 
-    def run_deps(self, tree_seconds=30, recent=([], [])):
+    def run_deps(self, budget=30, recent=([], [])):
         def metadata(name):
             time.sleep(0.05)
             return {"dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": {"dependencies": {"lib": "1.0.0"} if name == "app" else {}}}}
         out = Outcome()
-        with mock.patch.object(check_npm, "NPM_TREE_SECONDS", tree_seconds), mock.patch.object(npm, "metadata", metadata), \
+        with mock.patch.dict(transitive.settings(), {"budget_seconds": budget}), mock.patch.object(npm, "metadata", metadata), \
                 mock.patch.object(npm, "malicious_releases", lambda pairs: {}), \
                 mock.patch.object(npm, "recent_releases", lambda *a, **k: recent):
             check_npm.script_deps(self.ctx(), out)
         return out
 
     def test_tree_limit_is_one_review(self):
-        out = self.run_deps(tree_seconds=0, recent=([], [npm.DATES_TIME_NOTE]))
+        out = self.run_deps(budget=0, recent=([], [npm.DATES_TIME_NOTE]))
         self.assertEqual([r.get("ecosystem") for r in held(out)], ["npm"])
 
     def test_publish_times_limit_is_one_review(self):
@@ -97,6 +97,25 @@ class Npm(unittest.TestCase):
 
     def test_finished_adds_no_review(self):
         self.assertEqual(held(self.run_deps()), [])
+
+    def test_dependency_not_downloaded_is_a_review(self):          # as for a PyPI dependency; it used to be a note only
+        import scan_engine
+        import scan_parallel
+        def failed(items, **kw):
+            return [scan_engine.Verdict("NEEDS_HUMAN_REVIEW", 0.5, ["fetch/analysis failed: HTTP 404"],
+                                        scan_engine.ScanFeatures(name=n, version=v, ecosystem="npm", fetch_error="HTTP 404"))
+                    for n, v, _eco in items]
+        lib = {"name": "lib", "version": "1.0.0", "via": "app", "published": "2026-12-20T00:00:00+00:00"}
+        with mock.patch.object(scan_parallel, "scan_packages", failed):
+            out = self.run_deps(recent=([lib], []))
+        self.assertEqual([(rec.get("package"), verdict) for rec, verdict in out.dependencies], [("lib", "NEEDS_HUMAN_REVIEW")])
+
+    def test_same_limits_as_pypi(self):
+        import scan_engine
+        self.assertFalse([n for n in vars(check_npm) if n.endswith("_SECONDS")])       # budget_seconds is the only one
+        for name in ("VDIFF_MAX_PACKAGES", "VDIFF_WAIT_SECONDS", "EARLY_DEPS_EXTRA_WAIT"):
+            self.assertEqual(getattr(ecosystems, name), getattr(check_pypi, name))
+        self.assertFalse([n for n in vars(ecosystems) if n.startswith("ECOSYSTEM_")])
 
     def test_checks_out_of_time(self):
         lock_only = SimpleNamespace(parsed=SimpleNamespace(ecosystem_packages=[], npm_lock_scripts=[]))
