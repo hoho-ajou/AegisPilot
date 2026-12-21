@@ -2,7 +2,7 @@
 
 AegisPilot is a Claude Code plugin that checks what your coding agent is about to install or connect, before it runs. When the agent runs `pip install`, `npm install`, a `git+https://` or URL install, or changes a settings file to add an MCP server, a plugin or a hook, AegisPilot downloads the package and reads its code without executing it. It then allows the action, asks, or blocks it, and explains why.
 
-> **Test release.** 0.1.5 is a test release (beta), not a stable release yet. Rules, messages and settings may still change. A stable release will be marked as such. Please tell us what goes wrong: see [Feedback](#feedback).
+> **Stable release.** 1.0.0 is the first stable release. Rules, messages and settings change only with a new version, listed in its release notes. Please tell us what goes wrong: see [Feedback](#feedback).
 
 ## Install
 
@@ -11,7 +11,7 @@ claude plugin marketplace add hoho-ajou/AegisPilot
 claude plugin install aegis-pilot@hoho-ajou
 ```
 
-Start a new Claude Code session after installing. Requires Python 3.11 or later as `python3`. No Python packages are installed: AegisPilot uses the Python standard library and bundles one small library ([packaging](guard/_vendor/README.md)). On its first check it downloads its compiled part for your system (about 8 MB, hash-checked; see [docs/install.md](docs/install.md#the-compiled-module)). Other install methods (manual, Codex, system-wide) are in [docs/install.md](docs/install.md).
+Start a new Claude Code session after installing. Requires Python 3.11 or later as `python3` (on Windows, the Python launcher `py -3` also works). No Python packages are installed: AegisPilot uses the Python standard library and bundles one small library ([packaging](guard/_vendor/README.md)). On its first check it downloads its compiled part for your system (about 8 MB, hash-checked; see [docs/install.md](docs/install.md#the-compiled-module)). Other install methods (manual, Codex, system-wide) are in [docs/install.md](docs/install.md).
 
 ML models add a learned score for PyPI and npm packages. The guard downloads them on first use (PyPI: one file, about 2 MB, on the first PyPI check; npm: one file, about 6 MB, on the first npm check), checks their SHA-256, and uses them next to the rules: a model can raise a REVIEW, never a BLOCK. `AEGIS_ML=0` turns them off. See [docs/ml.md](docs/ml.md) and [docs/ml-npm.md](docs/ml-npm.md).
 

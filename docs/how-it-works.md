@@ -57,13 +57,24 @@ Adjustments that need more than the package's own files (`guard/rules/post.json`
 | OSV lists this version as malicious | BLOCK |
 | risky code appears that was not in the previous version | REVIEW |
 | a file was added to an old release recently | REVIEW |
-| the version being installed (or a dependency) was published less than 24 hours ago | REVIEW, marked as a day-old version (supply chain attack risk); the card names the newest earlier version over a day old (`pkg==1.44.1`, `pkg@2.0.5`) for the agent to install instead |
+| the version being installed (or a dependency) was published less than 24 hours ago | REVIEW, marked as a day-old version (supply chain attack risk); the card names the newest earlier version over a day old (`pkg==1.44.1`, `pkg@2.0.5`); see [Releases under a day old](#releases-under-a-day-old) |
 | OSV could not be reached | REVIEW |
 | the name is close to a popular package | REVIEW |
 
 "Risky code new in this version" compares each package the command names with its previous release, for PyPI (`version_diff.py`) and npm (`npm_version_diff.py`), up to 20 packages per command. The dependencies that get a full scan (released within 30 days, or with code that runs at install) are compared too, in the same worker as their scan (`vdiff_run.py`): the scan's copy of the release is reused and only the previous release is downloaded (about 0.4 s per dependency at the median, measured on 400 ordinary dependency releases). Only changes that ordinary updates almost never make count. For npm these are a new install script (`preinstall`, `install`, `postinstall`), install-script code that newly runs commands, connects out, evaluates code, decodes data or reads secrets, new `eval`/`Function` over decoded data, and new obfuscator-style names. Each of them was on 0.1% or less of 3,968 ordinary npm updates. A change that was already in the previous release is followed back over the last 30 days, because one attack is often several releases in a row. The card names the last release before the change.
 
 A project's age alone is not a rule: it is shown in the record. The ML models do not read it.
+
+### Releases under a day old
+
+A version published less than 24 hours ago is held for review, not blocked. The rule looks at the release date, not at the code: hijacked releases are usually found within hours, so a day-old release waits a day. A dependency under a day old is held the same way.
+
+The guard does not change the command. It names the newest version over a day old, read from the registry (never from the package):
+
+- **User mode:** Claude Code asks you. Approve, and the new version installs as is. Deny, and the agent can run the install again with the earlier version.
+- **Auto mode:** the install is refused, and the agent may run it again with the earlier version. For a dependency, the earlier version is added to the same command; the package you asked for stays as it is.
+
+The new command is checked again like any other. A first release has no earlier version: then the card says to wait a day. When the release is also held for another reason (a rule, the ML score, a vulnerability), that reason comes first.
 
 ### 6. Lists and verdict
 

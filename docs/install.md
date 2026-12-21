@@ -14,10 +14,10 @@ In the commands below, `<guard>` is the AegisPilot folder: for the plugin, `~/.c
 
 | | Plugin | Manual | System |
 | --- | --- | --- | --- |
-| Python | 3.11 or later as `python3` | 3.11 or later as `python3` | 3.11 or later as `python3` |
+| Python | 3.11 or later as `python3` (on Windows, `py -3` also works) | 3.11 or later as `python3` | 3.11 or later as `python3` |
 | Python packages | none (the one library it needs, packaging, is bundled) | none | none |
 | Agent | Claude Code with plugin support | Claude Code, or Codex CLI | Claude Code |
-| Operating system | Linux, macOS, WSL (`python3` and `sh` on the PATH; native Windows is not tested) | same | Linux or macOS |
+| Operating system | Linux, macOS, Windows, WSL (`sh` on the PATH; on Windows it comes with Git for Windows, which Claude Code uses there) | Linux, macOS, WSL | Linux or macOS |
 | Privileges | none | none | root (`sudo`) |
 | Network | PyPI, npm registry, OSV, and github.com for the compiled module and the ML models (see [privacy.md](privacy.md)) | same | same |
 
@@ -30,7 +30,7 @@ claude plugin install aegis-pilot@hoho-ajou
 
 Start a new Claude Code session afterwards. The plugin registers:
 
-- a `PreToolUse` hook on `Bash` (`hooks/pretooluse_check.py`), which checks install and settings-change commands;
+- a `PreToolUse` hook on `Bash` and `PowerShell` (`hooks/pretooluse_check.py`), which checks install and settings-change commands. On Windows Claude Code may run commands with its PowerShell tool; those are read the same way, including `cmd /c`, `powershell -Command` and `-EncodedCommand`, `Invoke-Expression` and `Start-Process`. If `python3` is the Microsoft Store alias, which runs no Python, the hooks run with the Python launcher (`py -3`);
 - a `PreToolUse` hook on `Edit`, `MultiEdit` and `Write` (`hooks/pretooluse_editwrite_check.py`), which checks edits of agent settings, package-index settings and the guard's own files;
 - a `SessionStart` hook, which prints a notice when Python 3.11 or later is missing, and a warning when the guard is also registered in a settings file;
 - the `aegis` skill. Type `/aegis` (shown as `/aegis-pilot:aegis`) to get the last decision explained.
@@ -44,7 +44,7 @@ Use this when you cannot use plugins, or for Codex CLI.
 1. Clone a release tag. A release tag contains the checksum list the integrity check uses; the default branch does not.
 
    ```bash
-   git clone --branch v0.1.5 https://github.com/hoho-ajou/AegisPilot.git ~/AegisPilot
+   git clone --branch v1.0.0 https://github.com/hoho-ajou/AegisPilot.git ~/AegisPilot
    ```
 
 2. Optional: check that the guard decides as expected. This changes no settings and needs network access to PyPI and OSV.
@@ -87,7 +87,7 @@ A system install puts the guard where the agent cannot change it. An agent runs 
 Run it from a fresh download that only root can change. The command runs that folder's code as root, so a folder you (or a program running as you) can write could have been changed together with its checksums and its checks. This downloads the release into a new root-owned folder and installs from there:
 
 ```bash
-sudo sh -c 'd=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.1.5 https://github.com/hoho-ajou/AegisPilot "$d" && python3 -I "$d/guard/guard_cli.py" system-install'
+sudo sh -c 'd=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v1.0.0 https://github.com/hoho-ajou/AegisPilot "$d" && python3 -I "$d/guard/guard_cli.py" system-install'
 ```
 
 Add options such as `--managed-hooks-only` after `system-install`. From a folder that is not root-owned, or that other users can write (a clone in your home folder, the plugin folder), the command refuses and prints this command; `--from-user-folder` overrides that when you know the folder is unchanged. Either way, a guard whose files differ from its own checksums is not installed.

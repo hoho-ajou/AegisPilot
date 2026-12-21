@@ -47,6 +47,8 @@ The default is `user` mode: you decide on every REVIEW, and a BLOCK is refused. 
 | BLOCK | The command is refused. You see a notice with the rules that held each package and the report path; the agent tells you the next step. | The same notice for you. The agent gets no ack: it uses another package or version, or goes on without it. |
 | Actions on the guard itself | Claude Code's approval dialog. You decide. | Claude Code's approval dialog. You decide. |
 
+When several packages are held, the strongest reasons come first: BLOCK, then behavior findings, then an ML score, then a known vulnerability, then a part that could not be checked. The first packages are shown with their rules; the rest are named in one line, and every one is in the record. The question in user mode and the agent's next step cover all of them.
+
 The notice is shown by Claude Code itself (the hook's `systemMessage`), so you see it whatever the agent does next. In `auto` mode the agent is also told to start its final answer with a one-line summary per package (for example `[AegisPilot] num2words 0.5.15 blocked · known malicious version`). The full record is always in `.aegis/reviews/` (see below).
 
 To switch, create `.aegis/policy.json` in the project:

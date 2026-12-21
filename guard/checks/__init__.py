@@ -39,11 +39,16 @@ def run_all(ctx: Context, checks: list | None = None) -> list[tuple[str, Outcome
     box: dict = {}
     errors: list = []
 
+    seconds: dict = {}
+
     def one(c):
+        t = time.perf_counter()
         try:
             box[c.name] = c.run(ctx)
         except BaseException as e:                       # re-raised below: the hook's error net reports it (hook_runtime)
             errors.append(e)
+        finally:
+            seconds[c.name] = round(time.perf_counter() - t, 3)
     threads = [threading.Thread(target=one, args=(c,), daemon=True) for c in todo]
     for t in threads:
         t.start()
@@ -57,5 +62,7 @@ def run_all(ctx: Context, checks: list | None = None) -> list[tuple[str, Outcome
         if out is None:                                  # still running at the deadline
             out = c.on_timeout(ctx)
             out.report.setdefault("check_timeouts", []).append(c.name)
+        if c.name in seconds:
+            out.report["check_seconds"] = [{"check": c.name, "seconds": seconds[c.name]}]
         results.append((c.name, out))
     return results
